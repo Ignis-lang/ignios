@@ -1,0 +1,140 @@
+//!
+//! # Open File Borrow Self-Test
+//!
+//! Runs after the application processors joined the scheduler. A kernel
+//! thread stands in for a thread blocked in a read: it borrows the open file
+//! of a descriptor of slot `SLOT` and holds it, while the driver, a second
+//! thread using the same slot's table, closes the descriptor.
+//!
+//! | Check  | What it proves                                                       |
+//! |--------|----------------------------------------------------------------------|
+//! | borrow | `close` of a borrowed descriptor succeeds and frees the descriptor at once (the next `open` gets it back) but not the open file: the live count does not drop and the holder still reads through it; the open file is freed exactly when the borrow ends |
+
+import Arch from "@arch";
+import Drivers from "@drivers";
+import Fs from "@fs";
+import Sched from "@sched";
+import Time from "@time";
+
+/// What the driver and the holder share.
+record OpenFilesTestState {
+  /// The descriptor the holder borrows.
+  static mut descriptor: u64;
+
+  /// The open file the holder borrowed.
+  static mut file: u64;
+
+  /// Set by the holder once it holds the borrow.
+  static mut ready: u64;
+
+  /// Set by the driver: read through the borrow and end it.
+  static mut command: u64;
+
+  /// Set by the holder once its read returned 1 + the bytes read.
+  static mut read: u64;
+
+  /// Set by the holder once the borrow ended.
+  static mut done: u64;
+}
+
+/// The check.
+namespace Tests::OpenFiles {
+  /// A table no process uses while the boot self-tests run.
+  const SLOT: u64 = 63;
+
+  /// Ticks the driver waits for the holder before it gives up: 5 s.
+  const TIMEOUT_TICKS: u64 = 500;
+
+  /// Runs the check and prints its line.
+  function run(): void {
+    let root: *mut Fs::Node = Fs::Vfs::root();
+    let base: u64 = Fs::Files::liveCount();
+    let mut descriptor: u64 = 0;
+
+    expect(Fs::Files::open(SLOT, root, "/etc/motd" as *u8, 9, Fs::Files::READ, 0, &mut descriptor as *mut u64) == Fs::Vfs::OK, "open /etc/motd");
+    expect(Fs::Files::liveCount() == base + 1, "an open did not make one live open file");
+
+    OpenFilesTestState::descriptor = descriptor;
+
+    let holder: u64 = Sched::Scheduler::spawn(Arch::ContextAsm::ignis_function_address(holderMain), 0);
+
+    await(&mut OpenFilesTestState::ready as *mut u64, "the holder never borrowed the open file");
+    expect(Fs::Files::close(SLOT, descriptor) == Fs::Vfs::OK, "close of a borrowed descriptor failed");
+
+    if (Fs::Files::liveCount() != base + 1) {
+      @panic("files: closing a borrowed descriptor freed its open file");
+    }
+
+    let file: *mut Fs::OpenFile = @pointerFromInteger<*mut Fs::OpenFile>(OpenFilesTestState::file);
+
+    expect((*file).references == 1 && (*file).kind == Fs::Files::NODE, "the borrowed open file changed after close");
+
+    let mut again: u64 = 0;
+
+    expect(Fs::Files::open(SLOT, root, "/etc/motd" as *u8, 9, Fs::Files::READ, 0, &mut again as *mut u64) == Fs::Vfs::OK, "reopen /etc/motd");
+    expect(again == descriptor, "the closed descriptor was not reusable while borrowed");
+    expect(Fs::Files::liveCount() == base + 2, "the reopen did not make a second live open file");
+
+    @writeVolatile<u64>(&mut OpenFilesTestState::command as *mut u64, 1);
+    await(&mut OpenFilesTestState::done as *mut u64, "the holder never ended its borrow");
+    Sched::Scheduler::join(holder);
+
+    expect(@readVolatile<u64>(&mut OpenFilesTestState::read as *mut u64) == 5, "the read through the borrow did not return 4 bytes");
+    expect(Fs::Files::liveCount() == base + 1, "the open file was not freed when its borrow ended");
+    expect(Fs::Files::close(SLOT, again) == Fs::Vfs::OK, "close the reopened descriptor");
+    expect(Fs::Files::liveCount() == base, "an open file leaked");
+
+    Fs::Files::closeAll(SLOT);
+    Drivers::Console::writeLine("files: open file borrow self-test ok, a closed descriptor's open file lived until its borrow ended");
+  }
+
+  /// Borrows the descriptor, holds it until told, reads 4 bytes through
+  /// it and ends the borrow.
+  function holderMain(argument: u64): void {
+    let file: *mut Fs::OpenFile = Fs::Files::borrow(SLOT, OpenFilesTestState::descriptor);
+
+    if (file == null) {
+      @panic("files: the holder could not borrow the descriptor");
+    }
+
+    OpenFilesTestState::file = @integerFromPointer(file);
+    @writeVolatile<u64>(&mut OpenFilesTestState::ready as *mut u64, 1);
+
+    while (@readVolatile<u64>(&mut OpenFilesTestState::command as *mut u64) == 0) {
+      Sched::Scheduler::sleep(1);
+    }
+
+    let mut bytes: u64 = 0;
+    let mut got: u64 = 0;
+    let status: u64 = Fs::Files::readFrom(file, SLOT, &mut bytes as *mut u8, 4, &mut got as *mut u64);
+
+    @writeVolatile<u64>(&mut OpenFilesTestState::read as *mut u64, status == Fs::Vfs::OK ? got + 1 : 0);
+    Fs::Files::release(file);
+    @writeVolatile<u64>(&mut OpenFilesTestState::done as *mut u64, 1);
+  }
+
+  /// Sleeps until `flag` is set; panics with `message` after
+  /// `TIMEOUT_TICKS`.
+  function await(flag: *mut u64, message: str): void {
+    let deadline: u64 = Time::Timer::ticks() + TIMEOUT_TICKS;
+
+    while (@readVolatile<u64>(flag) == 0) {
+      if (Time::Timer::ticks() > deadline) {
+        Drivers::Console::write("files: ");
+        Drivers::Console::writeLine(message);
+        @panic("files: the holder thread timed out");
+      }
+
+      Sched::Scheduler::sleep(1);
+    }
+  }
+
+  /// Panics with `message` unless `condition` holds.
+  function expect(condition: boolean, message: str): void {
+    if (!condition) {
+      Drivers::Console::write("files: ");
+      Drivers::Console::writeLine(message);
+      @panic("files: open file borrow self-test failed");
+    }
+  }
+}

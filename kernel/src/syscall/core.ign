@@ -98,9 +98,25 @@ namespace Syscall::Core {
 
     *done = 0;
 
-    if (Fs::Files::get(table, descriptor) == null) {
+    // The borrow keeps the open file alive for the whole call, even while
+    // a console read sleeps and another thread closes the descriptor.
+    let file: *mut Fs::OpenFile = Fs::Files::borrow(table, descriptor);
+
+    if (file == null) {
       return Fs::Files::BAD_DESCRIPTOR;
     }
+
+    let status: u64 = readThrough(file, table, buffer, total, done);
+
+    Fs::Files::release(file);
+
+    return status;
+  }
+
+  /// The body of `read`, through the borrowed open file `file`.
+  function readThrough(file: *mut Fs::OpenFile, table: u64, buffer: u64, total: u64, done: *mut u64): u64 {
+    let root: u64 = Proc::Process::currentRoot();
+    let chunk: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::COPY);
 
     if (!Proc::User::isAccessible(root, buffer, total, true)) {
       return BAD_ADDRESS;
@@ -111,7 +127,7 @@ namespace Syscall::Core {
     while (moved < total) {
       let wanted: u64 = total - moved < COPY_BUFFER_SIZE ? total - moved : COPY_BUFFER_SIZE;
       let mut got: u64 = 0;
-      let status: u64 = Fs::Files::read(table, descriptor, chunk, wanted, &mut got as *mut u64);
+      let status: u64 = Fs::Files::readFrom(file, table, chunk, wanted, &mut got as *mut u64);
 
       if (status != Fs::Vfs::OK) {
         *done = moved;
@@ -146,9 +162,23 @@ namespace Syscall::Core {
 
     *done = 0;
 
-    if (Fs::Files::get(table, descriptor) == null) {
+    let file: *mut Fs::OpenFile = Fs::Files::borrow(table, descriptor);
+
+    if (file == null) {
       return Fs::Files::BAD_DESCRIPTOR;
     }
+
+    let status: u64 = writeThrough(file, buffer, total, done);
+
+    Fs::Files::release(file);
+
+    return status;
+  }
+
+  /// The body of `write`, through the borrowed open file `file`.
+  function writeThrough(file: *mut Fs::OpenFile, buffer: u64, total: u64, done: *mut u64): u64 {
+    let root: u64 = Proc::Process::currentRoot();
+    let chunk: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::COPY);
 
     if (!Proc::User::isAccessible(root, buffer, total, false)) {
       return BAD_ADDRESS;
@@ -164,7 +194,7 @@ namespace Syscall::Core {
         return BAD_ADDRESS;
       }
 
-      let status: u64 = Fs::Files::write(table, descriptor, chunk as *u8, piece, &mut written as *mut u64);
+      let status: u64 = Fs::Files::writeTo(file, chunk as *u8, piece, &mut written as *mut u64);
 
       if (status != Fs::Vfs::OK) {
         *done = moved;
@@ -235,7 +265,7 @@ namespace Syscall::Core {
     if (!anonymous) {
       Fs::Vfs::requireLock();
 
-      let file: *mut Fs::OpenFile = Fs::Files::get(slot, descriptor);
+      let file: *mut Fs::OpenFile = Fs::Files::getLocked(slot, descriptor);
 
       if (file == null) {
         return Fs::Files::BAD_DESCRIPTOR;

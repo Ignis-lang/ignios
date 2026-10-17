@@ -253,13 +253,23 @@ namespace Syscall::Native {
 
   /// The body of `info`, with the VFS lock held.
   function infoLocked(descriptor: u64, buffer: u64): u64 {
-    let file: *mut Fs::OpenFile = Fs::Files::get(Proc::Process::currentSlot(), descriptor);
+    let file: *mut Fs::OpenFile = Fs::Files::getLocked(Proc::Process::currentSlot(), descriptor);
 
     if (file == null) {
       return Fs::Files::BAD_DESCRIPTOR;
     }
 
-    return writeInfo((*file).node, buffer);
+    if ((*file).kind == Fs::Files::NODE) {
+      return writeInfo((*file).node, buffer);
+    }
+
+    if ((*file).kind == Fs::Files::CONSOLE) {
+      // `/dev/console` opened by path has its device node; the standard
+      // descriptors have none.
+      return (*file).node != null ? writeInfo((*file).node, buffer) : writeConsoleInfo(buffer);
+    }
+
+    return Fs::Files::BAD_DESCRIPTOR;
   }
 
   /// `INFO_AT(directory, path, length, record)`.
@@ -305,7 +315,7 @@ namespace Syscall::Native {
 
   /// The body of `readEntry`, with the VFS lock held.
   function readEntryLocked(descriptor: u64, buffer: u64, capacity: u64, written: *mut u64): u64 {
-    let file: *mut Fs::OpenFile = Fs::Files::get(Proc::Process::currentSlot(), descriptor);
+    let file: *mut Fs::OpenFile = Fs::Files::getLocked(Proc::Process::currentSlot(), descriptor);
 
     if (file == null) {
       return Fs::Files::BAD_DESCRIPTOR;
@@ -716,22 +726,27 @@ namespace Syscall::Native {
     return Fs::Files::directoryOf(table, directory, base);
   }
 
-  /// Writes the info record of `node`, or of the console when `node` is
-  /// null, to the user address `buffer`.
+  /// Writes the info record of `node` to the user address `buffer`.
   function writeInfo(node: *mut Fs::Node, buffer: u64): u64 {
+    return writeInfoOf((*node).kind, (*node).size, (*node).id, (*node).mode, buffer);
+  }
+
+  /// `writeInfo` for the console open file of the standard descriptors,
+  /// which has no node.
+  function writeConsoleInfo(buffer: u64): u64 {
+    return writeInfoOf(Fs::Vfs::DEVICE, 0, 0, Fs::Vfs::CONSOLE_MODE, buffer);
+  }
+
+  /// Writes an info record of a node `kind`, `size`, `id` and `mode` to the
+  /// user address `buffer`.
+  function writeInfoOf(kind: u64, size: u64, id: u64, mode: u64, buffer: u64): u64 {
     let scratch: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::SMALL);
 
     Lib::Mem::fill(scratch, 0, INFO_SIZE);
-
-    if (node == null) {
-      putWord(scratch, 0, Fs::Vfs::DEVICE);
-      putWord(scratch, 24, Fs::Vfs::CONSOLE_MODE);
-    } else {
-      putWord(scratch, 0, (*node).kind);
-      putWord(scratch, 8, (*node).size);
-      putWord(scratch, 16, (*node).id);
-      putWord(scratch, 24, (*node).mode);
-    }
+    putWord(scratch, 0, kind);
+    putWord(scratch, 8, size);
+    putWord(scratch, 16, id);
+    putWord(scratch, 24, mode);
 
     if (!Proc::User::copyToUser(Proc::Process::currentRoot(), buffer, scratch as *u8, INFO_SIZE)) {
       return Syscall::Core::BAD_ADDRESS;

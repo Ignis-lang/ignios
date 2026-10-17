@@ -70,7 +70,7 @@ namespace Tests::Vfs {
 
     expectStatus(Fs::Files::open(63, root, "/p" as *u8, 2, Fs::Files::WRITE | Fs::Files::TRUNCATE, 0, &mut descriptor as *mut u64), Fs::Vfs::BUSY, "open pinned /p with O_TRUNC");
 
-    if (Fs::Files::get(63, 0) != null) {
+    if (Fs::Files::getLocked(63, 0) != null) {
       @panic("vfs self-test: a refused open left a descriptor");
     }
 

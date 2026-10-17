@@ -22,8 +22,25 @@
 //!     4       (free)
 //! ```
 //!
-//! An open file is freed when its last descriptor is closed. A process that
-//! ends closes everything it still has (`closeAll`).
+//! ## Lifetime and borrows
+//!
+//! `references` counts every holder of an open file: each descriptor that
+//! points to it, and each borrow. A system call that uses a descriptor
+//! outside the VFS lock borrows its open file (`borrow`, which takes a
+//! reference under the lock) and gives it back when done (`release`), also
+//! after sleeping in a console read. Closing a descriptor drops only the
+//! table's reference, so a thread that closes a descriptor another thread is
+//! reading through never frees the open file under it: it is freed when the
+//! last reference goes, descriptor or borrow. Code that holds the VFS lock
+//! for the whole use may look at the open file with `getLocked` instead.
+//!
+//! The offset and every other field of an open file change only under the
+//! VFS lock. Every live open file is on one list (`liveCount`), which
+//! `isOpen` walks, so a node stays `BUSY` while a borrow of a closed
+//! descriptor still points to it. A process that ends closes everything it
+//! still has (`closeAll`).
+//!
+//! Code dispatches on `kind`, never on a null `node`.
 //!
 //! Each table also has a current directory, where relative paths start
 //! (`currentDirectory`, `changeDirectory`). A node that is a current
@@ -54,7 +71,7 @@
 //! |------------------|-------------------------------------------------|----------|
 //! | `BAD_DESCRIPTOR` | the descriptor is not open, or lacks the access | `EBADF`  |
 //! | `TOO_MANY_OPEN`  | the table holds `MAX_DESCRIPTORS` and is full   | `EMFILE` |
-//! | `NOT_SEEKABLE`   | seeking the console                             | `ESPIPE` |
+//! | `NOT_SEEKABLE`   | seeking anything but a node (the console)       | `ESPIPE` |
 //!
 //! Reading the console waits for a line typed at the keyboard
 //! (`Fs::Tty`); Ctrl+D on an empty line reads as the end of input.
@@ -82,8 +99,11 @@ namespace Fs {
     /// The `READ`, `WRITE` and `APPEND` flags it was opened with.
     public flags: u64;
 
-    /// The descriptors that point to it.
+    /// The descriptors that point to it, plus the borrows in progress.
     public references: u64;
+
+    /// The next live open file (`FilesState::live`).
+    public next: *mut Fs::OpenFile;
   }
 }
 
@@ -102,6 +122,13 @@ record FilesState {
   /// The current directory of each slot, the address of an `Fs::Node`; 0
   /// means the root.
   static mut directories: u64[64];
+
+  /// The first live open file, the address of an `Fs::OpenFile`; 0 when
+  /// none is. Changed under the VFS lock.
+  static mut live: u64;
+
+  /// The number of live open files.
+  static mut liveCount: u64;
 }
 
 /// The descriptor API.
@@ -243,7 +270,10 @@ namespace Fs::Files {
   }
 
   /// The open file of `descriptor` in `table`, or null when it is not open.
-  function get(table: u64, descriptor: u64): *mut Fs::OpenFile {
+  /// The VFS lock is held; the open file stays valid only while it is.
+  function getLocked(table: u64, descriptor: u64): *mut Fs::OpenFile {
+    Fs::Vfs::requireLock();
+
     if (table >= MAX_TABLES || descriptor >= *capacityPointer(table)) {
       return null;
     }
@@ -251,11 +281,62 @@ namespace Fs::Files {
     return @pointerFromInteger<*mut Fs::OpenFile>(*entryPointer(table, descriptor));
   }
 
+  /// Borrows the open file of `descriptor` in `table`: takes a reference on
+  /// it under the VFS lock, so it stays valid until `release` even if the
+  /// descriptor is closed meanwhile. Returns null when it is not open.
+  function borrow(table: u64, descriptor: u64): *mut Fs::OpenFile {
+    Fs::Vfs::lock();
+
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
+
+    if (file != null) {
+      (*file).references += 1;
+    }
+
+    Fs::Vfs::unlock();
+
+    return file;
+  }
+
+  /// Ends a borrow of `file`, freeing it when it was the last reference.
+  function release(file: *mut Fs::OpenFile): void {
+    Fs::Vfs::lock();
+    dropLocked(file);
+    Fs::Vfs::unlock();
+  }
+
+  /// Drops one reference of `file`, with the VFS lock held, and frees it at
+  /// 0.
+  function dropLocked(file: *mut Fs::OpenFile): void {
+    (*file).references -= 1;
+
+    if ((*file).references == 0) {
+      unlinkLive(file);
+      Mm::Heap::free(file as *mut u8);
+    }
+  }
+
+  /// The number of live open files: tables' and borrows' together.
+  function liveCount(): u64 {
+    return @readVolatile<u64>(&mut FilesState::liveCount as *mut u64);
+  }
+
   /// The directory a relative path of a `*at` call starts from:
   /// `descriptor` must be open on a directory. Writes it to `directory`.
-  /// Returns `BAD_DESCRIPTOR` or `NOT_DIRECTORY`.
+  /// Returns `BAD_DESCRIPTOR` or `NOT_DIRECTORY`. Takes the VFS lock unless
+  /// the caller holds it.
   function directoryOf(table: u64, descriptor: u64, directory: *mut *mut Fs::Node): u64 {
-    let file: *mut Fs::OpenFile = get(table, descriptor);
+    let taken: boolean = Fs::Vfs::lockUnlessHeld();
+    let result: u64 = directoryOfLocked(table, descriptor, directory);
+
+    Fs::Vfs::unlockIfTaken(taken);
+
+    return result;
+  }
+
+  /// The body of `directoryOf`, with the VFS lock held.
+  function directoryOfLocked(table: u64, descriptor: u64, directory: *mut *mut Fs::Node): u64 {
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
 
     if (file == null) {
       return BAD_DESCRIPTOR;
@@ -361,7 +442,7 @@ namespace Fs::Files {
 
       // A pinned file, being loaded as a program, refuses it.
       if (truncated != Fs::Vfs::OK) {
-        Mm::Heap::free(file as *mut u8);
+        dropLocked(file);
         return truncated;
       }
     }
@@ -372,8 +453,9 @@ namespace Fs::Files {
     return Fs::Vfs::OK;
   }
 
-  /// Frees `descriptor`, and its open file when no other descriptor points
-  /// to it. Returns `BAD_DESCRIPTOR` when it is not open.
+  /// Frees `descriptor` and drops its reference on the open file, which is
+  /// freed when no other descriptor or borrow holds it. Returns
+  /// `BAD_DESCRIPTOR` when it is not open.
   function close(table: u64, descriptor: u64): u64 {
     Fs::Vfs::lock();
 
@@ -386,18 +468,14 @@ namespace Fs::Files {
 
   /// The body of `close`, with the VFS lock held.
   function closeLocked(table: u64, descriptor: u64): u64 {
-    let file: *mut Fs::OpenFile = get(table, descriptor);
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
 
     if (file == null) {
       return BAD_DESCRIPTOR;
     }
 
     *entryPointer(table, descriptor) = 0;
-    (*file).references -= 1;
-
-    if ((*file).references == 0) {
-      Mm::Heap::free(file as *mut u8);
-    }
+    dropLocked(file);
 
     return Fs::Vfs::OK;
   }
@@ -409,15 +487,33 @@ namespace Fs::Files {
   /// Returns `BAD_DESCRIPTOR` when it is not open for reading and
   /// `IS_DIRECTORY` for a directory.
   function read(table: u64, descriptor: u64, buffer: *mut u8, count: u64, done: *mut u64): u64 {
-    let file: *mut Fs::OpenFile = get(table, descriptor);
+    let file: *mut Fs::OpenFile = borrow(table, descriptor);
 
-    if (file == null || ((*file).flags & READ) == 0) {
+    if (file == null) {
+      return BAD_DESCRIPTOR;
+    }
+
+    let status: u64 = readFrom(file, table, buffer, count, done);
+
+    release(file);
+
+    return status;
+  }
+
+  /// `read` through the borrowed open file `file` of `table`.
+  function readFrom(file: *mut Fs::OpenFile, table: u64, buffer: *mut u8, count: u64, done: *mut u64): u64 {
+    if (((*file).flags & READ) == 0) {
       return BAD_DESCRIPTOR;
     }
 
     if ((*file).kind == CONSOLE) {
+      // The borrow keeps `file` alive while this sleeps.
       Fs::Tty::readAs(buffer, count, done, table + 1);
       return Fs::Vfs::OK;
+    }
+
+    if ((*file).kind != NODE) {
+      return BAD_DESCRIPTOR;
     }
 
     Fs::Vfs::lock();
@@ -438,9 +534,22 @@ namespace Fs::Files {
   /// writes the number written to `done`. Returns `BAD_DESCRIPTOR` when it is
   /// not open for writing, and the `Fs::Vfs::write` codes.
   function write(table: u64, descriptor: u64, source: *u8, count: u64, done: *mut u64): u64 {
-    let file: *mut Fs::OpenFile = get(table, descriptor);
+    let file: *mut Fs::OpenFile = borrow(table, descriptor);
 
-    if (file == null || ((*file).flags & WRITE) == 0) {
+    if (file == null) {
+      return BAD_DESCRIPTOR;
+    }
+
+    let status: u64 = writeTo(file, source, count, done);
+
+    release(file);
+
+    return status;
+  }
+
+  /// `write` through the borrowed open file `file`.
+  function writeTo(file: *mut Fs::OpenFile, source: *u8, count: u64, done: *mut u64): u64 {
+    if (((*file).flags & WRITE) == 0) {
       return BAD_DESCRIPTOR;
     }
 
@@ -448,6 +557,10 @@ namespace Fs::Files {
       Drivers::Console::writeBytes(source, count);
       *done = count;
       return Fs::Vfs::OK;
+    }
+
+    if ((*file).kind != NODE) {
+      return BAD_DESCRIPTOR;
     }
 
     Fs::Vfs::lock();
@@ -471,17 +584,28 @@ namespace Fs::Files {
   /// Moves the offset of `descriptor` to `offset` (a signed value in two's
   /// complement) from the start, the current offset or the end, and writes
   /// the new offset to `position`. Returns `BAD_DESCRIPTOR`, `NOT_SEEKABLE`
-  /// for the console, and `INVALID` for an unknown `whence` or a result
-  /// below 0. An offset past the end is allowed: a write there leaves a gap
-  /// of zeros.
+  /// for anything but a node, and `INVALID` for an unknown `whence` or a
+  /// result below 0. An offset past the end is allowed: a write there leaves
+  /// a gap of zeros.
   function seek(table: u64, descriptor: u64, offset: u64, whence: u64, position: *mut u64): u64 {
-    let file: *mut Fs::OpenFile = get(table, descriptor);
+    Fs::Vfs::lock();
+
+    let result: u64 = seekLocked(table, descriptor, offset, whence, position);
+
+    Fs::Vfs::unlock();
+
+    return result;
+  }
+
+  /// The body of `seek`, with the VFS lock held.
+  function seekLocked(table: u64, descriptor: u64, offset: u64, whence: u64, position: *mut u64): u64 {
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
 
     if (file == null) {
       return BAD_DESCRIPTOR;
     }
 
-    if ((*file).kind == CONSOLE) {
+    if ((*file).kind != NODE) {
       return NOT_SEEKABLE;
     }
 
@@ -490,9 +614,7 @@ namespace Fs::Files {
     if (whence == SEEK_CURRENT) {
       origin = (*file).offset;
     } else if (whence == SEEK_END) {
-      Fs::Vfs::lock();
       origin = (*(*file).node).size;
-      Fs::Vfs::unlock();
     } else if (whence != SEEK_SET) {
       return Fs::Vfs::INVALID;
     }
@@ -564,9 +686,9 @@ namespace Fs::Files {
     return Fs::Vfs::remove(node);
   }
 
-  /// True when a descriptor of any process points at `node`, `node` is a
-  /// process's current directory, or it is pinned or mapped. The VFS lock
-  /// is held.
+  /// True when a live open file (a descriptor's or a borrow's) points at
+  /// `node`, `node` is a process's current directory, or it is pinned or
+  /// mapped. The VFS lock is held.
   function isOpen(node: *mut Fs::Node): boolean {
     if ((*node).pins > 0 || (*node).mappings > 0) {
       return true;
@@ -579,19 +701,17 @@ namespace Fs::Files {
         return true;
       }
 
-      let mut descriptor: u64 = 0;
+      table += 1;
+    }
 
-      while (descriptor < *capacityPointer(table)) {
-        let file: *mut Fs::OpenFile = get(table, descriptor);
+    let mut file: *mut Fs::OpenFile = @pointerFromInteger<*mut Fs::OpenFile>(FilesState::live);
 
-        if (file != null && (*file).node == node) {
-          return true;
-        }
-
-        descriptor += 1;
+    while (file != null) {
+      if ((*file).kind == NODE && (*file).node == node) {
+        return true;
       }
 
-      table += 1;
+      file = (*file).next;
     }
 
     return false;
@@ -687,7 +807,8 @@ namespace Fs::Files {
     return true;
   }
 
-  /// Allocates an open file with one reference and offset 0, or returns null.
+  /// Allocates an open file with one reference and offset 0 and puts it on
+  /// the live list, or returns null. The VFS lock is held.
   function newOpenFile(kind: u64, node: *mut Fs::Node, flags: u64): *mut Fs::OpenFile {
     let file: *mut Fs::OpenFile = Mm::Heap::allocate(@sizeOf<Fs::OpenFile>(), 16) as *mut Fs::OpenFile;
 
@@ -700,8 +821,30 @@ namespace Fs::Files {
     (*file).offset = 0;
     (*file).flags = flags;
     (*file).references = 1;
+    (*file).next = @pointerFromInteger<*mut Fs::OpenFile>(FilesState::live);
+    FilesState::live = @integerFromPointer(file);
+    @writeVolatile<u64>(&mut FilesState::liveCount as *mut u64, FilesState::liveCount + 1);
 
     return file;
+  }
+
+  /// Takes `file` off the live list. The VFS lock is held.
+  function unlinkLive(file: *mut Fs::OpenFile): void {
+    let mut link: *mut u64 = &mut FilesState::live as *mut u64;
+
+    while (*link != 0) {
+      let current: *mut Fs::OpenFile = @pointerFromInteger<*mut Fs::OpenFile>(*link);
+
+      if (current == file) {
+        *link = @integerFromPointer((*file).next);
+        @writeVolatile<u64>(&mut FilesState::liveCount as *mut u64, FilesState::liveCount - 1);
+        return;
+      }
+
+      link = &mut (*current).next as *mut *mut Fs::OpenFile as *mut u64;
+    }
+
+    @panic("files: an open file was not on the live list");
   }
 
   /// Stops a keyboard read of `table` that is waiting, at once. The kernel

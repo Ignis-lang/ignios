@@ -28,6 +28,7 @@
 //! | `Tests::CpuLocal`     | `cpu_local.ign`     | the GS bases are balanced after every way in and out of ring 3 |
 //! | `Tests::Smp`          | `smp.ign`           | reschedule IPIs; the lock stress on every processor        |
 //! | `Tests::Threads`      | `threads.ign`       | threads of one process: shared space lifetime, process end, concurrent faults |
+//! | `Tests::OpenFiles`    | `open_files.ign`    | a descriptor closed while another thread borrows its open file: freed when the borrow ends |
 //! | `Tests::Shootdown`    | `shootdown.ign`     | a sibling on another processor sees `munmap` and copy on write: TLB shootdown |
 //!
 //! ## Dependencies
@@ -49,6 +50,7 @@ import _ from "./heap";
 import _ from "./initramfs";
 import _ from "./locks";
 import _ from "./memory";
+import _ from "./open_files";
 import _ from "./page_cache";
 import _ from "./pmm";
 import _ from "./program_image";

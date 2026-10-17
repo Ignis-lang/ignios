@@ -229,13 +229,23 @@ namespace Syscall::Linux {
 
   /// The body of `stat`, with the VFS lock held.
   function statLocked(descriptor: u64, buffer: u64): u64 {
-    let file: *mut Fs::OpenFile = Fs::Files::get(Proc::Process::currentSlot(), descriptor);
+    let file: *mut Fs::OpenFile = Fs::Files::getLocked(Proc::Process::currentSlot(), descriptor);
 
     if (file == null) {
       return Linux::failure(Linux::EBADF);
     }
 
-    return writeStat((*file).node, buffer);
+    if ((*file).kind == Fs::Files::NODE) {
+      return writeStat((*file).node, buffer);
+    }
+
+    if ((*file).kind == Fs::Files::CONSOLE) {
+      // `/dev/console` opened by path has its device node; the standard
+      // descriptors have none.
+      return (*file).node != null ? writeStat((*file).node, buffer) : writeConsoleStat(buffer);
+    }
+
+    return Linux::failure(Linux::EBADF);
   }
 
   /// `newfstatat(dirfd, path, statbuf, flags)`. With `AT_EMPTY_PATH` an empty
@@ -303,7 +313,7 @@ namespace Syscall::Linux {
   /// The body of `readDirectory`, with the VFS lock held.
   function readDirectoryLocked(descriptor: u64, buffer: u64, count: u64): u64 {
     let root: u64 = Proc::Process::currentRoot();
-    let file: *mut Fs::OpenFile = Fs::Files::get(Proc::Process::currentSlot(), descriptor);
+    let file: *mut Fs::OpenFile = Fs::Files::getLocked(Proc::Process::currentSlot(), descriptor);
 
     if (file == null) {
       return Linux::failure(Linux::EBADF);
@@ -525,22 +535,22 @@ namespace Syscall::Linux {
     return Fs::Files::directoryOf(table, directory, base);
   }
 
-  /// Fills the STAT part of the scratch area for `node`, or for the console when
-  /// `node` is null, and copies it to the user address `buffer`.
+  /// Fills the STAT part of the scratch area for `node` and copies it to
+  /// the user address `buffer`.
   function writeStat(node: *mut Fs::Node, buffer: u64): u64 {
+    return writeStatOf((*node).kind, (*node).id, (*node).mode, (*node).size, buffer);
+  }
+
+  /// `writeStat` for the console open file of the standard descriptors,
+  /// which has no node.
+  function writeConsoleStat(buffer: u64): u64 {
+    return writeStatOf(Fs::Vfs::DEVICE, 0, Fs::Vfs::CONSOLE_MODE, 0, buffer);
+  }
+
+  /// Fills the STAT part of the scratch area with a node `kind`, `id`,
+  /// `mode` and `size` and copies it to the user address `buffer`.
+  function writeStatOf(kind: u64, id: u64, mode: u64, size: u64, buffer: u64): u64 {
     let stat: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::STAT);
-    let mut kind: u64 = Fs::Vfs::DEVICE;
-    let mut id: u64 = 0;
-    let mut mode: u64 = Fs::Vfs::CONSOLE_MODE;
-    let mut size: u64 = 0;
-
-    if (node != null) {
-      kind = (*node).kind;
-      id = (*node).id;
-      mode = (*node).mode;
-      size = (*node).size;
-    }
-
     let typeBits: u64 = kind == Fs::Vfs::DIRECTORY ? S_IFDIR : (kind == Fs::Vfs::DEVICE ? S_IFCHR : S_IFREG);
 
     Lib::Mem::fill(stat, 0, STAT_SIZE);
