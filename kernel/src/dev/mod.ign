@@ -1,0 +1,30 @@
+//!
+//! # Dev
+//!
+//! Device-independent layers over the drivers.
+//!
+//! ## Public API
+//!
+//! | Name          | File         | Purpose                                                      |
+//! |---------------|--------------|--------------------------------------------------------------|
+//! | `Dev::Blocks` | `blocks.ign` | the 4 KiB block cache over `Virtio::Block`: `get`, `release`, `data`, `markDirty`, `sync`, `forget` |
+//!
+//! `main` calls `Dev::Blocks::initialize` once, after `Virtio::Block::start`.
+//!
+//! ## Dependencies
+//!
+//! | Imports  | Why                                       |
+//! |----------|-------------------------------------------|
+//! | `Virtio` | the block reads and writes, the disk size |
+//! | `Mm`     | the block frames                          |
+//! | `Boot`   | direct-map pointers to those frames       |
+//! | `Sched`  | the cache mutex                           |
+//! | `Lib`    | the mutex rank                            |
+//!
+//! Importers use the `@dev` alias of `ignis.toml`.
+
+import _ from "./blocks";
+
+/// Aggregate namespace of the device layers. The file above contributes
+/// `Dev::Blocks`.
+export namespace Dev {}

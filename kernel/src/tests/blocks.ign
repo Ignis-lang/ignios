@@ -1,0 +1,365 @@
+//!
+//! # Block Cache Self-Test
+//!
+//! Checks `Dev::Blocks` against the scratch disk and the data disk.
+//!
+//! ## Overview
+//!
+//! Only the scratch disk is written, and only through `Virtio::Block`
+//! directly: the cache itself never writes in S4. The data disk is only read
+//! (the disk gate checks after the boot that it did not change). The test:
+//!
+//! - writes a pattern to scratch blocks 0-15, distinct per block and per word,
+//!   then reads them through the cache and compares, and checks that a second
+//!   `get` of a cached block is a hit that returns the same entry;
+//! - holds a reference on every entry and checks that one more block is
+//!   refused with `FULL`, then releases them;
+//! - asks for scratch block 256 (past the 1 MiB disk) and for a block of a
+//!   broken disk (`Virtio::Block::markBroken`), which must return
+//!   `OUT_OF_RANGE` and `NOT_READY` without caching anything;
+//! - reads data blocks 0-299 through the cache, which must stay at
+//!   `CAPACITY` entries and use at most `CAPACITY` frames, evicting the
+//!   least recently used blocks: block 0 must be a miss again;
+//! - reads data block 0 and checks the ext2 magic at byte 1080 (superblock
+//!   at 1024, `s_magic` at 56): 0x53 0xEF;
+//! - checks that `sync` with nothing dirty succeeds, and that after `forget`
+//!   of both disks the cache is empty and the free frame count is the one
+//!   the test started with.
+//!
+//! It panics on the first violation. Without a scratch disk (`make DISK=0`)
+//! it says so and passes; with a scratch disk the data disk must be there
+//! too (every test target attaches both).
+//!
+//! ```text
+//!   blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+/// The entries `checkFull` holds.
+record BlocksTestState {
+  static mut entries: u64[256];
+}
+
+namespace Tests::Blocks {
+  /// Serials of the two disks.
+  const SCRATCH_SERIAL: str = "scratch";
+  const DATA_SERIAL: str = "data";
+
+  /// Blocks of the 1 MiB scratch disk.
+  const SCRATCH_BLOCKS: u64 = 256;
+
+  /// Scratch blocks the test writes and reads through the cache.
+  const TEST_BLOCKS: u64 = 16;
+
+  /// Data blocks the eviction check reads, more than `Dev::Blocks::CAPACITY`.
+  const FILL_BLOCKS: u64 = 300;
+
+  /// Runs the checks with interrupts on (the driver sleeps on its interrupt),
+  /// and turns them off again. Panics on the first violation.
+  function run(): void {
+    let scratch: u64 = findDisk(SCRATCH_SERIAL);
+
+    if (scratch == Virtio::Block::count()) {
+      Drivers::Console::writeLine("blocks: self-test skipped, no scratch disk");
+      return;
+    }
+
+    let data: u64 = findDisk(DATA_SERIAL);
+
+    if (data == Virtio::Block::count()) {
+      @panic("blocks self-test: a scratch disk but no data disk");
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+
+    if (Dev::Blocks::cachedCount() != 0) {
+      @panic("blocks self-test: the cache is not empty at the start");
+    }
+
+    writeScratch(scratch);
+    checkReadBack(scratch);
+    checkFull(scratch);
+    checkErrors(scratch);
+    checkEviction(data, freeBefore);
+    checkMagic(data);
+
+    if (Dev::Blocks::sync(scratch) != Dev::Blocks::OK || Dev::Blocks::sync(data) != Dev::Blocks::OK) {
+      @panic("blocks self-test: sync with nothing dirty failed");
+    }
+
+    if (Dev::Blocks::forget(scratch) != 0 || Dev::Blocks::forget(data) != 0) {
+      @panic("blocks self-test: forget kept a block nobody references");
+    }
+
+    if (Dev::Blocks::cachedCount() != 0) {
+      @panic("blocks self-test: the cache is not empty after forget");
+    }
+
+    if (Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("blocks self-test: frames leaked");
+    }
+
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk");
+  }
+
+  /// The pattern word `word` of block `block`.
+  function patternOf(block: u64, word: u64): u32 {
+    return (((block << 16) | word) ^ 0x3C3C0000) as u32;
+  }
+
+  /// Writes the pattern to scratch blocks 0-15 with `Virtio::Block`, one
+  /// 8-sector request per block.
+  function writeScratch(disk: u64): void {
+    let source: u64 = Mm::Pmm::allocateFrame();
+
+    if (source == Mm::Pmm::NO_FRAME) {
+      @panic("blocks self-test: no frame");
+    }
+
+    let out: *mut u32 = Boot::Hhdm::toVirtual(source) as *mut u32;
+    let words: u64 = Dev::Blocks::BLOCK_SIZE / 4;
+    let mut block: u64 = 0;
+
+    while (block < TEST_BLOCKS) {
+      let mut index: u64 = 0;
+
+      while (index < words) {
+        *(out + index) = patternOf(block, index);
+        index += 1;
+      }
+
+      let sector: u64 = block * Dev::Blocks::SECTORS_PER_BLOCK;
+
+      if (Virtio::Block::write(disk, sector, Dev::Blocks::SECTORS_PER_BLOCK, source) != Virtio::Block::OK) {
+        @panic("blocks self-test: the scratch write failed");
+      }
+
+      block += 1;
+    }
+
+    Mm::Pmm::freeFrame(source);
+  }
+
+  /// Reads scratch blocks 0-15 through the cache and compares; a second get
+  /// of block 3 must hit and return the same entry.
+  function checkReadBack(disk: u64): void {
+    let words: u64 = Dev::Blocks::BLOCK_SIZE / 4;
+    let mut block: u64 = 0;
+
+    while (block < TEST_BLOCKS) {
+      let mut entry: u64 = 0;
+      let missesBefore: u64 = Dev::Blocks::missCount();
+
+      if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("blocks self-test: get of a scratch block failed");
+      }
+
+      if (Dev::Blocks::missCount() != missesBefore + 1) {
+        @panic("blocks self-test: the first get of a block was not a miss");
+      }
+
+      let words32: *u32 = Dev::Blocks::data(entry) as *u32;
+      let mut index: u64 = 0;
+
+      while (index < words) {
+        if (*(words32 + index) != patternOf(block, index)) {
+          @panic("blocks self-test: a cached block differs from what was written");
+        }
+
+        index += 1;
+      }
+
+      Dev::Blocks::release(entry);
+      block += 1;
+    }
+
+    let mut first: u64 = 0;
+    let mut second: u64 = 0;
+
+    if (Dev::Blocks::get(disk, 3, &mut first as *mut u64) != Dev::Blocks::OK) {
+      @panic("blocks self-test: get of a cached block failed");
+    }
+
+    let hitsBefore: u64 = Dev::Blocks::hitCount();
+
+    if (Dev::Blocks::get(disk, 3, &mut second as *mut u64) != Dev::Blocks::OK) {
+      @panic("blocks self-test: second get of a cached block failed");
+    }
+
+    if (Dev::Blocks::hitCount() != hitsBefore + 1 || first != second) {
+      @panic("blocks self-test: a cached block was not a hit on the same entry");
+    }
+
+    if (Dev::Blocks::referenceCount(first) != 2) {
+      @panic("blocks self-test: two gets did not hold two references");
+    }
+
+    Dev::Blocks::release(second);
+    Dev::Blocks::release(first);
+
+    if (Dev::Blocks::cachedCount() != TEST_BLOCKS) {
+      @panic("blocks self-test: the cache does not hold the 16 blocks read");
+    }
+  }
+
+  /// Holds a reference on every entry (the 16 cached blocks and 240 more
+  /// scratch blocks), checks that one more block is refused with FULL and
+  /// changes nothing, and releases them all.
+  function checkFull(disk: u64): void {
+    let mut block: u64 = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      let mut entry: u64 = 0;
+
+      if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("blocks self-test: get while filling the cache failed");
+      }
+
+      BlocksTestState::entries[block] = entry;
+      block += 1;
+    }
+
+    let framesBefore: u64 = Mm::Pmm::freeFrameCount();
+    let mut extra: u64 = 0;
+
+    // Every entry is referenced: the scratch disk has only 256 blocks, so
+    // the extra block is the data disk's block 0.
+    let data: u64 = findDisk(DATA_SERIAL);
+
+    if (Dev::Blocks::get(data, 0, &mut extra as *mut u64) != Dev::Blocks::FULL) {
+      @panic("blocks self-test: a get with every entry referenced was not refused with FULL");
+    }
+
+    if (Mm::Pmm::freeFrameCount() != framesBefore || Dev::Blocks::cachedCount() != Dev::Blocks::CAPACITY) {
+      @panic("blocks self-test: a refused get changed the cache");
+    }
+
+    block = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      Dev::Blocks::release(BlocksTestState::entries[block]);
+      block += 1;
+    }
+  }
+
+  /// A block past the end and a block of a broken disk return their status
+  /// and cache nothing.
+  function checkErrors(disk: u64): void {
+    let mut entry: u64 = 0;
+    let cached: u64 = Dev::Blocks::cachedCount();
+    let frames: u64 = Mm::Pmm::freeFrameCount();
+
+    if (Dev::Blocks::get(disk, SCRATCH_BLOCKS, &mut entry as *mut u64) != Dev::Blocks::OUT_OF_RANGE) {
+      @panic("blocks self-test: a block past the end was not refused with OUT_OF_RANGE");
+    }
+
+    // A cached block is dropped first, so the broken-disk get must read.
+    Dev::Blocks::forget(disk);
+    let framesAfterForget: u64 = Mm::Pmm::freeFrameCount();
+
+    Virtio::Block::markBroken(disk, true);
+    let result: u64 = Dev::Blocks::get(disk, 0, &mut entry as *mut u64);
+    Virtio::Block::markBroken(disk, false);
+
+    if (result != Dev::Blocks::NOT_READY) {
+      @panic("blocks self-test: a get from a broken disk did not return NOT_READY");
+    }
+
+    if (Dev::Blocks::cachedCount() != 0 || Mm::Pmm::freeFrameCount() != framesAfterForget) {
+      @panic("blocks self-test: a failed read left an entry or a frame");
+    }
+
+    if (framesAfterForget != frames + cached) {
+      @panic("blocks self-test: forget did not free one frame per block");
+    }
+  }
+
+  /// Reads data blocks 0-299: the cache stays at CAPACITY entries, uses at
+  /// most CAPACITY frames, and evicts the least recently used, so block 0
+  /// misses again.
+  function checkEviction(disk: u64, freeBefore: u64): void {
+    let mut block: u64 = 0;
+
+    while (block < FILL_BLOCKS) {
+      let mut entry: u64 = 0;
+
+      if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("blocks self-test: get of a data block failed");
+      }
+
+      Dev::Blocks::release(entry);
+
+      if (Dev::Blocks::cachedCount() > Dev::Blocks::CAPACITY) {
+        @panic("blocks self-test: the cache grew past its capacity");
+      }
+
+      if (freeBefore - Mm::Pmm::freeFrameCount() > Dev::Blocks::CAPACITY) {
+        @panic("blocks self-test: the cache used more frames than its capacity");
+      }
+
+      block += 1;
+    }
+
+    if (Dev::Blocks::cachedCount() != Dev::Blocks::CAPACITY) {
+      @panic("blocks self-test: the cache is not full after 300 blocks");
+    }
+
+    let mut entry: u64 = 0;
+    let missesBefore: u64 = Dev::Blocks::missCount();
+
+    if (Dev::Blocks::get(disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("blocks self-test: get of data block 0 failed");
+    }
+
+    Dev::Blocks::release(entry);
+
+    if (Dev::Blocks::missCount() != missesBefore + 1) {
+      @panic("blocks self-test: the least recently used block was not evicted");
+    }
+  }
+
+  /// Data block 0 holds the superblock at byte 1024; its magic 0xEF53 is at
+  /// offset 56, little endian.
+  function checkMagic(disk: u64): void {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get(disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("blocks self-test: get of data block 0 failed");
+    }
+
+    let bytes: *u8 = Dev::Blocks::data(entry) as *u8;
+    let low: u8 = *(bytes + 1080);
+    let high: u8 = *(bytes + 1081);
+
+    Dev::Blocks::release(entry);
+
+    if (low != 0x53 || high != 0xEF) {
+      @panic("blocks self-test: data block 0 has no ext2 magic at byte 1080");
+    }
+  }
+
+  /// The disk whose serial is `serial`, or `Virtio::Block::count()`.
+  function findDisk(serial: str): u64 {
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Block::count()) {
+      if (Virtio::Block::serialIs(disk, serial)) {
+        return disk;
+      }
+
+      disk += 1;
+    }
+
+    return disk;
+  }
+}

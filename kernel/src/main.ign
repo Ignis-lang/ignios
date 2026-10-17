@@ -62,6 +62,8 @@
 //!   │  .................................... preemption, locks, wake tokens  tests/     doc 24, 25
 //!   ├─ Virtio::Block::start + Tests::VirtioBlock
 //!   │  .................................... virtio-blk disks, scratch I/O  virtio/
+//!   ├─ Dev::Blocks::initialize + Tests::Blocks
+//!   │  .................................... block cache over the disks    dev/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
 //!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/
@@ -88,6 +90,7 @@ import Acpi from "@acpi";
 import Apic from "@apic";
 import Arch from "@arch";
 import Boot from "@boot";
+import Dev from "@dev";
 import Drivers from "@drivers";
 import Fs from "@fs";
 import Mm from "@mm";
@@ -227,6 +230,8 @@ function kmain(): void {
   // other processors join (the self-test assumes no contention).
   Virtio::Block::start();
   Tests::VirtioBlock::run();
+  Dev::Blocks::initialize();
+  Tests::Blocks::run();
 
   // The 8042 is set up by polling with interrupts off, so that the IRQ1
   // handler does not take the controller's replies. That holds only while

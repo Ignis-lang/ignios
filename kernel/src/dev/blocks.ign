@@ -1,0 +1,431 @@
+//!
+//! # Blocks
+//!
+//! The block cache: 4 KiB blocks of the virtio-blk disks, kept in frames.
+//!
+//! ## Entries
+//!
+//! The cache has `CAPACITY` (256) entries, 1 MiB of frames at most. An
+//! entry holds one block, keyed by (disk, block number), in a frame of its
+//! own:
+//!
+//! ```text
+//!   entry   disk   block   frame   references   dirty   last use
+//! ```
+//!
+//! A block is `BLOCK_SIZE` (4096) bytes, `SECTORS_PER_BLOCK` (8) sectors:
+//! exactly one `Virtio::Block` request, into the entry's frame.
+//!
+//! ## Use
+//!
+//! ```text
+//!   let mut entry: u64 = 0;
+//!   if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) == Dev::Blocks::OK) {
+//!     let bytes: *mut u8 = Dev::Blocks::data(entry);   // BLOCK_SIZE bytes
+//!     ...
+//!     Dev::Blocks::release(entry);
+//!   }
+//! ```
+//!
+//! `get` returns the cached entry with one more reference, or on a miss
+//! allocates a frame, reads the block into it and returns a new entry with
+//! one reference. The frame stays valid until the caller's `release`. Two
+//! `get`s of the same block return the same entry. A failed `get` returns a
+//! status other than `OK`, leaves nothing cached and writes nothing to
+//! `entry`: there is never a frame with unread contents.
+//!
+//! ## Eviction
+//!
+//! The cache is bounded. When all `CAPACITY` entries are used, a miss reuses
+//! the frame of the least recently used entry that is clean and has no
+//! reference (LRU: every `get` stamps the entry with a counter that rises
+//! by one per `get`; the miss scans the 256 entries for the lowest stamp).
+//! When every entry is referenced or dirty, `get` returns `FULL`. A frame is
+//! freed only by `forget`, so the cache holds at most `CAPACITY` frames.
+//!
+//! ## Dirty Blocks
+//!
+//! `markDirty` marks an entry: a dirty block is never evicted or forgotten.
+//! `sync(disk)` writes the dirty blocks of `disk` in ascending block order,
+//! clearing each mark, and then sends a FLUSH when it wrote one and the disk
+//! offers it. With no dirty block it sends nothing and returns `OK`. In S4
+//! nothing marks a block dirty, so the cache never writes.
+//!
+//! ## Locking
+//!
+//! One mutex (`Lib::MutexRank::BLOCK_CACHE`, 45) guards every entry. The
+//! read of a miss and the writes of `sync` happen under it, so a block is
+//! read once even when two threads miss it together; that takes the disk's
+//! request mutex (`VIRTIO_BLOCK`, 50) inside. It ranks above the VFS (30) and
+//! the address space (40) locks, so a file system may call it with them
+//! held, including from a page fault. A caller reads and writes a block's
+//! bytes without the mutex; the reference keeps the frame in place.
+//!
+//! ## Results
+//!
+//! The `Virtio::Block` results (`OK`, `IOERR`, `UNSUPP`, `TIMEOUT`,
+//! `NOT_READY`, `BAD_REQUEST`) keep their values; the cache adds `FULL`
+//! (every entry referenced or dirty), `NO_MEMORY` (no free frame) and
+//! `OUT_OF_RANGE` (a block past the end of the disk).
+
+import Boot from "@boot";
+import Lib from "@lib";
+import Mm from "@mm";
+import Sched from "@sched";
+import Virtio from "@virtio";
+
+/// The cache entries, indexed 0 to `CAPACITY - 1`, and its lock and counters.
+record BlocksState {
+  /// 1 while the entry holds a block.
+  static mut used: u8[256];
+  static mut disks: u64[256];
+  static mut blocks: u64[256];
+  static mut frames: u64[256];
+  static mut references: u64[256];
+  static mut dirty: u8[256];
+
+  /// The `clock` value of the entry's last `get`.
+  static mut lastUse: u64[256];
+
+  /// Rises by one per `get`.
+  static mut clock: u64 = 0;
+
+  /// Entries in use.
+  static mut cached: u64 = 0;
+
+  /// `get`s that found the block cached, and that read it.
+  static mut hits: u64 = 0;
+  static mut misses: u64 = 0;
+
+  static mut lock: Sched::Mutex;
+}
+
+namespace Dev::Blocks {
+  /// Bytes per block.
+  const BLOCK_SIZE: u64 = 4096;
+
+  /// Sectors per block: one `Virtio::Block` request.
+  const SECTORS_PER_BLOCK: u64 = 8;
+
+  /// Entries in the cache.
+  const CAPACITY: u64 = 256;
+
+  /// Results shared with `Virtio::Block`.
+  const OK: u64 = Virtio::Block::OK;
+  const IOERR: u64 = Virtio::Block::IOERR;
+  const UNSUPP: u64 = Virtio::Block::UNSUPP;
+  const TIMEOUT: u64 = Virtio::Block::TIMEOUT;
+  const NOT_READY: u64 = Virtio::Block::NOT_READY;
+  const BAD_REQUEST: u64 = Virtio::Block::BAD_REQUEST;
+
+  /// Results of the cache.
+  const FULL: u64 = 6;
+  const NO_MEMORY: u64 = 7;
+  const OUT_OF_RANGE: u64 = 8;
+
+  /// No entry (the result of `findEntry` and `victim` when there is none).
+  const NO_ENTRY: u64 = 0xFFFFFFFFFFFFFFFF;
+
+  /// Empties the cache. Call once, before any `get`.
+  function initialize(): void {
+    Sched::Mutex::initialize(lockOf(), Lib::MutexRank::BLOCK_CACHE);
+
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      BlocksState::used[entry] = 0;
+      entry += 1;
+    }
+
+    BlocksState::clock = 0;
+    BlocksState::cached = 0;
+    BlocksState::hits = 0;
+    BlocksState::misses = 0;
+  }
+
+  /// Puts the entry of `block` of `disk` in `*entry`, with one more
+  /// reference, reading the block on a miss. Returns `OK`, or a failure
+  /// that leaves `*entry` untouched and caches nothing.
+  function get(disk: u64, block: u64, entry: *mut u64): u64 {
+    if (!Virtio::Block::isReady(disk)) {
+      return NOT_READY;
+    }
+
+    if (block >= Virtio::Block::capacity(disk) / SECTORS_PER_BLOCK) {
+      return OUT_OF_RANGE;
+    }
+
+    Sched::Mutex::lock(lockOf());
+
+    let mut found: u64 = findEntry(disk, block);
+
+    if (found != NO_ENTRY) {
+      BlocksState::hits += 1;
+      take(found);
+      Sched::Mutex::unlock(lockOf());
+      *entry = found;
+      return OK;
+    }
+
+    found = freeEntry();
+
+    let mut frame: u64 = Mm::Pmm::NO_FRAME;
+
+    if (found == NO_ENTRY) {
+      found = victim();
+
+      if (found == NO_ENTRY) {
+        Sched::Mutex::unlock(lockOf());
+        return FULL;
+      }
+
+      // The victim's frame is reused: the block is gone from the cache
+      // before the read, so a failed read leaves neither block cached.
+      frame = BlocksState::frames[found];
+      BlocksState::used[found] = 0;
+      BlocksState::cached -= 1;
+    } else {
+      frame = Mm::Pmm::allocateFrame();
+
+      if (frame == Mm::Pmm::NO_FRAME) {
+        Sched::Mutex::unlock(lockOf());
+        return NO_MEMORY;
+      }
+    }
+
+    let result: u64 = Virtio::Block::read(disk, block * SECTORS_PER_BLOCK, SECTORS_PER_BLOCK, frame);
+
+    if (result != OK) {
+      Mm::Pmm::freeFrame(frame);
+      Sched::Mutex::unlock(lockOf());
+      return result;
+    }
+
+    BlocksState::misses += 1;
+    BlocksState::used[found] = 1;
+    BlocksState::disks[found] = disk;
+    BlocksState::blocks[found] = block;
+    BlocksState::frames[found] = frame;
+    BlocksState::references[found] = 0;
+    BlocksState::dirty[found] = 0;
+    BlocksState::cached += 1;
+    take(found);
+    Sched::Mutex::unlock(lockOf());
+
+    *entry = found;
+    return OK;
+  }
+
+  /// Drops one reference `get` gave. Panics when the entry has none.
+  function release(entry: u64): void {
+    Sched::Mutex::lock(lockOf());
+
+    if (entry >= CAPACITY || BlocksState::used[entry] == 0 || BlocksState::references[entry] == 0) {
+      @panic("blocks: release of an entry with no reference");
+    }
+
+    BlocksState::references[entry] -= 1;
+    Sched::Mutex::unlock(lockOf());
+  }
+
+  /// The `BLOCK_SIZE` bytes of a referenced entry.
+  function data(entry: u64): *mut u8 {
+    return Boot::Hhdm::toVirtual(BlocksState::frames[entry]);
+  }
+
+  /// The physical frame of a referenced entry.
+  function frame(entry: u64): u64 {
+    return BlocksState::frames[entry];
+  }
+
+  /// The references an entry holds.
+  function referenceCount(entry: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = BlocksState::references[entry];
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// Marks a referenced entry dirty: `sync` writes it, and it is not
+  /// evicted or forgotten until then. Nothing calls it in S4.
+  function markDirty(entry: u64): void {
+    Sched::Mutex::lock(lockOf());
+
+    if (entry >= CAPACITY || BlocksState::used[entry] == 0 || BlocksState::references[entry] == 0) {
+      @panic("blocks: markDirty of an entry with no reference");
+    }
+
+    BlocksState::dirty[entry] = 1;
+    Sched::Mutex::unlock(lockOf());
+  }
+
+  /// Writes every dirty block of `disk` in ascending block order, then sends
+  /// a FLUSH when it wrote one and the disk offers it. Nothing dirty: sends
+  /// nothing and returns `OK`. Stops at the first failure and returns it;
+  /// the blocks not yet written stay dirty.
+  function sync(disk: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+
+    let mut wrote: boolean = false;
+    let mut result: u64 = OK;
+
+    while (result == OK) {
+      let next: u64 = lowestDirty(disk);
+
+      if (next == NO_ENTRY) {
+        break;
+      }
+
+      result = Virtio::Block::write(disk, BlocksState::blocks[next] * SECTORS_PER_BLOCK, SECTORS_PER_BLOCK,
+        BlocksState::frames[next]);
+
+      if (result == OK) {
+        BlocksState::dirty[next] = 0;
+        wrote = true;
+      }
+    }
+
+    if (result == OK && wrote && Virtio::Block::hasFlush(disk)) {
+      result = Virtio::Block::flush(disk);
+    }
+
+    Sched::Mutex::unlock(lockOf());
+
+    return result;
+  }
+
+  /// Drops every clean, unreferenced block of `disk` and frees its frame.
+  /// Returns the blocks of `disk` it kept (referenced or dirty).
+  function forget(disk: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+
+    let mut kept: u64 = 0;
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] != 0 && BlocksState::disks[entry] == disk) {
+        if (BlocksState::references[entry] == 0 && BlocksState::dirty[entry] == 0) {
+          Mm::Pmm::freeFrame(BlocksState::frames[entry]);
+          BlocksState::used[entry] = 0;
+          BlocksState::cached -= 1;
+        } else {
+          kept += 1;
+        }
+      }
+
+      entry += 1;
+    }
+
+    Sched::Mutex::unlock(lockOf());
+
+    return kept;
+  }
+
+  /// Entries in use.
+  function cachedCount(): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = BlocksState::cached;
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// `get`s that found the block cached.
+  function hitCount(): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = BlocksState::hits;
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// `get`s that read the block from the disk.
+  function missCount(): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = BlocksState::misses;
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// Adds a reference to `entry` and stamps its use. Under the mutex.
+  function take(entry: u64): void {
+    BlocksState::clock += 1;
+    BlocksState::lastUse[entry] = BlocksState::clock;
+    BlocksState::references[entry] += 1;
+  }
+
+  /// The entry of (`disk`, `block`), or `NO_ENTRY`. Under the mutex.
+  function findEntry(disk: u64, block: u64): u64 {
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] != 0 && BlocksState::disks[entry] == disk && BlocksState::blocks[entry] == block) {
+        return entry;
+      }
+
+      entry += 1;
+    }
+
+    return NO_ENTRY;
+  }
+
+  /// An unused entry, or `NO_ENTRY`. Under the mutex.
+  function freeEntry(): u64 {
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] == 0) {
+        return entry;
+      }
+
+      entry += 1;
+    }
+
+    return NO_ENTRY;
+  }
+
+  /// The least recently used clean entry with no reference, or `NO_ENTRY`.
+  /// Under the mutex.
+  function victim(): u64 {
+    let mut best: u64 = NO_ENTRY;
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] != 0 && BlocksState::references[entry] == 0 && BlocksState::dirty[entry] == 0) {
+        if (best == NO_ENTRY || BlocksState::lastUse[entry] < BlocksState::lastUse[best]) {
+          best = entry;
+        }
+      }
+
+      entry += 1;
+    }
+
+    return best;
+  }
+
+  /// The dirty entry of `disk` with the lowest block number, or `NO_ENTRY`.
+  /// Under the mutex.
+  function lowestDirty(disk: u64): u64 {
+    let mut best: u64 = NO_ENTRY;
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::disks[entry] == disk) {
+        if (best == NO_ENTRY || BlocksState::blocks[entry] < BlocksState::blocks[best]) {
+          best = entry;
+        }
+      }
+
+      entry += 1;
+    }
+
+    return best;
+  }
+
+  /// The cache mutex.
+  function lockOf(): *mut Sched::Mutex {
+    return &mut BlocksState::lock as *mut Sched::Mutex;
+  }
+}

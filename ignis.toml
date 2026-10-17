@@ -72,6 +72,7 @@ emit = ["c"]
 "@trap" = "kernel/src/trap"
 "@pci" = "kernel/src/pci"
 "@virtio" = "kernel/src/virtio"
+"@dev" = "kernel/src/dev"
 "@shell" = "kernel/src/shell"
 "@smp" = "kernel/src/smp"
 "@tests" = "kernel/src/tests"

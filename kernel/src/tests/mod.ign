@@ -22,6 +22,7 @@
 //! | `Tests::ProgramImage` | `program_image.ign` | ELF segments from the page cache: shared text, private data copies, BUSY files |
 //! | `Tests::Pci`          | `pci.ign`           | host bridge, BARs restored after sizing, the virtio-blk capabilities, a mapped BAR |
 //! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end |
+//! | `Tests::Blocks`       | `blocks.ign`        | the block cache: scratch blocks read back, hits, FULL, errors cache nothing, LRU eviction, ext2 magic on the data disk |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
 //! | `Tests::Context`      | `context.ign`       | the stack switch, the argument, alignment, registers       |
@@ -45,6 +46,7 @@
 //! `arch/x86_64/user_test_asm.S`, next to the other assembly files.
 
 import _ from "./address_space";
+import _ from "./blocks";
 import _ from "./context";
 import _ from "./cpu_local";
 import _ from "./file_mapping";

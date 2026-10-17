@@ -16,8 +16,10 @@
 # `make keytest` (types keys and checks the echo), `make shelltest` (types a
 # session of cat, ls, touch and mkdir and checks the output), `make powertest`
 # (reboots, then shuts down), `make clean`. Every boot target attaches the
-# 1 MiB scratch disk build/scratch.img; `DISK=0` boots without it, `DISK=2`
-# adds a second disk that must not change.
+# 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
+# build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
+# that must not change. After a boot with the data disk, the disk gate checks
+# that the image is still a clean ext2 file system, byte for byte unchanged.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
 IGNIS ?= ignis
@@ -102,8 +104,32 @@ OTHER_IMAGE := $(BUILD)/other.img
 OTHER_SUM := $(BUILD)/other.sha256
 OTHER_DISK := -drive if=none,id=other,file=$(OTHER_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=other,disable-legacy=on,serial=other
+
+# The data disk (storage S4, D1): a 64 MiB ext2 image seeded from
+# build/diskroot, which scripts/mkdiskroot.py writes (D2). Revision 1, 4 KiB
+# blocks, 128-byte inodes and only the `filetype` and `sparse_super`
+# features. The UUID, the hash seed, the creation time
+# (E2FSPROGS_FAKE_TIME) and the seeded tree's times and modes are fixed, so
+# the image is the same byte for byte on every build. It is attached with
+# serial `data` next to the scratch disk and rewritten before every boot, so
+# no earlier run can leave state in it. No test writes it: `diskgate.sh
+# record` takes its sha256 right before QEMU starts and `diskgate.sh check`
+# runs after every boot that attached it (D3).
+DATA_IMAGE := $(BUILD)/disk.img
+DATA_SUM := $(BUILD)/disk.sha256
+DISKROOT := $(BUILD)/diskroot
+DISKROOT_STAMP := $(BUILD)/diskroot.stamp
+DATA_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a60
+DATA_HASH_SEED := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a61
+DATA_DISK := -drive if=none,id=data,file=$(DATA_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
+# The gate's two halves, empty with DISK=0 (no data disk attached).
+DISK_RECORD := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh record $(DATA_IMAGE) $(DATA_SUM))
+DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMAGE) $(DATA_SUM))
+
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
-	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
+	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch $(DATA_DISK)) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
 
 QEMU_MACHINE := -machine q35,accel=kvm:tcg -cpu max -m 256M -smp $(SMP) \
 	-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
@@ -120,7 +146,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch run run-headless screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -208,19 +234,34 @@ scratch:
 	truncate -s 1M $(SCRATCH_IMAGE)
 	$(if $(filter 2,$(DISK)),head -c 1048576 /dev/urandom > $(OTHER_IMAGE) && sha256sum $(OTHER_IMAGE) > $(OTHER_SUM))
 
+# The seeded tree of the data disk, rewritten when its generator changes.
+$(DISKROOT_STAMP): scripts/mkdiskroot.py
+	@mkdir -p $(BUILD)
+	python3 scripts/mkdiskroot.py $(DISKROOT)
+	touch $@
+
+# Writes the data disk from the seeded tree. Phony, so every boot starts
+# from the same image; nothing with DISK=0.
+datadisk: $(DISKROOT_STAMP)
+	$(if $(filter 0,$(DISK)),,rm -f $(DATA_IMAGE) && E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 \
+		-O none,filetype,sparse_super -U $(DATA_UUID) -E root_owner=0:0,hash_seed=$(DATA_HASH_SEED) \
+		-d $(DISKROOT) -F $(DATA_IMAGE) 64M)
+
 # Opens a QEMU window. The serial port is connected to the terminal.
-run: $(IMAGE) $(OVMF_VARS_COPY) scratch
+run: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	$(QEMU) $(QEMU_MACHINE) -serial stdio
 
 # Boots without a display for HEADLESS_SECONDS, then checks the serial log:
 # the boot banner, the prompt, and the i64 minimum the hello program prints
 # (it cannot check its own output). The kernel halts instead of exiting, so
 # the timeout is the normal end.
-run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
+run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	rm -f $(SERIAL_LOG)
+	$(DISK_RECORD)
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_FLAGS) -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
 	cat $(SERIAL_LOG)
+	$(DISK_CHECK)
 	if [ "$(DISK)" = 2 ]; then \
 		sha256sum -c --quiet $(OTHER_SUM) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "other", features version_1 flush, ' $(SERIAL_LOG); \
@@ -262,45 +303,56 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	if [ "$(DISK)" = 0 ]; then \
 		grep -q '^pci: self-test ok, no virtio-blk device present' $(SERIAL_LOG) && ! grep -q '1af4:1042' $(SERIAL_LOG) \
 			&& grep -q '^virtio: no virtio-blk device found' $(SERIAL_LOG) \
-			&& grep -q '^virtio: block self-test skipped, no scratch disk' $(SERIAL_LOG); \
+			&& grep -q '^virtio: block self-test skipped, no scratch disk' $(SERIAL_LOG) \
+			&& grep -q '^blocks: self-test skipped, no scratch disk' $(SERIAL_LOG); \
 	else \
 		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "scratch", features version_1 flush, interrupt gsi [0-9]* vector 0x34' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block self-test ok, 64 sectors written and read back' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block interrupt self-test ok, [0-9]* interrupts for 16 requests, [0-9]* woke a parked waiter, [0-9]* extra reads' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block polling self-test ok' $(SERIAL_LOG) \
-			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG); \
+			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG) \
+			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
+			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 
 # Boots without a display until the console prompt appears on COM1, then
 # saves the framebuffer to build/screen.ppm and build/screen.png.
-screenshot: $(IMAGE) $(OVMF_VARS_COPY) scratch
+screenshot: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
+	$(DISK_RECORD)
 	scripts/screenshot.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
+	$(DISK_CHECK)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
 	@echo "wrote $(SCREEN_PNG)"
 
 # Boots headless, types a key sequence through the QEMU monitor once the
 # prompt appears, checks the echo in the serial log and saves the screen to
 # build/screen.png.
-keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch
+keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
+	$(DISK_RECORD)
 	scripts/keytest.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
+	$(DISK_CHECK)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
 	@echo "wrote $(SCREEN_PNG)"
 
 # Boots without a display, types a shell session (cat, ls, touch, mkdir,
 # pipes, redirections and their errors) through the QEMU monitor and checks the serial log.
-shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch
+shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
+	$(DISK_RECORD)
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
+	$(DISK_CHECK)
 
 # Boots without a display and without -no-reboot, types `reboot`, waits for
 # the second boot, types `shutdown` and checks that QEMU exits by itself.
-powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch
+powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
+	$(DISK_RECORD)
 	scripts/powertest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
+	$(DISK_CHECK)
 
 # Regenerates the committed console font from the Spleen BDF in the devShell.
 font:

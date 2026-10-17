@@ -28,6 +28,8 @@
           pkgs.gnutar
           pkgs.python3
           pkgs.netpbm
+          # mke2fs -d writes the ext2 data disk; e2fsck and dumpe2fs check it.
+          pkgs.e2fsprogs
         ];
 
         LIMINE_DIR = "${pkgs.limine}/share/limine";

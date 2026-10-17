@@ -28,6 +28,8 @@
 //!     launch: table, then the slot's regions (reset, adoptImage)
 //!     a copy to user memory under VFS faults: VFS, then the space
 //!     resolve of a file page without VFS: drop the space, take VFS, retake
+//!   VFS (30) ──► address space (40) ──► block cache (45) ──► virtio-blk disk (50)
+//!     a file system reads a block, also from a page fault; a miss reads under the cache
 //!   anything ──► virtio-blk disk (50)                one request, submit and wait
 //! ```
 //!
@@ -100,6 +102,13 @@ namespace Lib::MutexRank {
   /// (`Proc::Memory`), shared by the threads of the process. A page fault
   /// takes it, also inside a system call that holds the VFS lock.
   const ADDRESS_SPACE: u64 = 40;
+
+  /// The block cache (`Dev::Blocks`): every entry, and the disk reads and
+  /// writes of a miss and of `sync`, which take the disk's request lock
+  /// inside. Ranked above the VFS and address space locks so a file system
+  /// may read a block with them held (a page fault of a disk file), and
+  /// below `VIRTIO_BLOCK`.
+  const BLOCK_CACHE: u64 = 45;
 
   /// The request lock of one virtio-blk disk (`Virtio::Block`), held across
   /// submit and the wait (asleep on the interrupt, or polled). Ranked above
