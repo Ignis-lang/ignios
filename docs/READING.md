@@ -34,6 +34,7 @@ The concept documents explain the x86_64 and kernel background, and this guide r
 | 26 | Demand paging: frame references, reservations and a growing stack | 27 | Several processors: Limine MP, per-CPU state and IPIs |
 | 28 | The page cache: file mappings and shared program text | 29 | User threads: clone, futex and TLB shootdown |
 | 30 | Pipes, descriptor duplication and shell pipelines | 31 | PCI and a virtio-blk driver |
+| 32 | A block cache and ext2 mounted read-only | | |
 
 ## The subsystems
 
@@ -170,6 +171,8 @@ Docs 05 and 12.
 **`apic/ioapic.ign`.** The IOAPIC and its redirection entries. The header shows the 64-bit entry bit by bit. `route` writes the high half before the low half, because the low write is the one that unmasks the pin.
 
 **`pci/` and `virtio/`.** The first device found on a bus. `Pci::Devices::scan` reads each function's configuration through the ports 0xCF8/0xCFC, sizes its BARs with decoding off and walks its capability list; `mapBar` maps a BAR uncached from 0xFFFFA00000100000, since BARs can sit above 4 GiB where the direct map does not reach. `virtio/device.ign` finds the virtio structures through those capabilities and runs the start sequence of the virtio 1.1 specification (reset, features, one queue, DRIVER_OK); `virtio/block.ign` turns a read or a write into three descriptors (header, data, status byte), publishes them and sleeps until the device's interrupt wakes it, with a deadline on the TSC so a stuck device fails even while interrupts are off. The self-tests write only the disk whose serial reads `scratch`. Doc 31.
+
+**`dev/blocks.ign`, `ext2/` and `fs/mount.ign`.** The first file system on a disk. `Dev::Blocks` keeps 256 disk blocks of 4 KiB in frames, evicting the least recently used clean one; ext2's superblock, group descriptors, inode tables, directories and indirect blocks go through it. `ext2/reader.ign` checks the superblock (revision 1, 4 KiB blocks, 128-byte inodes, `filetype`; anything it does not know refuses the mount with a named reason), finds an inode in its group and maps a file block through the direct, single and double indirect blocks; `ext2/directory.ign` walks directory records, refusing a record that runs past its block. `Fs::Mount` mounts the disk whose serial is `data` at `/disk`: a node there is backed by an inode, a directory reads its records into child nodes on its first lookup, and a file page is read straight into its page cache frame. Every change under `/disk` is refused (`READ_ONLY`, `-EROFS`), in the order Linux uses. Doc 32.
 
 **`arch/x86_64/pit.ign`.** The 8254 timer as a stopwatch: channel 2, mode 0, polled through port `0x61`. Used once.
 
