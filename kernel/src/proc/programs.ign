@@ -166,7 +166,7 @@ namespace Proc::Programs {
     } else {
       // Loaded with the VFS lock let go, as `spawn` does: starting the
       // process takes the process table lock, which ranks below it.
-      id = Proc::Process::startElf(node, strings, stringBytes, count, Fs::Vfs::root());
+      id = Proc::Process::startElf(node, strings, stringBytes, count, Fs::Vfs::root(), null);
 
       Fs::Vfs::lock();
       Fs::Vfs::unpin(node);

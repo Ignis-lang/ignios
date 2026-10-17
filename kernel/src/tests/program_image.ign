@@ -239,7 +239,7 @@ namespace Tests::ProgramImage {
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
     let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
 
-    if (Proc::Process::startElf(broken, "pitbad" as *u8, 7, 1, Fs::Vfs::root()) != Proc::Process::NO_PROCESS) {
+    if (Proc::Process::startElf(broken, "pitbad" as *u8, 7, 1, Fs::Vfs::root(), null) != Proc::Process::NO_PROCESS) {
       @panic("program image self-test: a program whose entry is in its data started");
     }
 

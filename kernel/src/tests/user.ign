@@ -546,6 +546,8 @@ namespace Tests::User {
     let slotsAtStart: u64 = Proc::Process::usedSlots();
     let freeAtStart: u64 = Mm::Pmm::freeFrameCount();
     let heapAtStart: u64 = Mm::Heap::allocatedBytes();
+    let pipesAtStart: u64 = Fs::Pipes::liveCount();
+    let filesAtStart: u64 = Fs::Files::liveCount();
     let status: u64 = Proc::Programs::runNamed("nativetest");
 
     if (status != 0) {
@@ -563,6 +565,10 @@ namespace Tests::User {
 
     if (Proc::Process::usedSlots() != slotsAtStart) {
       @panic("user test: nativetest left process slots taken");
+    }
+
+    if (Fs::Pipes::liveCount() != pipesAtStart || Fs::Files::liveCount() != filesAtStart) {
+      @panic("user test: nativetest left a pipe or an open file alive");
     }
 
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
@@ -650,7 +656,7 @@ namespace Tests::User {
 
     Fs::Vfs::unlock();
 
-    if (Proc::Process::startElf(node, "nativetest" as *u8, 11, 1, Fs::Vfs::root()) != Proc::Process::NO_PROCESS) {
+    if (Proc::Process::startElf(node, "nativetest" as *u8, 11, 1, Fs::Vfs::root(), null) != Proc::Process::NO_PROCESS) {
       @panic("user test: the loader started a program with a broken IgniOS note");
     }
 

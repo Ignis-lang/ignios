@@ -308,7 +308,7 @@ namespace Proc::Process {
 
     Lib::Mem::copy(Boot::Hhdm::toVirtual(frame), code, length);
 
-    return launch(root, CODE_BASE, STACK_TOP - 8, ABI_LINUX, Fs::Vfs::root(), null);
+    return launch(root, CODE_BASE, STACK_TOP - 8, ABI_LINUX, Fs::Vfs::root(), null, null);
   }
 
   /// Starts a process from the ELF executable file `node` and a fresh stack
@@ -317,7 +317,10 @@ namespace Proc::Process {
   /// image regions hold it afterwards. The VFS lock is not held: the
   /// process table lock ranks below it. `strings` is the
   /// `stringBytes` bytes of the arguments, each one ended by a NUL, in order.
-  /// The process starts in the current directory `directory`.
+  /// The process starts in the current directory `directory`, with
+  /// descriptors 0, 1 and 2 on the open files `standard[0..3]`, or on a new
+  /// console when `standard` is null; the caller keeps its own references
+  /// on them either way.
   /// Prints what the loader mapped, or why it refused the file. Returns the
   /// process id, or `NO_PROCESS`.
   function startElf(
@@ -325,7 +328,8 @@ namespace Proc::Process {
     strings: *u8,
     stringBytes: u64,
     count: u64,
-    directory: *mut Fs::Node
+    directory: *mut Fs::Node,
+    standard: *mut *mut Fs::OpenFile
   ): u64 {
     if (count == 0 || count > MAX_ARGUMENTS || stringBytes > MAX_ARGUMENT_BYTES) {
       Drivers::Console::writeLine("elf: too many arguments");
@@ -380,7 +384,7 @@ namespace Proc::Process {
     Drivers::Console::write(loaded.abi == ABI_NATIVE ? ", abi native" : ", abi linux");
     Drivers::Console::writeLine("");
 
-    return launch(root, loaded.entry, stackPointer, loaded.abi, directory, image);
+    return launch(root, loaded.entry, stackPointer, loaded.abi, directory, image, standard);
   }
 
   /// Writes the initial stack of a program to the stack pages of `root`, the
@@ -480,7 +484,9 @@ namespace Proc::Process {
   /// thread. The image regions `staged` (null for a raw program) become the
   /// slot's regions after `Proc::Memory::reset`. The program starts at
   /// `entry` with `stackPointer` and speaks the system call ABI `abi`, in the
-  /// current directory `directory`. Returns the process id, or
+  /// current directory `directory`, with the standard open files
+  /// `standard` (null for a new console, `Fs::Files::openStandardWith`).
+  /// Returns the process id, or
   /// `NO_PROCESS`; on failure the space is destroyed and the staged regions
   /// dropped. The staged node counts are given back under the table lock,
   /// which ranks below the VFS lock that takes.
@@ -490,9 +496,10 @@ namespace Proc::Process {
     stackPointer: u64,
     abi: u64,
     directory: *mut Fs::Node,
-    staged: *mut Proc::StagedImage
+    staged: *mut Proc::StagedImage,
+    standard: *mut *mut Fs::OpenFile
   ): u64 {
-    return launchThread(root, entry, stackPointer, abi, directory, staged, Arch::ContextAsm::ignis_function_address(userMain));
+    return launchThread(root, entry, stackPointer, abi, directory, staged, standard, Arch::ContextAsm::ignis_function_address(userMain));
   }
 
   /// Makes a process of the empty address space `root` whose first thread
@@ -502,10 +509,13 @@ namespace Proc::Process {
   /// never by returning. Returns the process id, or `NO_PROCESS`; on
   /// failure the space is destroyed.
   function startKernel(root: u64, body: u64): u64 {
-    return launchThread(root, 0, 0, ABI_LINUX, Fs::Vfs::root(), null, body);
+    return launchThread(root, 0, 0, ABI_LINUX, Fs::Vfs::root(), null, null, body);
   }
 
-  /// `launch` with the first thread running `threadEntry(slot)`.
+  /// `launch` with the first thread running `threadEntry(slot)`. The table
+  /// lock is taken before the VFS lock, as everywhere. Every failure after
+  /// the standard descriptors are in place closes them with `closeAll`,
+  /// which drops only the table's own references.
   function launchThread(
     root: u64,
     entry: u64,
@@ -513,6 +523,7 @@ namespace Proc::Process {
     abi: u64,
     directory: *mut Fs::Node,
     staged: *mut Proc::StagedImage,
+    standard: *mut *mut Fs::OpenFile,
     threadEntry: u64
   ): u64 {
     let caller: u64 = currentId();
@@ -546,7 +557,7 @@ namespace Proc::Process {
 
     Proc::Memory::reset(slot);
 
-    if (Fs::Files::openStandard(slot) != Fs::Vfs::OK) {
+    if (Fs::Files::openStandardWith(slot, standard) != Fs::Vfs::OK) {
       (*process).state = FREE;
       dropImage(staged);
       Mm::AddressSpace::destroy(root);

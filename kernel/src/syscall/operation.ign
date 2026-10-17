@@ -121,4 +121,7 @@ namespace Syscall::Operation {
 
   /// Point a chosen descriptor at an open file.
   const DUPLICATE_TO: u8 = 34;
+
+  /// Start a program with chosen descriptors 0, 1 and 2.
+  const SPAWN_WITH: u8 = 35;
 }

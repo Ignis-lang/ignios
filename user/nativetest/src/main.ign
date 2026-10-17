@@ -40,6 +40,9 @@
 //! | 170-175 | `KILL` of an unknown id is `NOT_FOUND`; a child sleeping 10 000 s (a missing wake-up hangs the boot instead of passing late), a child spinning in ring 3, a child waiting for the keyboard and a child waiting for its own child (which sleeps 10 000 s, and is then killed as an orphan and freed) each end with status 137 right away; a process that kills itself ends with 137 |
 //! | 160-163 | `WAIT_ANY`: no child is `NO_CHILD`; a bad status pointer `BAD_ADDRESS`; with a quick child and a napping one, it returns the quick one first and then blocks until the napping one ends, each with its id and status |
 //! | 140-143 | parents: a grandchild is not the caller's child (`NO_CHILD`); an orphan is freed when it ends (`NOT_FOUND` afterwards); a child that ended before its parent is freed with the parent (`NOT_FOUND`) |
+//! | 210-212 | `PIPE`: two descriptors, kind 4 in `INFO`; bytes written to the write end come back from the read end; the end of file after the write end closes; a bad pointer is `BAD_ADDRESS` |
+//! | 213-215 | `DUP2`: onto an open descriptor (closed first) returns it and shares the pipe; `DUP2(fd, fd)` returns `fd`; a descriptor that is not open is `BAD_DESCRIPTOR` |
+//! | 216-219 | `SPAWN_WITH`: a child sees pipes as its descriptors 0 and 1 (`INFO` kind 4); `/bin/cat` reads `hello\n` from a pipe and writes it to another, then exits 0 at the end of file; a pipe the parent did not pass reaches the end of file when the parent closes its write end while the child runs; a bad descriptor is `BAD_DESCRIPTOR` and starts nothing (`WAIT_ANY` is `NO_CHILD`) |
 //! | 110-115 | `UNLINK` and `REMOVE_DIRECTORY`: a file, then `NOT_FOUND`; a directory as a file `IS_DIRECTORY`; a non-empty directory `NOT_EMPTY`; an open one `BUSY`; a file as a directory `NOT_DIRECTORY`; relative to a directory descriptor |
 //!
 //! The exit status is the number of the first check that failed, 0 when all
@@ -563,6 +566,103 @@ function checkKill(): void {
   expect(Sys::call1(Sys::WAIT, suicide), Sys::OK, 137, 175);
 }
 
+/// `PIPE` into the two words at `buffer() + 256`; returns the read end and
+/// writes the write end to `writer`.
+function makePipe(writer: *mut u64, status: u64): u64 {
+  let pair: u64 = buffer() + 256;
+
+  expect(Sys::call1(Sys::PIPE, pair), Sys::OK, 0, status);
+  *writer = word(pair, 8);
+
+  return word(pair, 0);
+}
+
+/// `SPAWN_WITH(path, length, arguments, bytes, count, files)` with the three
+/// descriptors `input`, `output` and `error`.
+function spawnWith(path: str, length: u64, arguments: str, bytes: u64, count: u64, input: u64, output: u64, error: u64): Sys::Result {
+  let files: *mut u64 = @pointerFromInteger<*mut u64>(buffer() + 384);
+
+  *files = input;
+  *(files + 1) = output;
+  *(files + 2) = error;
+
+  return Sys::call6(Sys::SPAWN_WITH, at(path), length, at(arguments), bytes, count, @integerFromPointer(files));
+}
+
+/// `PIPE`, `DUP2` and `SPAWN_WITH`.
+function checkPipes(): void {
+  let mut writer: u64 = 0;
+  let reader: u64 = makePipe(&mut writer as *mut u64, 210);
+
+  require(reader != writer && reader > 2 && writer > 2, 210);
+  expect(Sys::call2(Sys::INFO, reader, info()), Sys::OK, 0, 210);
+  require(word(info(), 0) == Sys::KIND_PIPE, 210);
+  expect(Sys::call3(Sys::WRITE, writer, at("pipe"), 4), Sys::OK, 4, 211);
+  expect(Sys::call3(Sys::READ, reader, buffer(), 100), Sys::OK, 4, 211);
+  require(same(buffer(), "pipe", 4), 211);
+  expect(Sys::call1(Sys::PIPE, 1), Sys::BAD_ADDRESS, 0, 212);
+
+  let file: u64 = succeed(open("/etc/motd", 9, Sys::OPEN_READ), 213);
+
+  expect(Sys::call2(Sys::DUPLICATE_TO, writer, file), Sys::OK, file, 213);
+  expect(Sys::call3(Sys::WRITE, file, at("dup"), 3), Sys::OK, 3, 213);
+  expect(Sys::call3(Sys::READ, reader, buffer(), 100), Sys::OK, 3, 213);
+  require(same(buffer(), "dup", 3), 213);
+  expect(Sys::call2(Sys::DUPLICATE_TO, writer, writer), Sys::OK, writer, 214);
+  expect(Sys::call2(Sys::DUPLICATE_TO, 99, file), Sys::BAD_DESCRIPTOR, 0, 215);
+  succeed(Sys::call1(Sys::CLOSE, file), 215);
+  succeed(Sys::call1(Sys::CLOSE, writer), 212);
+  expect(Sys::call3(Sys::READ, reader, buffer(), 100), Sys::OK, 0, 212);
+  succeed(Sys::call1(Sys::CLOSE, reader), 212);
+
+  checkSpawnWith();
+}
+
+/// `SPAWN_WITH`.
+function checkSpawnWith(): void {
+  let mut inWriter: u64 = 0;
+  let inReader: u64 = makePipe(&mut inWriter as *mut u64, 216);
+  let mut outWriter: u64 = 0;
+  let outReader: u64 = makePipe(&mut outWriter as *mut u64, 216);
+  let kinds: u64 = succeed(spawnWith("/bin/nativetest", 15, "nativetest\0kinds", 17, 2, inReader, outWriter, Sys::STDERR), 216);
+
+  expect(Sys::call1(Sys::WAIT, kinds), Sys::OK, 44, 216);
+
+  // A pipe the child is not given: it must reach its end of file when this
+  // process closes the write end, while the child still runs.
+  let mut otherWriter: u64 = 0;
+  let otherReader: u64 = makePipe(&mut otherWriter as *mut u64, 218);
+  let cat: u64 = succeed(spawnWith("/bin/cat", 8, "cat", 4, 1, inReader, outWriter, Sys::STDERR), 217);
+
+  succeed(Sys::call1(Sys::CLOSE, inReader), 217);
+  succeed(Sys::call1(Sys::CLOSE, outWriter), 217);
+  succeed(Sys::call1(Sys::CLOSE, otherWriter), 218);
+  expect(Sys::call3(Sys::READ, otherReader, buffer(), 100), Sys::OK, 0, 218);
+  succeed(Sys::call1(Sys::CLOSE, otherReader), 218);
+
+  expect(Sys::call3(Sys::WRITE, inWriter, at("hello\n"), 6), Sys::OK, 6, 217);
+  succeed(Sys::call1(Sys::CLOSE, inWriter), 217);
+
+  let mut total: u64 = 0;
+
+  while (true) {
+    let got: u64 = succeed(Sys::call3(Sys::READ, outReader, buffer() + total, 100), 217);
+
+    if (got == 0) {
+      break;
+    }
+
+    total += got;
+  }
+
+  require(total == 6 && same(buffer(), "hello\n", 6), 217);
+  expect(Sys::call1(Sys::WAIT, cat), Sys::OK, 0, 217);
+  succeed(Sys::call1(Sys::CLOSE, outReader), 217);
+
+  expect(spawnWith("/bin/pwd", 8, "pwd", 4, 1, Sys::STDIN, 99, Sys::STDERR), Sys::BAD_DESCRIPTOR, 0, 219);
+  expect(Sys::call1(Sys::WAIT_ANY, buffer()), Sys::NO_CHILD, 0, 219);
+}
+
 /// The helper modes of `checkParents` and `checkKill`. Returns the exit
 /// status.
 function helper(mode: *u8): u64 {
@@ -598,6 +698,16 @@ function helper(mode: *u8): u64 {
   if (length == 7 && same(@integerFromPointer(mode), "suicide", 7)) {
     Sys::call1(Sys::KILL, succeed(Sys::call0(Sys::PROCESS_ID), 154));
     return 0;
+  }
+
+  if (length == 5 && same(@integerFromPointer(mode), "kinds", 5)) {
+    succeed(Sys::call2(Sys::INFO, Sys::STDIN, info()), 155);
+
+    let input: u64 = word(info(), 0);
+
+    succeed(Sys::call2(Sys::INFO, Sys::STDOUT, info()), 155);
+
+    return input * 10 + word(info(), 0);
   }
 
   if (length == 3 && same(@integerFromPointer(mode), "nap", 3)) {
@@ -664,6 +774,7 @@ function main(count: u64, values: *u64): u64 {
   checkParents();
   checkWaitAny();
   checkKill();
+  checkPipes();
 
   Io::print("nativetest: every native call, its arguments and its status codes behave as specified\n");
 

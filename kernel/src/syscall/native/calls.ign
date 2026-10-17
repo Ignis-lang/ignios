@@ -80,6 +80,20 @@
 //! slot; another process's child is `NO_CHILD`. A child that ends after its
 //! parent is freed on its own, so no slot stays taken.
 //!
+//! **Spawn with** (`SPAWN_WITH`) takes the same arguments and a pointer to
+//! three 8-byte descriptors of the caller: the child's descriptors 0, 1
+//! and 2 share their open files (offset and flags), and the child gets no
+//! other descriptor. A descriptor that is not open is `BAD_DESCRIPTOR`,
+//! and no process starts. `SPAWN` gives the child a fresh console instead.
+//!
+//! **Pipe** writes the read end and then the write end, as two 8-byte
+//! descriptors, to its pointer; a pointer that cannot take 16 bytes is
+//! `BAD_ADDRESS` and leaves nothing open. **Dup2** points the target at the
+//! open file of the descriptor, closing the target first when it is open,
+//! and returns the target; the same descriptor twice returns it unchanged
+//! when it is open. A descriptor that is not open, or a target of 256 or
+//! more, is `BAD_DESCRIPTOR`.
+//!
 //! **Sleep** takes a plain count of nanoseconds, rounded up to whole timer
 //! ticks and capped at a million seconds.
 
@@ -141,6 +155,7 @@ namespace Syscall::Native {
     let third: u64 = (*frame).rdx;
     let fourth: u64 = (*frame).r10;
     let fifth: u64 = (*frame).r8;
+    let sixth: u64 = (*frame).r9;
     let mut value: u64 = 0;
     let mut status: u64 = Fs::Vfs::OK;
     let valuePointer: *mut u64 = &mut value as *mut u64;
@@ -172,7 +187,14 @@ namespace Syscall::Native {
     } else if (operation == Operation::UNMAP) {
       status = Syscall::Core::unmap(first, second);
     } else if (operation == Operation::SPAWN) {
-      status = spawn(first, second, third, fourth, fifth, valuePointer);
+      status = spawn(first, second, third, fourth, fifth, 0, valuePointer);
+    } else if (operation == Operation::SPAWN_WITH) {
+      status = sixth == 0 ? Syscall::Core::BAD_ADDRESS : spawn(first, second, third, fourth, fifth, sixth, valuePointer);
+    } else if (operation == Operation::PIPE) {
+      status = pipe(first);
+    } else if (operation == Operation::DUPLICATE_TO) {
+      status = Fs::Files::duplicateTo(Proc::Process::currentSlot(), first, second);
+      value = second;
     } else if (operation == Operation::WAIT) {
       status = wait(first, valuePointer);
     } else if (operation == Operation::WAIT_ANY) {
@@ -404,8 +426,10 @@ namespace Syscall::Native {
   /// the program at `path`, relative to the current directory, with the
   /// `argumentCount` NUL-terminated strings packed in the `argumentBytes`
   /// bytes at `arguments` (argument 0 is the program name). The new process
-  /// starts in the caller's current directory with fresh descriptors 0 to 2.
-  /// Returns the lookup codes, `IS_DIRECTORY`, `BAD_ADDRESS`, `BUSY` for a
+  /// starts in the caller's current directory with fresh descriptors 0 to 2,
+  /// or, for `SPAWN_WITH`, with the open files of the three caller
+  /// descriptors at the user address `files` (0 for `SPAWN`).
+  /// Returns `BAD_DESCRIPTOR` for one of them that is not open, then the lookup codes, `IS_DIRECTORY`, `BAD_ADDRESS`, `BUSY` for a
   /// file mapped writable and shared (Linux `ETXTBSY`), and `INVALID`
   /// for arguments that are not exactly `argumentCount` strings, more than
   /// `MAX_ARGUMENTS` of them or `MAX_ARGUMENT_BYTES` bytes, or a file the
@@ -416,6 +440,7 @@ namespace Syscall::Native {
     arguments: u64,
     argumentBytes: u64,
     argumentCount: u64,
+    files: u64,
     id: *mut u64
   ): u64 {
     if (argumentCount == 0 || argumentCount > Proc::Process::MAX_ARGUMENTS || argumentBytes == 0 || argumentBytes > Proc::Process::MAX_ARGUMENT_BYTES) {
@@ -423,16 +448,39 @@ namespace Syscall::Native {
     }
 
     let table: u64 = Proc::Process::currentSlot();
+    let mut descriptors: u64[3];
+    let mut standard: u64[3];
+    let opened: *mut *mut Fs::OpenFile = &mut standard as *mut u64 as *mut *mut Fs::OpenFile;
+    let given: *mut *mut Fs::OpenFile = files == 0 ? null : opened;
+
+    if (files != 0 && !Proc::User::copyFromUser(Proc::Process::currentRoot(), &mut descriptors as *mut u8, files, 24)) {
+      return Syscall::Core::BAD_ADDRESS;
+    }
+
     let mut node: *mut Fs::Node = null;
 
     Fs::Vfs::lock();
 
-    let mut status: u64 = findProgram(table, path, length, &mut node as *mut *mut Fs::Node);
+    // The references are taken in the same locked step that finds the
+    // descriptors, so a sibling's close cannot free the open files first.
+    let mut status: u64 = files == 0 ? Fs::Vfs::OK : Fs::Files::takeLocked(table, &descriptors as *u64, 3, opened);
+
+    if (status == Fs::Vfs::OK) {
+      status = findProgram(table, path, length, &mut node as *mut *mut Fs::Node);
+
+      if (status != Fs::Vfs::OK && given != null) {
+        Fs::Files::dropAllLocked(opened, 3);
+      }
+    }
 
     // A file mapped writable and shared cannot become a program (Linux
     // `ETXTBSY`); the pin then keeps a new such mapping out.
     if (status == Fs::Vfs::OK && (*node).sharedWriters > 0) {
       status = Fs::Vfs::BUSY;
+
+      if (given != null) {
+        Fs::Files::dropAllLocked(opened, 3);
+      }
     }
 
     if (status == Fs::Vfs::OK) {
@@ -448,13 +496,47 @@ namespace Syscall::Native {
     // The program is loaded with the VFS lock let go: starting a process
     // takes the process table lock, which ranks below it. The pin keeps the
     // file from being removed or written meanwhile.
-    let result: u64 = spawnPinned(node, arguments, argumentBytes, argumentCount, table, id);
+    let result: u64 = spawnPinned(node, arguments, argumentBytes, argumentCount, table, given, id);
 
+    // The child's table took its own references; these were only held
+    // across the start, on success and failure alike.
     Fs::Vfs::lock();
     Fs::Vfs::unpin(node);
+
+    if (given != null) {
+      Fs::Files::dropAllLocked(opened, 3);
+    }
+
     Fs::Vfs::unlock();
 
     return result;
+  }
+
+  /// `PIPE(descriptors)`.
+  function pipe(address: u64): u64 {
+    let root: u64 = Proc::Process::currentRoot();
+    let table: u64 = Proc::Process::currentSlot();
+
+    if (!Proc::User::isAccessible(root, address, 16, true)) {
+      return Syscall::Core::BAD_ADDRESS;
+    }
+
+    let mut pair: u64[2];
+    let ends: *mut u64 = &mut pair as *mut u64;
+    let status: u64 = Fs::Files::openPipe(table, false, ends, ends + 1);
+
+    if (status != Fs::Vfs::OK) {
+      return status;
+    }
+
+    // A sibling may unmap the array after the check.
+    if (!Proc::User::copyToUser(root, address, &pair as *u8, 16)) {
+      Fs::Files::close(table, *ends);
+      Fs::Files::close(table, *(ends + 1));
+      return Syscall::Core::BAD_ADDRESS;
+    }
+
+    return Fs::Vfs::OK;
   }
 
   /// Finds the regular file that the user path names for `spawn`. The VFS
@@ -481,13 +563,15 @@ namespace Syscall::Native {
   }
 
   /// The rest of `spawn`, with `node` pinned: copies the arguments and
-  /// starts the program.
+  /// starts the program with the standard open files `standard` (null for
+  /// the console).
   function spawnPinned(
     node: *mut Fs::Node,
     arguments: u64,
     argumentBytes: u64,
     argumentCount: u64,
     table: u64,
+    standard: *mut *mut Fs::OpenFile,
     id: *mut u64
   ): u64 {
     let strings: *mut u8 = Mm::Heap::allocate(argumentBytes, 16);
@@ -506,7 +590,7 @@ namespace Syscall::Native {
       return Fs::Vfs::INVALID;
     }
 
-    let started: u64 = Proc::Process::startElf(node, strings as *u8, argumentBytes, argumentCount, Fs::Files::currentDirectory(table));
+    let started: u64 = Proc::Process::startElf(node, strings as *u8, argumentBytes, argumentCount, Fs::Files::currentDirectory(table), standard);
 
     Mm::Heap::free(strings);
 

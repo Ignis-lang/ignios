@@ -32,7 +32,8 @@
 //! | 5    | `NAME_TOO_LONG`  | | 14   | `NOT_SUPPORTED`  |
 //! | 6    | `NO_MEMORY`      | | 15   | `NO_DEVICE`      |
 //! | 7    | `NOT_EMPTY`      | | 16   | `ACCESS`         |
-//! | 8    | `INVALID`        | |      |                  |
+//! | 8    | `INVALID`        | | 17   | `BUSY`           |
+//! | 18   | `NO_CHILD`       | | 19   | `WOULD_BLOCK`    |
 //!
 //! The table is `kernel/src/syscall/native/status.ign`; numbers never change.
 
@@ -156,6 +157,15 @@ export namespace Sys {
   /// End a process.
   const KILL: u64 = 23;
 
+  /// Make a pipe.
+  const PIPE: u64 = 24;
+
+  /// Point a chosen descriptor at an open file.
+  const DUPLICATE_TO: u64 = 25;
+
+  /// Start a program with chosen descriptors 0, 1 and 2.
+  const SPAWN_WITH: u64 = 26;
+
   /// Descriptor 0, the console, which reads as empty.
   const STDIN: u64 = 0;
 
@@ -252,6 +262,9 @@ export namespace Sys {
   /// A device (the console).
   const KIND_DEVICE: u64 = 3;
 
+  /// A pipe end.
+  const KIND_PIPE: u64 = 4;
+
   /// Status codes (kernel/src/syscall/native/status.ign). Success.
   const OK: u64 = 0;
 
@@ -308,6 +321,9 @@ export namespace Sys {
 
   /// The process is not a child of the caller, or the caller has none.
   const NO_CHILD: u64 = 18;
+
+  /// A non-blocking pipe end has no data or no room.
+  const WOULD_BLOCK: u64 = 19;
 
   /// The portable error names, as in the Linux flavour, with native values.
   const ENOENT: i64 = 1;
@@ -409,6 +425,21 @@ export namespace Sys {
     fifth: u64
   ): Sys::Result {
     asm (number in rax, first in rdi, second in rsi, third in rdx, fourth in r10, fifth in r8) -> (status: u64 in rax, value: u64 in rdx) clobber(rcx, r11, memory) { syscall }
+
+    return Sys::Result { status: status, value: value };
+  }
+
+  /// A call with six arguments; the sixth goes in R9.
+  function call6(
+    number: u64,
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+    fifth: u64,
+    sixth: u64
+  ): Sys::Result {
+    asm (number in rax, first in rdi, second in rsi, third in rdx, fourth in r10, fifth in r8, sixth in r9) -> (status: u64 in rax, value: u64 in rdx) clobber(rcx, r11, memory) { syscall }
 
     return Sys::Result { status: status, value: value };
   }
@@ -583,6 +614,28 @@ export namespace Sys {
     return portable(call5(SPAWN, @integerFromPointer(path), length(path), @integerFromPointer(arguments), bytes, count));
   }
 
+  /// `spawn` with the child's descriptors 0, 1 and 2 sharing the open files
+  /// of the caller's descriptors `files[0]`, `files[1]` and `files[2]`.
+  /// Returns the process id, or the negated status (`BAD_DESCRIPTOR` when
+  /// one of them is not open; no process is started then).
+  function spawnWith(path: *u8, arguments: *u8, bytes: u64, count: u64, files: *u64): i64 {
+    return portable(call6(SPAWN_WITH, @integerFromPointer(path), length(path), @integerFromPointer(arguments), bytes, count, @integerFromPointer(files)));
+  }
+
+  /// `PIPE(descriptors)`: makes a pipe, writes its read end to
+  /// `descriptors[0]` and its write end to `descriptors[1]`, and returns 0,
+  /// or the negated status.
+  function pipe(descriptors: *mut u64): i64 {
+    return portable(call1(PIPE, @integerFromPointer(descriptors)));
+  }
+
+  /// `DUP2(descriptor, target)`: points `target` at the open file of
+  /// `descriptor`, closing it first when open, and returns `target`, or the
+  /// negated status.
+  function duplicateTo(descriptor: u64, target: u64): i64 {
+    return portable(call2(DUPLICATE_TO, descriptor, target));
+  }
+
   /// Waits until process `id` has ended and returns its exit status, or the
   /// negated status.
   function wait(id: u64): i64 {
@@ -627,6 +680,7 @@ export namespace Sys {
       ACCESS -> "Permission denied",
       BUSY -> "Device or resource busy",
       NO_CHILD -> "No child processes",
+      WOULD_BLOCK -> "Resource temporarily unavailable",
       _ -> "Unknown error",
     };
   }

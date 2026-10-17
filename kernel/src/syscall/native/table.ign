@@ -41,6 +41,9 @@
 //! | 21     | `WAIT`           | process id                                  | its exit status |
 //! | 22     | `WAIT_ANY`       | status pointer                              | the id of the child that ended; its status at the pointer |
 //! | 23     | `KILL`           | process id                                  | 0; the process ends with status 137 |
+//! | 24     | `PIPE`           | pointer to two 8-byte descriptors           | 0; the read end, then the write end, at the pointer |
+//! | 25     | `DUP2`           | descriptor, target                          | the target     |
+//! | 26     | `SPAWN_WITH`     | path, path length, arguments, argument bytes, argument count, pointer to three descriptors | the process id |
 //!
 //! Paths are a pointer and a length, not NUL-terminated strings. The
 //! directory argument is a descriptor open on a directory, `ROOT` (all bits
@@ -132,6 +135,15 @@ namespace Syscall::Native {
   /// End a process.
   const NUMBER_KILL: u64 = 23;
 
+  /// Make a pipe.
+  const NUMBER_PIPE: u64 = 24;
+
+  /// Point a chosen descriptor at an open file.
+  const NUMBER_DUP2: u64 = 25;
+
+  /// Start a program with chosen descriptors 0, 1 and 2.
+  const NUMBER_SPAWN_WITH: u64 = 26;
+
   /// Fills the table.
   function initialize(): void {
     let table: *mut u8 = tableBase();
@@ -160,6 +172,9 @@ namespace Syscall::Native {
     *(table + NUMBER_WAIT) = Operation::WAIT;
     *(table + NUMBER_WAIT_ANY) = Operation::WAIT_ANY;
     *(table + NUMBER_KILL) = Operation::KILL;
+    *(table + NUMBER_PIPE) = Operation::PIPE;
+    *(table + NUMBER_DUP2) = Operation::DUPLICATE_TO;
+    *(table + NUMBER_SPAWN_WITH) = Operation::SPAWN_WITH;
   }
 
   /// The first byte of the table.

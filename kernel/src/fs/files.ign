@@ -285,6 +285,90 @@ namespace Fs::Files {
     return Fs::Vfs::OK;
   }
 
+  /// `openStandard` with descriptors 0, 1 and 2 pointing at the open files
+  /// `standard[0]`, `standard[1]` and `standard[2]` instead of a new
+  /// console; each gets a reference of its own, so the caller keeps
+  /// whatever references it holds. A null `standard` is `openStandard`.
+  function openStandardWith(table: u64, standard: *mut *mut Fs::OpenFile): u64 {
+    if (standard == null) {
+      return openStandard(table);
+    }
+
+    Fs::Vfs::lock();
+
+    let result: u64 = openStandardWithLocked(table, standard);
+
+    Fs::Vfs::unlock();
+
+    return result;
+  }
+
+  /// The body of `openStandardWith`, with the VFS lock held.
+  function openStandardWithLocked(table: u64, standard: *mut *mut Fs::OpenFile): u64 {
+    if (table >= MAX_TABLES) {
+      return Fs::Vfs::INVALID;
+    }
+
+    // As in `openStandardLocked`: a stale read cancel of the slot's previous
+    // process must not reach the new one, whatever its descriptor 0 is.
+    Fs::Tty::forget(table + 1);
+
+    if (*capacityPointer(table) == 0 && !grow(table, INITIAL_DESCRIPTORS)) {
+      return Fs::Vfs::NO_MEMORY;
+    }
+
+    let mut descriptor: u64 = 0;
+
+    while (descriptor < 3) {
+      let file: *mut Fs::OpenFile = *(standard + descriptor);
+
+      (*file).references += 1;
+      setEntry(table, descriptor, file);
+      descriptor += 1;
+    }
+
+    return Fs::Vfs::OK;
+  }
+
+  /// Takes a reference on the open file of each of the `count` descriptors
+  /// at `descriptors` in `table` and writes them to `files`, with the VFS
+  /// lock held. Returns `BAD_DESCRIPTOR`, with no reference taken, when one
+  /// is not open.
+  function takeLocked(table: u64, descriptors: *u64, count: u64, files: *mut *mut Fs::OpenFile): u64 {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      if (getLocked(table, *(descriptors + index)) == null) {
+        return BAD_DESCRIPTOR;
+      }
+
+      index += 1;
+    }
+
+    index = 0;
+
+    while (index < count) {
+      let file: *mut Fs::OpenFile = getLocked(table, *(descriptors + index));
+
+      (*file).references += 1;
+      *(files + index) = file;
+      index += 1;
+    }
+
+    return Fs::Vfs::OK;
+  }
+
+  /// Drops the references `takeLocked` took on the `count` open files at
+  /// `files`, with the VFS lock held.
+  function dropAllLocked(files: *mut *mut Fs::OpenFile, count: u64): void {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      dropLocked(*(files + index));
+      index += 1;
+    }
+  }
+
   /// Closes every descriptor of `table`.
   function closeAll(table: u64): void {
     Fs::Vfs::lock();
