@@ -31,7 +31,9 @@ SERIAL_LOG := $(BUILD)/serial.log
 OVMF_VARS_COPY := $(BUILD)/ovmf-vars.fd
 SCREEN_PPM := $(BUILD)/screen.ppm
 SCREEN_PNG := $(BUILD)/screen.png
-HEADLESS_SECONDS ?= 15
+# The boot runs every self-test before the prompt; on a loaded host it can take
+# well over 15 s, so the headless targets allow 30 s by default.
+HEADLESS_SECONDS ?= 30
 
 # Every kernel source file. Listing them makes `make` rebuild when any changes.
 IGNIS_SOURCES := $(sort $(shell find kernel/src -name '*.ign'))
@@ -244,8 +246,8 @@ keytest: $(IMAGE) $(OVMF_VARS_COPY)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
 	@echo "wrote $(SCREEN_PNG)"
 
-# Boots without a display, types a shell session (cat, ls, touch, mkdir and
-# their errors) through the QEMU monitor and checks the serial log.
+# Boots without a display, types a shell session (cat, ls, touch, mkdir,
+# pipes, redirections and their errors) through the QEMU monitor and checks the serial log.
 shelltest: $(IMAGE) $(OVMF_VARS_COPY)
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
