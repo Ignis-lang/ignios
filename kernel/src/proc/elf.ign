@@ -650,16 +650,21 @@ namespace Proc::Elf {
     (*result).segments += 1;
     (*result).pages += (end - first) / PAGE_SIZE;
 
-    Drivers::Console::write("elf: PT_LOAD ");
-    Drivers::Console::writeHex(address);
-    Drivers::Console::write(" file ");
-    Drivers::Console::writeDecimal(fileSize);
-    Drivers::Console::write(" mem ");
-    Drivers::Console::writeDecimal(memorySize);
-    Drivers::Console::write(" ");
-    Drivers::Console::write("r");
-    Drivers::Console::write((flags & FLAG_WRITE) != 0 ? "w" : "-");
-    Drivers::Console::writeLine((flags & FLAG_EXECUTE) != 0 ? "x" : "-");
+    // One console hold for the whole line: another process's lines must not
+    // land in the middle of it.
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("elf: PT_LOAD ");
+    Drivers::Console::putHex(address);
+    Drivers::Console::putText(" file ");
+    Drivers::Console::putDecimal(fileSize);
+    Drivers::Console::putText(" mem ");
+    Drivers::Console::putDecimal(memorySize);
+    Drivers::Console::putText(" r");
+    Drivers::Console::putText((flags & FLAG_WRITE) != 0 ? "w" : "-");
+    Drivers::Console::putText((flags & FLAG_EXECUTE) != 0 ? "x" : "-");
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
 
     return OK;
   }

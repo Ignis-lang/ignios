@@ -429,7 +429,10 @@ namespace Drivers::Console {
 
   /// Takes the console lock with `lockIrq` and then the serial port: the
   /// screen and its serial mirror change together, and a line is never
-  /// interleaved with another processor's or an interrupt handler's. Returns
+  /// interleaved with another processor's or an interrupt handler's. A
+  /// caller that builds one line from several pieces takes it once, writes
+  /// them with `put`, `putText`, `putDecimal` and `putHex`, and gives it back
+  /// with `release`; it must not call the other functions in between. Returns
   /// whether it took them: once the panic report bypassed the locks it takes
   /// nothing and returns false.
   function acquire(): boolean {
@@ -482,6 +485,16 @@ namespace Drivers::Console {
       put(*cursor);
       cursor = cursor + 1;
     }
+  }
+
+  /// `writeDecimal` with the console held.
+  function putDecimal(value: u64): void {
+    Lib::Format::decimal(value, put);
+  }
+
+  /// `writeHex` with the console held.
+  function putHex(value: u64): void {
+    Lib::Format::hexadecimal(value, put);
   }
 
   /// Sends `character` to COM1 with the same editing a terminal would do:

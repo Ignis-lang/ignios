@@ -348,8 +348,12 @@ namespace Proc::Process {
     let error: u64 = Proc::Elf::load(node, root, image, &mut loaded as *mut Proc::LoadedImage);
 
     if (error != Proc::Elf::OK) {
-      Drivers::Console::write("elf: ");
-      Drivers::Console::writeLine(Proc::Elf::describe(error));
+      let held: boolean = Drivers::Console::acquire();
+
+      Drivers::Console::putText("elf: ");
+      Drivers::Console::putText(Proc::Elf::describe(error));
+      Drivers::Console::put(Drivers::Console::NEWLINE);
+      Drivers::Console::release(held);
       Proc::Memory::dropStaged(image);
       Mm::AddressSpace::destroy(root);
       return NO_PROCESS;
@@ -362,27 +366,35 @@ namespace Proc::Process {
       return NO_PROCESS;
     }
 
-    Drivers::Console::write("elf: ");
-    Drivers::Console::writeDecimal(loaded.segments);
-    Drivers::Console::write(" segments, ");
-    Drivers::Console::writeDecimal(loaded.pages);
-    Drivers::Console::write(" pages, entry ");
-    Drivers::Console::writeHex(loaded.entry);
     let stackPointer: u64 = buildStack(root, strings, stringBytes, count, loaded.entry);
 
+    // The report is one line under one console hold, written once the
+    // stack is built: building it allocates, which a held spinlock forbids.
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("elf: ");
+    Drivers::Console::putDecimal(loaded.segments);
+    Drivers::Console::putText(" segments, ");
+    Drivers::Console::putDecimal(loaded.pages);
+    Drivers::Console::putText(" pages, entry ");
+    Drivers::Console::putHex(loaded.entry);
+
     if (stackPointer == 0) {
-      Drivers::Console::writeLine("elf: out of memory for the arguments");
+      Drivers::Console::putText("elf: out of memory for the arguments");
+      Drivers::Console::put(Drivers::Console::NEWLINE);
+      Drivers::Console::release(held);
       Proc::Memory::dropStaged(image);
       Mm::AddressSpace::destroy(root);
       return NO_PROCESS;
     }
 
-    Drivers::Console::write(", stack pointer ");
-    Drivers::Console::writeHex(stackPointer);
-    Drivers::Console::write(", argc ");
-    Drivers::Console::writeDecimal(count);
-    Drivers::Console::write(loaded.abi == ABI_NATIVE ? ", abi native" : ", abi linux");
-    Drivers::Console::writeLine("");
+    Drivers::Console::putText(", stack pointer ");
+    Drivers::Console::putHex(stackPointer);
+    Drivers::Console::putText(", argc ");
+    Drivers::Console::putDecimal(count);
+    Drivers::Console::putText(loaded.abi == ABI_NATIVE ? ", abi native" : ", abi linux");
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
 
     return launch(root, loaded.entry, stackPointer, loaded.abi, directory, image, standard);
   }
@@ -902,17 +914,15 @@ namespace Proc::Process {
     Sched::Scheduler::setProcess(0);
     Sched::Mutex::unlock(tableLock());
 
-    Drivers::Console::write("process ");
-    Drivers::Console::writeDecimal(id);
+    // One console hold for the whole line, as the ELF report.
+    let held: boolean = Drivers::Console::acquire();
 
-    if (killed) {
-      Drivers::Console::write(" killed, status ");
-    } else {
-      Drivers::Console::write(" exited with status ");
-    }
-
-    Drivers::Console::writeDecimal(finalStatus);
-    Drivers::Console::writeLine("");
+    Drivers::Console::putText("process ");
+    Drivers::Console::putDecimal(id);
+    Drivers::Console::putText(killed ? " killed, status " : " exited with status ");
+    Drivers::Console::putDecimal(finalStatus);
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
 
     Sched::Scheduler::exitCurrent();
   }

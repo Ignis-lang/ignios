@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boots QEMU headless, waits for the console prompt on COM1, types a fixed
 # shell session through the QEMU monitor and checks that the serial log shows
-# what `cat`, `ls`, `touch` and `mkdir` must print, their errors included.
+# what `cat`, `ls`, `touch`, `mkdir` and the shell's pipes and redirections
+# must print, their errors included.
 #
 # Usage: scripts/shelltest.sh <serial-log> <timeout-seconds> -- <qemu command...>
 #
@@ -27,9 +28,10 @@ shift 3
 # word without a slash is a program in /bin, `cd` and `exit` are built in.
 # The last entries end the shell with Ctrl+D, run one command in the kernel
 # terminal that takes over, start a second shell from it and end that one
-# with `exit 3`. An entry with `|` types more lines after the command,
+# with `exit 3`. An entry with `;` types more lines after the command,
 # for a program that reads the keyboard: each part is typed and followed by
-# Enter, and `^D` is Ctrl+D (the end of input).
+# Enter, and `^D` is Ctrl+D (the end of input). `|`, `<` and `>` are typed
+# with Shift, as pipes and redirections of the shell.
 commands=(
   "cat /etc/motd"
   "ls /"
@@ -55,9 +57,25 @@ commands=(
   "rmdir /tmp"
   "ls /"
   "pwd"
+  "ls /bin | cat"
+  "cat < /etc/motd"
+  "cat /etc/motd > /out"
+  "cat /out"
+  "cat /etc/motd >> /out"
+  "cat /out"
+  "cat < /etc/motd | cat | cat > /out2"
+  "cat /out2"
+  "cat < /nope"
+  "| cat"
+  "cat |"
+  "cat >"
+  "nope | cat"
+  "cd / | cat"
+  "rm /out /out2"
+  "ls /"
   "threadtest"
-  "cat|hello from the keyboard|^D"
-  "cat|^D"
+  "cat;hello from the keyboard;^D"
+  "cat;^D"
   "cd /etc"
   "pwd"
   "cat motd"
@@ -170,6 +188,65 @@ S0
 > pwd
 /
 S0
+> ls /bin | cat
+cat
+fstest
+hello
+ls
+mkdir
+mmtest
+nativetest
+pwd
+reboot
+rm
+rmdir
+sh
+shutdown
+stress
+threadtest
+touch
+S0
+S0
+> cat < /etc/motd
+Welcome to IgniOS\.
+S0
+> cat /etc/motd > /out
+S0
+> cat /out
+Welcome to IgniOS\.
+S0
+> cat /etc/motd >> /out
+S0
+> cat /out
+Welcome to IgniOS\.
+Welcome to IgniOS\.
+S0
+> cat < /etc/motd | cat | cat > /out2
+S0
+S0
+S0
+> cat /out2
+Welcome to IgniOS\.
+S0
+> cat < /nope
+sh: /nope: No such file or directory
+> | cat
+sh: syntax error near unexpected token '"'"'\|'"'"'
+> cat |
+sh: syntax error near unexpected token '"'"'newline'"'"'
+> cat >
+sh: syntax error near unexpected token '"'"'newline'"'"'
+> nope | cat
+sh: nope: command not found
+> cd / | cat
+sh: cd: only allowed as a whole line
+> rm /out /out2
+S0
+> ls /
+bin
+etc
+dev
+S0
 > threadtest
 threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected
 S0
@@ -251,6 +328,9 @@ keys_for() {
       "/") echo slash ;;
       ".") echo dot ;;
       "-") echo minus ;;
+      "|") echo shift-backslash ;;
+      "<") echo shift-comma ;;
+      ">") echo shift-dot ;;
       *) echo "shelltest: no key for '$character'" >&2; exit 2 ;;
     esac
   done
@@ -272,7 +352,7 @@ send_monitor_commands() {
     local first=1
     local part
 
-    IFS="|" read -r -a parts <<< "$command"
+    IFS=";" read -r -a parts <<< "$command"
 
     for part in "${parts[@]}"; do
       if [ "$first" -eq 0 ]; then
@@ -336,6 +416,9 @@ def blocks(source):
 
 
 def pattern(entry):
+    if entry.startswith("> "):
+        return re.escape(entry)
+
     if entry.startswith("S") and entry[1:].isdigit():
         return r"process \d+ exited with status " + entry[1:]
 
@@ -355,7 +438,21 @@ for index, block in enumerate(wanted):
     if got[0] != block[0]:
         sys.exit(f"shelltest: expected the command {block[0]!r}, got {got[0]!r}")
 
-    if len(got) != len(block) or not all(re.fullmatch(pattern(want), line) for want, line in zip(block, got)):
+    # The stages of a pipeline end in any order, and the kernel's exit
+    # lines may come before or after what the last stage printed: those
+    # lines are compared apart from the rest, which keeps its order.
+    if "|" in block[0][2:]:
+        end = r"process \d+ exited with status (\d+)"
+        want_ends = sorted(entry[1:] for entry in block if entry.startswith("S") and entry[1:].isdigit())
+        want_rest = [entry for entry in block if not (entry.startswith("S") and entry[1:].isdigit())]
+        got_ends = sorted(re.fullmatch(end, line).group(1) for line in got if re.fullmatch(end, line))
+        got_rest = [line for line in got if not re.fullmatch(end, line)]
+        same = got_ends == want_ends
+        same = same and len(got_rest) == len(want_rest) and all(re.fullmatch(pattern(want), line) for want, line in zip(want_rest, got_rest))
+    else:
+        same = len(got) == len(block) and all(re.fullmatch(pattern(want), line) for want, line in zip(block, got))
+
+    if not same:
         print("\n".join(got))
         sys.exit(f"shelltest: {block[0]!r} printed {got[1:]!r}, expected {block[1:]!r}")
 

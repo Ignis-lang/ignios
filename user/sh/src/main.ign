@@ -6,7 +6,9 @@
 //! ## Overview
 //!
 //! The kernel starts `/bin/sh` once the boot is done (`Shell::Terminal::run`).
-//! Each line from the keyboard (descriptor 0) is split into words at spaces:
+//! Each line from the keyboard (descriptor 0) is split into words at spaces,
+//! and `|`, `<`, `>` and `>>` are operators with or without spaces around
+//! them:
 //!
 //! | Line               | Effect                                                         |
 //! |--------------------|----------------------------------------------------------------|
@@ -15,19 +17,47 @@
 //! | `exit [STATUS]`    | ends the shell with `STATUS` (0 by default)                     |
 //! | `NAME ARG...`      | starts `/bin/NAME` with the words as arguments and waits for it |
 //! | `PATH ARG...`      | a word with a `/` is a path, relative to the current directory |
+//! | `A \| B \| C`       | a pipeline: each stage's standard output feeds the next one's standard input |
+//! | `CMD < FILE`       | standard input of the first stage read from `FILE`               |
+//! | `CMD > FILE`       | standard output of the last stage to `FILE`, created or truncated (mode 0644) |
+//! | `CMD >> FILE`      | the same, appended to `FILE`, created when missing               |
 //! | Ctrl+D             | ends the shell, as `exit`                                       |
 //!
 //! Errors go to standard error in the style of bash:
 //! `sh: nope: command not found`, `sh: cd: /etc/motd: Not a directory`.
 //! The kernel prints `process N exited with status S` when a program ends.
 //!
+//! ## Pipelines
+//!
+//! A pipeline has at most 8 stages. `<` belongs to the first stage, `>` and
+//! `>>` to the last; a single command takes both. The shell checks every
+//! stage's program and opens the redirection files before it starts
+//! anything, so a line with an error runs no stage. It then starts each
+//! stage with `SPAWN_WITH` and its three descriptors (a pipe between stages,
+//! a file at a redirected end, the shell's own 0-2 otherwise), closes its
+//! copies of every pipe end and file right after, and waits for every
+//! stage; the line's status is the last stage's. These errors run nothing:
+//!
+//! | Line                    | Error                                                   |
+//! |-------------------------|---------------------------------------------------------|
+//! | `nope \| cat`            | `sh: nope: command not found`                            |
+//! | `cat < /nope`           | `sh: /nope: No such file or directory`                   |
+//! | `\| cat`, `cat > f \| cat` | `sh: syntax error near unexpected token '\|'`         |
+//! | `cat \|`, `cat >`        | `sh: syntax error near unexpected token 'newline'`       |
+//! | `cat \| cat < f`         | `sh: syntax error near unexpected token '<'`             |
+//! | a ninth stage           | `sh: syntax error near unexpected token '\|'`             |
+//! | `cd / \| cat`, `exit > f` | `sh: cd: only allowed as a whole line` (or `exit`)      |
+//!
+//! `cd` and `exit` are builtins only when they are the whole line.
+//!
 //! When the shell ends, the kernel terminal takes over the keyboard; it
 //! still has `uptime`, `ps` and `threads`.
 //!
 //! ## Limits
 //!
-//! A line holds 255 characters, a command 32 words. There are no quotes,
-//! pipes, redirections, variables or background jobs.
+//! A line holds 255 characters, a stage 32 words, a pipeline 8 stages. There
+//! are no quotes, variables or background jobs, and a redirection never
+//! names a descriptor (`2>` is the word `2` and `>`).
 
 import Args from "std::args";
 import Io from "std::io";
@@ -39,19 +69,65 @@ record Shell {
   /// The line as read, newline included.
   static mut line: u8[256];
 
-  /// The words of the line, each followed by a NUL: the argument block
-  /// `SPAWN` takes.
-  static mut words: u8[256];
+  /// The tokens of the line, each followed by a NUL. An operator token
+  /// takes two or three bytes, so a line of operators needs twice its size.
+  static mut words: u8[512];
+
+  /// The kind of each token, `WORD` or an operator.
+  static mut kinds: u8[256];
+
+  /// Where each token starts in `Shell::words`.
+  static mut starts: u64[256];
+
+  /// The words of every stage, each followed by a NUL, one stage after the
+  /// other: the argument blocks `SPAWN_WITH` takes.
+  static mut arguments: u8[512];
+
+  /// Where each stage's words start in `Shell::arguments`.
+  static mut stageStarts: u64[8];
+
+  /// The bytes of each stage's words.
+  static mut stageBytes: u64[8];
+
+  /// The number of words of each stage.
+  static mut stageCounts: u64[8];
+
+  /// The process of each started stage.
+  static mut ids: u64[8];
+
+  /// The descriptors 0, 1 and 2 of the next stage.
+  static mut files: u64[3];
+
+  /// The read and write ends of a new pipe.
+  static mut ends: u64[2];
 
   /// `/bin/` and a command name.
   static mut path: u8[262];
 }
 
+/// A parsed line: its stages, in `Shell`, and its redirections.
+record Line {
+  /// The number of stages.
+  stages: u64;
+
+  /// The `<` target, or null.
+  input: *u8;
+
+  /// The `>` or `>>` target, or null.
+  output: *u8;
+
+  /// True for `>>`.
+  append: boolean;
+}
+
 /// Bytes of `Shell::line`.
 const LINE_CAPACITY: u64 = 256;
 
-/// The most words a command can have, as the kernel's `MAX_ARGUMENTS`.
+/// The most words a stage can have, as the kernel's `MAX_ARGUMENTS`.
 const MAX_WORDS: u64 = 32;
+
+/// The most stages a pipeline can have.
+const MAX_STAGES: u64 = 8;
 
 /// ASCII space.
 const SPACE: u8 = 0x20;
@@ -62,6 +138,25 @@ const NEWLINE: u8 = 0x0A;
 /// ASCII `/`.
 const SLASH: u8 = 0x2F;
 
+/// ASCII `|`.
+const BAR: u8 = 0x7C;
+
+/// ASCII `<`.
+const LESS: u8 = 0x3C;
+
+/// ASCII `>`.
+const GREATER: u8 = 0x3E;
+
+/// Token kinds.
+const WORD: u8 = 0;
+const PIPE: u8 = 1;
+const INPUT: u8 = 2;
+const OUTPUT: u8 = 3;
+const APPEND: u8 = 4;
+
+/// The mode of a file `>` or `>>` creates: 0644.
+const FILE_MODE: u64 = 0x1A4;
+
 /// Where a name without a slash is looked up.
 const BIN: str = "/bin/";
 
@@ -69,12 +164,19 @@ const BIN: str = "/bin/";
 /// functions return it.
 const NOT_FOUND: i64 = -1;
 
-/// Copies the words of the first `length` bytes of the line to
-/// `Shell::words`, each followed by a NUL, writes the bytes used to `bytes`
-/// and returns the number of words.
-function split(length: u64, bytes: *mut u64): u64 {
+/// True when `character` starts an operator.
+function isOperator(character: u8): boolean {
+  return character == BAR || character == LESS || character == GREATER;
+}
+
+/// Splits the first `length` bytes of the line into tokens in
+/// `Shell::words`, `Shell::kinds` and `Shell::starts`, and returns their
+/// number.
+function tokenize(length: u64): u64 {
   let line: *mut u8 = &mut Shell::line as *mut u8;
   let words: *mut u8 = &mut Shell::words as *mut u8;
+  let kinds: *mut u8 = &mut Shell::kinds as *mut u8;
+  let starts: *mut u64 = &mut Shell::starts as *mut u64;
   let mut position: u64 = 0;
   let mut written: u64 = 0;
   let mut count: u64 = 0;
@@ -88,10 +190,33 @@ function split(length: u64, bytes: *mut u64): u64 {
       break;
     }
 
-    while (position < length && *(line + position) != SPACE) {
-      *(words + written) = *(line + position);
+    let character: u8 = *(line + position);
+
+    *(starts + count) = written;
+
+    if (isOperator(character)) {
+      let mut kind: u8 = character == BAR ? PIPE : (character == LESS ? INPUT : OUTPUT);
+
+      *(words + written) = character;
       written += 1;
       position += 1;
+
+      if (kind == OUTPUT && position < length && *(line + position) == GREATER) {
+        kind = APPEND;
+        *(words + written) = GREATER;
+        written += 1;
+        position += 1;
+      }
+
+      *(kinds + count) = kind;
+    } else {
+      while (position < length && *(line + position) != SPACE && !isOperator(*(line + position))) {
+        *(words + written) = *(line + position);
+        written += 1;
+        position += 1;
+      }
+
+      *(kinds + count) = WORD;
     }
 
     *(words + written) = 0;
@@ -99,9 +224,130 @@ function split(length: u64, bytes: *mut u64): u64 {
     count += 1;
   }
 
-  *bytes = written;
-
   return count;
+}
+
+/// The text of token `index`.
+function token(index: u64): *u8 {
+  return (&mut Shell::words as *u8) + *((&mut Shell::starts as *u64) + index);
+}
+
+/// The kind of token `index`.
+function kindOf(index: u64): u8 {
+  return *((&mut Shell::kinds as *u8) + index);
+}
+
+/// The words of stage `stage`.
+function stageWords(stage: u64): *u8 {
+  return (&mut Shell::arguments as *u8) + *((&mut Shell::stageStarts as *u64) + stage);
+}
+
+/// The number of words of stage `stage`.
+function stageCount(stage: u64): u64 {
+  return *((&mut Shell::stageCounts as *u64) + stage);
+}
+
+/// Prints `sh: syntax error near unexpected token 'TOKEN'` on standard
+/// error.
+function syntaxError(near: *u8): void {
+  Io::error("sh: syntax error near unexpected token '");
+  Io::errorString(near);
+  Io::error("'\n");
+}
+
+/// Groups the `count` tokens into stages and redirections in `Shell` and
+/// `parsed`. Returns false after printing the error of a line that is not
+/// a valid pipeline.
+function parse(count: u64, parsed: *mut Line): boolean {
+  let arguments: *mut u8 = &mut Shell::arguments as *mut u8;
+  let stageStarts: *mut u64 = &mut Shell::stageStarts as *mut u64;
+  let stageBytes: *mut u64 = &mut Shell::stageBytes as *mut u64;
+  let stageCounts: *mut u64 = &mut Shell::stageCounts as *mut u64;
+  let mut stage: u64 = 0;
+  let mut written: u64 = 0;
+  let mut index: u64 = 0;
+
+  (*parsed).input = null;
+  (*parsed).output = null;
+  (*parsed).append = false;
+  *stageStarts = 0;
+  *stageBytes = 0;
+  *stageCounts = 0;
+
+  while (index < count) {
+    let kind: u8 = kindOf(index);
+    let text: *u8 = token(index);
+
+    if (kind == WORD) {
+      if (*(stageCounts + stage) == MAX_WORDS) {
+        report("too many words" as *u8, null, 0);
+        return false;
+      }
+
+      let length: u64 = Args::length(text);
+      let mut copied: u64 = 0;
+
+      while (copied <= length) {
+        *(arguments + written + copied) = *(text + copied);
+        copied += 1;
+      }
+
+      written += length + 1;
+      *(stageBytes + stage) += length + 1;
+      *(stageCounts + stage) += 1;
+      index += 1;
+      continue;
+    }
+
+    if (kind == PIPE) {
+      // A stage needs a command, `>` only ends the last stage, and the
+      // ninth stage is one too many.
+      if (*(stageCounts + stage) == 0 || (*parsed).output != null || stage + 1 == MAX_STAGES) {
+        syntaxError(text);
+        return false;
+      }
+
+      stage += 1;
+      *(stageStarts + stage) = written;
+      *(stageBytes + stage) = 0;
+      *(stageCounts + stage) = 0;
+      index += 1;
+      continue;
+    }
+
+    if (kind == INPUT && stage > 0) {
+      syntaxError(text);
+      return false;
+    }
+
+    if (index + 1 == count) {
+      syntaxError("newline" as *u8);
+      return false;
+    }
+
+    if (kindOf(index + 1) != WORD) {
+      syntaxError(token(index + 1));
+      return false;
+    }
+
+    if (kind == INPUT) {
+      (*parsed).input = token(index + 1);
+    } else {
+      (*parsed).output = token(index + 1);
+      (*parsed).append = kind == APPEND;
+    }
+
+    index += 2;
+  }
+
+  if (*(stageCounts + stage) == 0) {
+    syntaxError("newline" as *u8);
+    return false;
+  }
+
+  (*parsed).stages = stage + 1;
+
+  return true;
 }
 
 /// True when the NUL-terminated `word` is `name`.
@@ -174,56 +420,183 @@ function changeDirectory(count: u64, words: *u8): void {
   }
 }
 
-/// Starts the command in `Shell::words` and waits for it.
-function run(count: u64, bytes: u64): void {
-  let words: *u8 = &mut Shell::words as *u8;
-  let name: *u8 = words;
-  let nameLength: u64 = Args::length(name);
-  let mut program: *u8 = name;
+/// True when the NUL-terminated `name` holds a `/`.
+function hasSlash(name: *u8): boolean {
+  let length: u64 = Args::length(name);
   let mut index: u64 = 0;
-  let mut hasSlash: boolean = false;
 
-  while (index < nameLength) {
+  while (index < length) {
     if (*(name + index) == SLASH) {
-      hasSlash = true;
+      return true;
     }
 
     index += 1;
   }
 
-  if (!hasSlash) {
-    let path: *mut u8 = &mut Shell::path as *mut u8;
+  return false;
+}
 
-    index = 0;
-
-    while (index < 5) {
-      *(path + index) = *(BIN as *u8 + index);
-      index += 1;
-    }
-
-    index = 0;
-
-    while (index <= nameLength) {
-      *(path + 5 + index) = *(name + index);
-      index += 1;
-    }
-
-    program = path as *u8;
+/// The program of the command `name`: `name` itself when it holds a `/`,
+/// else `/bin/NAME` in `Shell::path`.
+function programOf(name: *u8): *u8 {
+  if (hasSlash(name)) {
+    return name;
   }
 
-  let id: i64 = Sys::spawn(program, words, bytes, count);
+  let path: *mut u8 = &mut Shell::path as *mut u8;
+  let nameLength: u64 = Args::length(name);
+  let mut index: u64 = 0;
 
-  if (id == NOT_FOUND && !hasSlash) {
+  while (index < 5) {
+    *(path + index) = *(BIN as *u8 + index);
+    index += 1;
+  }
+
+  index = 0;
+
+  while (index <= nameLength) {
+    *(path + 5 + index) = *(name + index);
+    index += 1;
+  }
+
+  return path as *u8;
+}
+
+/// Prints why the command `name` could not start, given the negated status
+/// `result` of looking up or spawning its program.
+function reportStart(name: *u8, result: i64): void {
+  if (result == NOT_FOUND && !hasSlash(name)) {
     report(name, "command not found" as *u8, 0);
-    return;
+  } else {
+    report(name, null, result);
+  }
+}
+
+/// Closes `descriptor` when it is not one of the shell's own 0, 1 and 2.
+function closeOwn(descriptor: u64): void {
+  if (descriptor > Sys::STDERR) {
+    Sys::close(descriptor);
+  }
+}
+
+/// Runs the parsed pipeline and waits for every stage it started. Returns
+/// the last stage's status, or -1 when the line ran nothing or the last
+/// stage did not start.
+function run(parsed: *Line): i64 {
+  let stages: u64 = (*parsed).stages;
+  let ids: *mut u64 = &mut Shell::ids as *mut u64;
+  let files: *mut u64 = &mut Shell::files as *mut u64;
+  let ends: *mut u64 = &mut Shell::ends as *mut u64;
+  let mut info: Sys::FileInfo = Sys::FileInfo { kind: 0, size: 0, id: 0, mode: 0 };
+  let mut stage: u64 = 0;
+
+  // Every program must exist before anything starts.
+  while (stage < stages) {
+    let name: *u8 = stageWords(stage);
+    let found: i64 = Sys::infoAt(programOf(name), &mut info as *mut Sys::FileInfo);
+
+    if (found < 0) {
+      reportStart(name, found);
+      return -1;
+    }
+
+    stage += 1;
   }
 
-  if (id < 0) {
-    report(name, null, id);
-    return;
+  let mut input: u64 = Sys::STDIN;
+  let mut output: u64 = Sys::STDOUT;
+
+  if ((*parsed).input != null) {
+    let opened: i64 = Sys::open((*parsed).input, Sys::O_RDONLY, 0);
+
+    if (opened < 0) {
+      report((*parsed).input, null, opened);
+      return -1;
+    }
+
+    input = opened as u64;
   }
 
-  Sys::wait(id as u64);
+  if ((*parsed).output != null) {
+    let mode: u64 = (*parsed).append ? Sys::O_APPEND : Sys::O_TRUNC;
+    let opened: i64 = Sys::open((*parsed).output, Sys::O_WRONLY | Sys::O_CREAT | mode, FILE_MODE);
+
+    if (opened < 0) {
+      report((*parsed).output, null, opened);
+      closeOwn(input);
+      return -1;
+    }
+
+    output = opened as u64;
+  }
+
+  // The read end the next stage takes as its standard input.
+  let mut reader: u64 = input;
+  let mut started: u64 = 0;
+
+  stage = 0;
+
+  while (stage < stages) {
+    let last: boolean = stage + 1 == stages;
+    let mut writer: u64 = output;
+
+    if (!last) {
+      let made: i64 = Sys::pipe(ends);
+
+      if (made < 0) {
+        report("pipe" as *u8, null, made);
+        break;
+      }
+
+      writer = *(ends + 1);
+    }
+
+    let next: u64 = last ? 0 : *ends;
+    let name: *u8 = stageWords(stage);
+
+    *files = reader;
+    *(files + 1) = writer;
+    *(files + 2) = Sys::STDERR;
+
+    let id: i64 = Sys::spawnWith(programOf(name), name, *((&mut Shell::stageBytes as *u64) + stage), stageCount(stage), files as *u64);
+
+    // The shell keeps no copy of a pipe end once the stage has its own.
+    if (stage > 0) {
+      closeOwn(reader);
+    }
+
+    if (!last) {
+      closeOwn(writer);
+    }
+
+    if (id < 0) {
+      reportStart(name, id);
+
+      if (!last) {
+        closeOwn(next);
+      }
+
+      break;
+    }
+
+    *(ids + started) = id as u64;
+    started += 1;
+    reader = next;
+    stage += 1;
+  }
+
+  closeOwn(input);
+  closeOwn(output);
+
+  let mut status: i64 = -1;
+  let mut waited: u64 = 0;
+
+  while (waited < started) {
+    status = Sys::wait(*(ids + waited));
+    waited += 1;
+  }
+
+  return started == stages ? status : -1;
 }
 
 /// Called by `_start`. Returns the status `exit` asked for, or 0 at the end
@@ -248,29 +621,48 @@ function main(count: u64, values: *u64): u64 {
       used -= 1;
     }
 
-    let mut bytes: u64 = 0;
-    let words: u64 = split(used, &mut bytes as *mut u64);
-    let first: *u8 = &mut Shell::words as *u8;
+    let count: u64 = tokenize(used);
 
-    if (words == 0) {
+    if (count == 0) {
       continue;
     }
 
-    if (words > MAX_WORDS) {
-      report("too many words" as *u8, null, 0);
+    let mut parsed: Line = Line { stages: 0, input: null, output: null, append: false };
+
+    if (!parse(count, &mut parsed as *mut Line)) {
+      continue;
+    }
+
+    let first: *u8 = stageWords(0);
+    let whole: boolean = parsed.stages == 1 && parsed.input == null && parsed.output == null;
+    let mut stage: u64 = 0;
+    let mut builtin: *u8 = null;
+
+    while (stage < parsed.stages) {
+      let name: *u8 = stageWords(stage);
+
+      if (wordIs(name, "exit") || wordIs(name, "cd")) {
+        builtin = name;
+      }
+
+      stage += 1;
+    }
+
+    if (builtin != null && !whole) {
+      report(builtin, "only allowed as a whole line" as *u8, 0);
       continue;
     }
 
     if (wordIs(first, "exit")) {
-      return words > 1 ? number(nextWord(first)) & 0xFF : 0;
+      return stageCount(0) > 1 ? number(nextWord(first)) & 0xFF : 0;
     }
 
     if (wordIs(first, "cd")) {
-      changeDirectory(words, first);
+      changeDirectory(stageCount(0), first);
       continue;
     }
 
-    run(words, bytes);
+    run(&parsed as *Line);
   }
 
   return 0;
