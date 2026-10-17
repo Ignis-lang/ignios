@@ -1,0 +1,471 @@
+//!
+//! # Ext2 Self-Test
+//!
+//! Checks `Ext2` against the seeded data disk (scripts/mkdiskroot.py).
+//!
+//! ## Overview
+//!
+//! The data disk is found by its serial `data` and only read. The test:
+//!
+//! - mounts it: read-only, 4 KiB blocks, no read-only reason;
+//! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
+//!   `dir`, `big`, `huge` and `empty`, each once, with its file type;
+//! - reads `hello.txt` ("Hello from the disk.\n", size 21, zeros after) and
+//!   `dir/sub/note.txt` through two lookups;
+//! - checks byte i = (i * 7 + 3) & 255 of `big` (61440 bytes, single
+//!   indirect) at the first and last byte of every block, and of `huge`
+//!   (5242880 bytes, double indirect) on a spread of blocks that includes
+//!   11, 12, 1035, 1036 (the first double indirect block) and the last;
+//! - checks that `empty` has size 0 and no block, that a missing name is
+//!   `NOT_FOUND`, that inode 0 and one past the count are `BAD_INODE`, and
+//!   that a file block past the double indirect range is `TOO_LARGE`;
+//! - runs `checkSuperblock` on in-memory copies of the superblock with a bad
+//!   magic, an extents feature, a journal and an unknown read-only feature;
+//! - checks that the free frame count is back to its start and that no
+//!   block cache entry of the data disk is still referenced.
+//!
+//! It panics on the first violation. Without a data disk (`make DISK=0`) it
+//! says so and passes.
+//!
+//! ```text
+//!   ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+/// The test's mounted file system and inodes.
+record Ext2TestState {
+  static mut fs: Ext2::FileSystem;
+  static mut inode: Ext2::Inode;
+  static mut directory: Ext2::Inode;
+  static mut entryRecord: Ext2::DirectoryRecord;
+
+  /// How many times each expected root name was seen.
+  static mut seen: u64[8];
+}
+
+namespace Tests::Ext2 {
+  const DATA_SERIAL: str = "data";
+
+  const HELLO: str = "Hello from the disk.\n";
+  const NOTE: str = "A note two directories down.\n";
+
+  const BIG_SIZE: u64 = 61440;
+  const HUGE_SIZE: u64 = 5242880;
+
+  /// Runs the checks with interrupts on (the driver sleeps on its interrupt),
+  /// and turns them off again. Panics on the first violation.
+  function run(): void {
+    let disk: u64 = findDisk(DATA_SERIAL);
+
+    if (disk == Virtio::Block::count()) {
+      Drivers::Console::writeLine("ext2: self-test skipped, no data disk");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let cachedBefore: u64 = Dev::Blocks::cachedCount();
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("ext2 self-test: no frame");
+    }
+
+    let mounted: *mut Ext2::FileSystem = &mut Ext2TestState::fs as *mut Ext2::FileSystem;
+    let fs: *Ext2::FileSystem = mounted as *Ext2::FileSystem;
+
+    if (Ext2::Reader::mount(disk, mounted) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: the data disk did not mount");
+    }
+
+    if (!(*fs).readOnly || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
+      || (*fs).readOnlyReason != Ext2::Reader::REASON_NONE) {
+      @panic("ext2 self-test: the mounted record is wrong");
+    }
+
+    checkRoot(fs);
+    checkSmallFiles(fs, frame);
+    checkPattern(fs, frame, "big", BIG_SIZE, 1);
+    checkPattern(fs, frame, "huge", HUGE_SIZE, 37);
+    checkEmptyAndMissing(fs, frame);
+    checkSuperblocks(disk, frame);
+
+    Mm::Pmm::freeFrame(frame);
+
+    // Every block the reader took must be released: forget then keeps none
+    // of the data disk, and the frames go back.
+    if (Dev::Blocks::forget(disk) != 0) {
+      @panic("ext2 self-test: a block cache entry is still referenced");
+    }
+
+    if (Dev::Blocks::cachedCount() != cachedBefore || Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("ext2 self-test: frames leaked");
+    }
+
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only");
+  }
+
+  /// The root lists each expected name exactly once with its type.
+  function checkRoot(fs: *Ext2::FileSystem): void {
+    let root: *mut Ext2::Inode = &mut Ext2TestState::directory as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, Ext2::Reader::ROOT_INODE, root) != Ext2::Reader::OK || !Ext2::Reader::isDirectory(root as *Ext2::Inode)) {
+      @panic("ext2 self-test: inode 2 is not a directory");
+    }
+
+    let mut index: u64 = 0;
+
+    while (index < 8) {
+      Ext2TestState::seen[index] = 0;
+      index += 1;
+    }
+
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: root as *Ext2::Inode, fileBlock: 0, offset: 0 };
+    let entryRecord: *mut Ext2::DirectoryRecord = &mut Ext2TestState::entryRecord as *mut Ext2::DirectoryRecord;
+
+    if (Ext2::Directory::open(fs, root as *Ext2::Inode, &mut iterator as *mut Ext2::DirectoryIterator) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: the root did not open");
+    }
+
+    let mut count: u64 = 0;
+
+    while (true) {
+      let result: u64 = Ext2::Directory::next(&mut iterator as *mut Ext2::DirectoryIterator, entryRecord);
+
+      if (result == Ext2::Reader::END) {
+        break;
+      }
+
+      if (result != Ext2::Reader::OK) {
+        @panic("ext2 self-test: reading the root failed");
+      }
+
+      let name: *u8 = &(*entryRecord).name[0] as *u8;
+      let length: u64 = (*entryRecord).nameLength;
+      let directoryType: u64 = Ext2::Reader::FILE_TYPE_DIRECTORY;
+      let fileType: u64 = Ext2::Reader::FILE_TYPE_FILE;
+
+      if (named(name, length, ".")) {
+        expect(0, (*entryRecord).fileType, directoryType);
+      } else if (named(name, length, "..")) {
+        expect(1, (*entryRecord).fileType, directoryType);
+      } else if (named(name, length, "lost+found")) {
+        expect(2, (*entryRecord).fileType, directoryType);
+      } else if (named(name, length, "hello.txt")) {
+        expect(3, (*entryRecord).fileType, fileType);
+      } else if (named(name, length, "dir")) {
+        expect(4, (*entryRecord).fileType, directoryType);
+      } else if (named(name, length, "big")) {
+        expect(5, (*entryRecord).fileType, fileType);
+      } else if (named(name, length, "huge")) {
+        expect(6, (*entryRecord).fileType, fileType);
+      } else if (named(name, length, "empty")) {
+        expect(7, (*entryRecord).fileType, fileType);
+      } else {
+        @panic("ext2 self-test: an unexpected name in the root");
+      }
+
+      count += 1;
+    }
+
+    index = 0;
+
+    while (index < 8) {
+      if (Ext2TestState::seen[index] != 1) {
+        @panic("ext2 self-test: a root name is missing or repeated");
+      }
+
+      index += 1;
+    }
+
+    if (count != 8) {
+      @panic("ext2 self-test: the root does not hold exactly 8 entries");
+    }
+  }
+
+  /// Counts expected name `index` and checks its file type.
+  function expect(index: u64, actual: u64, wanted: u64): void {
+    if (actual != wanted) {
+      @panic("ext2 self-test: a root entry has the wrong file type");
+    }
+
+    Ext2TestState::seen[index] += 1;
+  }
+
+  /// hello.txt from the root, note.txt through dir and sub.
+  function checkSmallFiles(fs: *Ext2::FileSystem, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut Ext2TestState::inode as *mut Ext2::Inode;
+
+    openPath(fs, Ext2::Reader::ROOT_INODE, "hello.txt", inode);
+    checkText(fs, inode as *Ext2::Inode, frame, HELLO, 21);
+
+    openPath(fs, Ext2::Reader::ROOT_INODE, "dir", inode);
+
+    if (!Ext2::Reader::isDirectory(inode as *Ext2::Inode)) {
+      @panic("ext2 self-test: dir is not a directory");
+    }
+
+    openPath(fs, (*inode).number, "sub", inode);
+    openPath(fs, (*inode).number, "note.txt", inode);
+    checkText(fs, inode as *Ext2::Inode, frame, NOTE, 29);
+  }
+
+  /// Reads file block 0 of `*inode` and compares it with `text` (`size`
+  /// bytes), zeros after.
+  function checkText(fs: *Ext2::FileSystem, inode: *Ext2::Inode, frame: u64, text: str, size: u64): void {
+    if (!Ext2::Reader::isFile(inode) || (*inode).size != size) {
+      @panic("ext2 self-test: a small file has the wrong type or size");
+    }
+
+    if (Ext2::Reader::readFileBlock(fs, inode, 0, frame) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: a small file did not read");
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let expected: *u8 = text as *u8;
+    let mut index: u64 = 0;
+
+    while (index < Ext2::Reader::BLOCK_SIZE) {
+      let mut wanted: u8 = 0;
+
+      if (index < size) {
+        wanted = *(expected + index);
+      }
+
+      if (*(bytes + index) != wanted) {
+        @panic("ext2 self-test: a small file's contents differ");
+      }
+
+      index += 1;
+    }
+  }
+
+  /// Checks the pattern file `name` of `size` bytes: the first and last byte
+  /// of every `step`th block, and always blocks 11, 12, 1035, 1036 and the
+  /// last one when the file has them.
+  function checkPattern(fs: *Ext2::FileSystem, frame: u64, name: str, size: u64, step: u64): void {
+    let inode: *mut Ext2::Inode = &mut Ext2TestState::inode as *mut Ext2::Inode;
+
+    openPath(fs, Ext2::Reader::ROOT_INODE, name, inode);
+
+    if (!Ext2::Reader::isFile(inode as *Ext2::Inode) || (*inode).size != size) {
+      @panic("ext2 self-test: a pattern file has the wrong type or size");
+    }
+
+    let blocks: u64 = size / Ext2::Reader::BLOCK_SIZE;
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < blocks) {
+      let wanted: boolean = fileBlock % step == 0 || fileBlock == 11 || fileBlock == 12 || fileBlock == 1035
+        || fileBlock == 1036 || fileBlock == blocks - 1;
+
+      if (wanted) {
+        checkPatternBlock(fs, inode as *Ext2::Inode, frame, fileBlock);
+      }
+
+      fileBlock += 1;
+    }
+  }
+
+  /// The first and last byte of file block `fileBlock` follow the pattern,
+  /// and its disk block is not a hole.
+  function checkPatternBlock(fs: *Ext2::FileSystem, inode: *Ext2::Inode, frame: u64, fileBlock: u64): void {
+    let mut block: u64 = 0;
+
+    if (Ext2::Reader::blockOf(fs, inode, fileBlock, &mut block as *mut u64) != Ext2::Reader::OK || block == 0) {
+      @panic("ext2 self-test: a pattern file block is not mapped");
+    }
+
+    if (Ext2::Reader::readFileBlock(fs, inode, fileBlock, frame) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: a pattern file block did not read");
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let first: u64 = fileBlock * Ext2::Reader::BLOCK_SIZE;
+    let last: u64 = first + Ext2::Reader::BLOCK_SIZE - 1;
+
+    if (*bytes != patternAt(first) || *(bytes + (Ext2::Reader::BLOCK_SIZE - 1)) != patternAt(last)) {
+      @panic("ext2 self-test: a pattern file byte differs");
+    }
+  }
+
+  /// Byte `offset` of `big` and `huge`.
+  function patternAt(offset: u64): u8 {
+    return ((offset * 7 + 3) & 255) as u8;
+  }
+
+  /// `empty` has size 0 and no block and reads as zeros; a missing name is
+  /// NOT_FOUND; inode 0 and one past the count are BAD_INODE; a file block
+  /// past the double indirect range is TOO_LARGE; a file is not a directory.
+  function checkEmptyAndMissing(fs: *Ext2::FileSystem, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut Ext2TestState::inode as *mut Ext2::Inode;
+
+    openPath(fs, Ext2::Reader::ROOT_INODE, "empty", inode);
+
+    if ((*inode).size != 0 || (*inode).blocks[0] != 0) {
+      @panic("ext2 self-test: empty has a size or a block");
+    }
+
+    Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0xAA, Ext2::Reader::BLOCK_SIZE);
+
+    if (Ext2::Reader::readFileBlock(fs, inode as *Ext2::Inode, 0, frame) != Ext2::Reader::OK || *(Boot::Hhdm::toVirtual(frame) as *u8 + 4095) != 0) {
+      @panic("ext2 self-test: empty did not read as zeros");
+    }
+
+    let mut block: u64 = 0;
+
+    if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, Ext2::Reader::TRIPLE_START, &mut block as *mut u64) != Ext2::Reader::TOO_LARGE) {
+      @panic("ext2 self-test: a triple indirect block was not TOO_LARGE");
+    }
+
+    let root: *mut Ext2::Inode = &mut Ext2TestState::directory as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    if (Ext2::Reader::readInode(fs, Ext2::Reader::ROOT_INODE, root) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: inode 2 did not read");
+    }
+
+    let missing: str = "missing.txt";
+
+    if (Ext2::Directory::lookup(fs, root as *Ext2::Inode, missing as *u8, lengthOf(missing), &mut number as *mut u64) != Ext2::Reader::NOT_FOUND) {
+      @panic("ext2 self-test: a missing name was not NOT_FOUND");
+    }
+
+    if (Ext2::Directory::lookup(fs, inode as *Ext2::Inode, missing as *u8, lengthOf(missing), &mut number as *mut u64) != Ext2::Reader::NOT_DIRECTORY) {
+      @panic("ext2 self-test: a lookup in a file was not NOT_DIRECTORY");
+    }
+
+    if (Ext2::Reader::readInode(fs, 0, inode) != Ext2::Reader::BAD_INODE
+      || Ext2::Reader::readInode(fs, (*fs).inodesCount + 1, inode) != Ext2::Reader::BAD_INODE) {
+      @panic("ext2 self-test: an inode out of range was not BAD_INODE");
+    }
+  }
+
+  /// Copies the superblock to `frame` and checks altered copies: a bad magic
+  /// and the extents feature are refused with their reason, a journal and an
+  /// unknown read-only-compatible feature mount read-only with a reason.
+  function checkSuperblocks(disk: u64, frame: u64): void {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get(disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("ext2 self-test: data block 0 did not read");
+    }
+
+    let copy: *mut u8 = Boot::Hhdm::toVirtual(frame);
+    Lib::Mem::copy(copy, Dev::Blocks::data(entry) as *u8, Ext2::Reader::BLOCK_SIZE);
+    Dev::Blocks::release(entry);
+
+    let superblock: *mut u8 = copy + Ext2::Reader::SUPERBLOCK_OFFSET;
+    let diskBlocks: u64 = Virtio::Block::capacity(disk) / Dev::Blocks::SECTORS_PER_BLOCK;
+    let checked: *mut Ext2::FileSystem = &mut Ext2TestState::fs as *mut Ext2::FileSystem;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: the copied superblock was refused");
+    }
+
+    *(superblock + 56) = 0x54;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::NOT_EXT2
+      || (*checked).reason != Ext2::Reader::REASON_NO_MAGIC) {
+      @panic("ext2 self-test: a bad magic was not refused with its reason");
+    }
+
+    *(superblock + 56) = 0x53;
+    *(superblock + 96) = *(superblock + 96) | 0x40;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::UNSUPPORTED
+      || (*checked).reason != Ext2::Reader::REASON_EXTENTS
+      || !textEquals(Ext2::Reader::describe((*checked).reason), "uses extents (incompat EXTENTS)")) {
+      @panic("ext2 self-test: the extents feature was not refused with its reason");
+    }
+
+    *(superblock + 96) = *(superblock + 96) & 0xBF;
+    *(superblock + 92) = *(superblock + 92) | 0x4;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly
+      || (*checked).readOnlyReason != Ext2::Reader::REASON_JOURNAL) {
+      @panic("ext2 self-test: a journal did not leave the mount read-only");
+    }
+
+    *(superblock + 92) = *(superblock + 92) & 0xFB;
+    *(superblock + 101) = *(superblock + 101) | 0x80;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly
+      || (*checked).readOnlyReason != Ext2::Reader::REASON_RO_COMPAT_OTHER) {
+      @panic("ext2 self-test: an unknown read-only feature did not leave the mount read-only");
+    }
+  }
+
+  /// Looks `name` up in directory inode `directory` and reads its inode into
+  /// `*inode`.
+  function openPath(fs: *Ext2::FileSystem, directory: u64, name: str, inode: *mut Ext2::Inode): void {
+    let parent: *mut Ext2::Inode = &mut Ext2TestState::directory as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    if (Ext2::Reader::readInode(fs, directory, parent) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: a directory inode did not read");
+    }
+
+    if (Ext2::Directory::lookup(fs, parent as *Ext2::Inode, name as *u8, lengthOf(name), &mut number as *mut u64) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: a lookup failed");
+    }
+
+    if (Ext2::Reader::readInode(fs, number, inode) != Ext2::Reader::OK) {
+      @panic("ext2 self-test: an inode did not read");
+    }
+  }
+
+  /// True when the `length` bytes at `name` are `text`.
+  function named(name: *u8, length: u64, text: str): boolean {
+    if (length != lengthOf(text)) {
+      return false;
+    }
+
+    return Ext2::Directory::namesEqual(name, text as *u8, length);
+  }
+
+  /// The bytes of `text` before its terminator.
+  function lengthOf(text: str): u64 {
+    let bytes: *u8 = text as *u8;
+    let mut length: u64 = 0;
+
+    while (*(bytes + length) != 0) {
+      length += 1;
+    }
+
+    return length;
+  }
+
+  /// True when `left` and `right` hold the same text.
+  function textEquals(left: str, right: str): boolean {
+    let length: u64 = lengthOf(left);
+
+    return length == lengthOf(right) && Ext2::Directory::namesEqual(left as *u8, right as *u8, length);
+  }
+
+  /// The disk whose serial is `serial`, or `Virtio::Block::count()`.
+  function findDisk(serial: str): u64 {
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Block::count()) {
+      if (Virtio::Block::serialIs(disk, serial)) {
+        return disk;
+      }
+
+      disk += 1;
+    }
+
+    return disk;
+  }
+}

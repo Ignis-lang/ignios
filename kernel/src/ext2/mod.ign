@@ -1,0 +1,42 @@
+//!
+//! # Ext2
+//!
+//! A read-only ext2 reader over `Dev::Blocks` (storage phase S4).
+//!
+//! ## Public API
+//!
+//! | Name               | File            | Purpose                                                          |
+//! |--------------------|-----------------|------------------------------------------------------------------|
+//! | `Ext2::FileSystem` | `reader.ign`    | a mounted file system: disk, sizes, group table, flags, reason   |
+//! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the reader uses                           |
+//! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
+//! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
+//!
+//! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype`
+//! incompatible feature are accepted. Every mount is read-only in S4; the
+//! record says why it would stay read-only later (`readOnlyReason`).
+//!
+//! ## Block Paths
+//!
+//! The superblock, group descriptors, inode table, indirect and directory
+//! blocks are read through `Dev::Blocks` (decision D5). File data is not:
+//! `readFileBlock` reads one block straight into a caller's frame with one
+//! `Virtio::Block` request.
+//!
+//! ## Dependencies
+//!
+//! | Imports  | Why                                      |
+//! |----------|------------------------------------------|
+//! | `Dev`    | metadata blocks through the block cache  |
+//! | `Virtio` | file blocks into a caller's frame, disk size |
+//! | `Boot`   | direct-map pointers to frames            |
+//! | `Lib`    | `fill` and `copy`                        |
+//!
+//! Importers use the `@ext2` alias of `ignis.toml`.
+
+import _ from "./reader";
+import _ from "./directory";
+
+/// Aggregate namespace of the ext2 reader. The files above contribute
+/// `Ext2::Reader`, `Ext2::Directory` and the records.
+export namespace Ext2 {}

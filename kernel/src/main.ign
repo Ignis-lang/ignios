@@ -64,6 +64,7 @@
 //!   │  .................................... virtio-blk disks, scratch I/O  virtio/
 //!   ├─ Dev::Blocks::initialize + Tests::Blocks
 //!   │  .................................... block cache over the disks    dev/
+//!   ├─ Tests::Ext2 ........................ ext2 reader on the data disk  ext2/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
 //!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/
@@ -232,6 +233,7 @@ function kmain(): void {
   Tests::VirtioBlock::run();
   Dev::Blocks::initialize();
   Tests::Blocks::run();
+  Tests::Ext2::run();
 
   // The 8042 is set up by polling with interrupts off, so that the IRQ1
   // handler does not take the controller's replies. That holds only while

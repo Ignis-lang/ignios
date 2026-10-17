@@ -304,7 +304,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 		grep -q '^pci: self-test ok, no virtio-blk device present' $(SERIAL_LOG) && ! grep -q '1af4:1042' $(SERIAL_LOG) \
 			&& grep -q '^virtio: no virtio-blk device found' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block self-test skipped, no scratch disk' $(SERIAL_LOG) \
-			&& grep -q '^blocks: self-test skipped, no scratch disk' $(SERIAL_LOG); \
+			&& grep -q '^blocks: self-test skipped, no scratch disk' $(SERIAL_LOG) \
+			&& grep -q '^ext2: self-test skipped, no data disk' $(SERIAL_LOG); \
 	else \
 		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "scratch", features version_1 flush, interrupt gsi [0-9]* vector 0x34' $(SERIAL_LOG) \
@@ -313,7 +314,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: block polling self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
-			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG); \
+			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
+			&& grep -q '^ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 

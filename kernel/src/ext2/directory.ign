@@ -1,0 +1,221 @@
+//!
+//! # Directory
+//!
+//! Directory records of an ext2 directory inode, and name lookup.
+//!
+//! ## Records
+//!
+//! A directory's blocks (read through `Dev::Blocks`) hold variable-length
+//! records, each starting where the previous one's `rec_len` ends:
+//!
+//! ```text
+//!   0 inode (u32)   4 rec_len (u16)   6 name_len (u8)   7 file_type (u8)   8 name
+//! ```
+//!
+//! `next` returns the records in order, skipping those with inode 0 (unused
+//! space). A record with `rec_len` below 8 + `name_len` (or below 8), one
+//! that runs past its block, an inode number past the inode count, or a hole
+//! in the directory is `CORRUPT`: a status, never a panic.
+//!
+//! ## Use
+//!
+//! ```text
+//!   let mut iterator: Ext2::DirectoryIterator = ...;
+//!   Ext2::Directory::open(fs, directory, &mut iterator);
+//!   while (Ext2::Directory::next(&mut iterator, &mut record) == Ext2::Reader::OK) { ... }
+//! ```
+//!
+//! The iterator keeps pointers to `fs` and the directory inode, which must
+//! stay valid while it is used. No block reference is held between calls.
+
+import Dev from "@dev";
+import Lib from "@lib";
+
+namespace Ext2 {
+  /// The position of a walk over a directory's records.
+  @cLayout
+  record DirectoryIterator {
+    public fs: *Ext2::FileSystem;
+    public directory: *Ext2::Inode;
+
+    /// The directory block and the byte offset in it of the next record.
+    public fileBlock: u64;
+    public offset: u64;
+  }
+
+  /// One directory record, as `Ext2::Directory::next` reports it.
+  @cLayout
+  record DirectoryRecord {
+    public inode: u64;
+
+    /// `Ext2::Reader::FILE_TYPE_*`.
+    public fileType: u64;
+
+    /// The name, `nameLength` bytes, not terminated.
+    public nameLength: u64;
+    public name: u8[256];
+  }
+}
+
+namespace Ext2::Directory {
+  /// Starts a walk over the records of `*directory`. `NOT_DIRECTORY` when it
+  /// is not one.
+  function open(fs: *Ext2::FileSystem, directory: *Ext2::Inode, iterator: *mut Ext2::DirectoryIterator): u64 {
+    if (!Ext2::Reader::isDirectory(directory)) {
+      return Ext2::Reader::NOT_DIRECTORY;
+    }
+
+    (*iterator).fs = fs;
+    (*iterator).directory = directory;
+    (*iterator).fileBlock = 0;
+    (*iterator).offset = 0;
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Puts the next used record in `*entryRecord`. Returns `OK`, `END` after
+  /// the last one, `CORRUPT` or `IO`.
+  function next(iterator: *mut Ext2::DirectoryIterator, entryRecord: *mut Ext2::DirectoryRecord): u64 {
+    let mut entry: u64 = 0;
+    let mut offset: u64 = 0;
+    let result: u64 = advance(iterator, &mut entry as *mut u64, &mut offset as *mut u64);
+
+    if (result != Ext2::Reader::OK) {
+      return result;
+    }
+
+    let bytes: *u8 = (Dev::Blocks::data(entry) as *u8) + offset;
+    let nameLength: u64 = *(bytes + 6) as u64;
+
+    (*entryRecord).inode = Ext2::Reader::read32(bytes, 0);
+    (*entryRecord).fileType = *(bytes + 7) as u64;
+    (*entryRecord).nameLength = nameLength;
+    Lib::Mem::copy(&mut (*entryRecord).name[0] as *mut u8, bytes + 8, nameLength);
+    Dev::Blocks::release(entry);
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Puts the inode number of `name` (`length` bytes) in `*directory` into
+  /// `*number`. `NOT_FOUND`, `NOT_DIRECTORY`, or a failure of `next`.
+  function lookup(fs: *Ext2::FileSystem, directory: *Ext2::Inode, name: *u8, length: u64, number: *mut u64): u64 {
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: directory, fileBlock: 0, offset: 0 };
+    let opened: u64 = open(fs, directory, &mut iterator as *mut Ext2::DirectoryIterator);
+
+    if (opened != Ext2::Reader::OK) {
+      return opened;
+    }
+
+    if (length == 0 || length > 255) {
+      return Ext2::Reader::NOT_FOUND;
+    }
+
+    while (true) {
+      let mut entry: u64 = 0;
+      let mut offset: u64 = 0;
+      let result: u64 = advance(&mut iterator as *mut Ext2::DirectoryIterator, &mut entry as *mut u64,
+        &mut offset as *mut u64);
+
+      if (result == Ext2::Reader::END) {
+        return Ext2::Reader::NOT_FOUND;
+      }
+
+      if (result != Ext2::Reader::OK) {
+        return result;
+      }
+
+      let bytes: *u8 = (Dev::Blocks::data(entry) as *u8) + offset;
+      let matches: boolean = (*(bytes + 6) as u64) == length && namesEqual(bytes + 8, name, length);
+      let found: u64 = Ext2::Reader::read32(bytes, 0);
+
+      Dev::Blocks::release(entry);
+
+      if (matches) {
+        *number = found;
+        return Ext2::Reader::OK;
+      }
+    }
+
+    return Ext2::Reader::NOT_FOUND;
+  }
+
+  /// Moves the iterator past the next used record and puts the cache entry
+  /// of its block (referenced; the caller releases it) in `*entry` and the
+  /// record's byte offset in `*offset`. Returns `OK`, `END`, `CORRUPT` or
+  /// `IO`; after a failure no reference is held.
+  function advance(iterator: *mut Ext2::DirectoryIterator, entry: *mut u64, offset: *mut u64): u64 {
+    let fs: *Ext2::FileSystem = (*iterator).fs;
+    let size: u64 = (*(*iterator).directory).size;
+    let blockSize: u64 = Ext2::Reader::BLOCK_SIZE;
+
+    while ((*iterator).fileBlock * blockSize < size) {
+      let mut block: u64 = 0;
+      let mapped: u64 = Ext2::Reader::blockOf(fs, (*iterator).directory, (*iterator).fileBlock,
+        &mut block as *mut u64);
+
+      if (mapped != Ext2::Reader::OK) {
+        return mapped;
+      }
+
+      if (block == 0) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      let mut held: u64 = 0;
+
+      if (Dev::Blocks::get((*fs).disk, block, &mut held as *mut u64) != Dev::Blocks::OK) {
+        return Ext2::Reader::IO;
+      }
+
+      let bytes: *u8 = Dev::Blocks::data(held) as *u8;
+
+      while ((*iterator).offset < blockSize) {
+        let at: u64 = (*iterator).offset;
+
+        if (at + 8 > blockSize) {
+          Dev::Blocks::release(held);
+          return Ext2::Reader::CORRUPT;
+        }
+
+        let inode: u64 = Ext2::Reader::read32(bytes, at);
+        let recordLength: u64 = Ext2::Reader::read16(bytes, at + 4);
+        let nameLength: u64 = *(bytes + at + 6) as u64;
+
+        if (8 > recordLength || 8 + nameLength > recordLength || at + recordLength > blockSize
+          || inode > (*fs).inodesCount) {
+          Dev::Blocks::release(held);
+          return Ext2::Reader::CORRUPT;
+        }
+
+        (*iterator).offset = at + recordLength;
+
+        if (inode != 0) {
+          *entry = held;
+          *offset = at;
+          return Ext2::Reader::OK;
+        }
+      }
+
+      Dev::Blocks::release(held);
+      (*iterator).fileBlock += 1;
+      (*iterator).offset = 0;
+    }
+
+    return Ext2::Reader::END;
+  }
+
+  /// True when the `length` bytes at `left` and `right` match.
+  function namesEqual(left: *u8, right: *u8, length: u64): boolean {
+    let mut index: u64 = 0;
+
+    while (index < length) {
+      if (*(left + index) != *(right + index)) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+}

@@ -73,6 +73,7 @@ emit = ["c"]
 "@pci" = "kernel/src/pci"
 "@virtio" = "kernel/src/virtio"
 "@dev" = "kernel/src/dev"
+"@ext2" = "kernel/src/ext2"
 "@shell" = "kernel/src/shell"
 "@smp" = "kernel/src/smp"
 "@tests" = "kernel/src/tests"
