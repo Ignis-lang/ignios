@@ -33,6 +33,7 @@
 //! | 160-161 | `dup` shares the offset of a file; `dup2` onto the only write end of a pipe closes it, so the reader sees the end |
 //! | 162-163 | `dup2(fd, fd)` is `fd`; a bad old descriptor or a new one past 255 is `-EBADF`; `dup2` to 200 grows the table; `dup3(fd, fd)` and `dup3` with a flag other than `O_CLOEXEC` are `-EINVAL` |
 //! | 164-165 | a write of 8192 bytes to a pipe, more than it holds, returns 8192 while a thread reads every byte in order |
+//! | 166    | an open `/dev/console` keeps its node: removing it is `-EBUSY` |
 //! | 130-138 | `unlinkat`: a file, then `-ENOENT`; a directory without `AT_REMOVEDIR` `-EISDIR`; a non-empty one `-ENOTEMPTY`; an open one `-EBUSY`, then 0 once closed; a file with `AT_REMOVEDIR` `-ENOTDIR`; `/` and an unknown flag `-EINVAL`; a file named with a trailing `/` `-ENOTDIR`; an open file `-EBUSY` |
 //!
 //! The exit status is the number of the first check that failed, 0 when all
@@ -651,6 +652,15 @@ function checkBigWrite(): void {
   Sys::close(writeEnd());
 }
 
+/// An open `/dev/console` keeps its node: removing it is `-EBUSY`.
+function checkConsoleBusy(): void {
+  let console: i64 = Sys::open("/dev/console" as *u8, Sys::O_RDWR, 0);
+
+  require(console >= 0, 166);
+  expect(Sys::unlink("/dev/console" as *u8), 0 - Sys::EBUSY, 166);
+  expect(Sys::close(console as u64), 0, 166);
+}
+
 /// Runs every check and prints one line when all passed.
 @externName("ignis_main")
 function main(count: u64, values: *u64): u64 {
@@ -679,6 +689,7 @@ function main(count: u64, values: *u64): u64 {
   checkPipeFlags();
   checkDuplicates();
   checkBigWrite();
+  checkConsoleBusy();
 
   Io::print("fstest: openat, read, write, lseek, close, fstat, newfstatat, getdents64, mkdirat, pipe2, dup2 and dup3 behave as on Linux\n");
 

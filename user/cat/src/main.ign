@@ -9,7 +9,7 @@
 //! |-------------------------|------------------------------------------------|--------|
 //! | every file readable     | their bytes, one after the other               | 0      |
 //! | a file cannot be opened or read | `cat: PATH: REASON` on standard error, then the next file | 1 |
-//! | no arguments            | standard input, which is empty for now         | 0      |
+//! | no arguments            | standard input until its end: a pipe, a file redirected with `<`, or the keyboard | 0 |
 //!
 //! The reason is the `strerror` text of the errno, as GNU cat prints it:
 //! `cat: /nope: No such file or directory`, `cat: /etc: Is a directory`.

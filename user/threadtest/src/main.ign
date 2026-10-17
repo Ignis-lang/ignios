@@ -73,6 +73,7 @@
 //! | 91     | once they are joined, a thread starts again                          |
 //! | 100    | a thread blocked reading an empty pipe wakes with the 2 bytes a sibling writes 100 ms later |
 //! | 101    | a thread blocked reading an empty pipe wakes with 0 when the only write end is closed, within 2 s |
+//! | 102    | up to `MANY_READERS` (90) threads, more than 70, blocked reading one empty pipe all wake with 0 when the only write end is closed, within 2 s: the waiters fill scheduler slots past 63, the second word of the pipe's waiter mask |
 
 import Args from "std::args";
 import Io from "std::io";
@@ -245,6 +246,12 @@ record State {
 
   /// What a full pipe is filled with.
   static mut filler: u8[4096];
+
+  /// What each reader of check 102 read, plus 1; 0 while it waits.
+  static mut manyDone: u64[90];
+
+  /// The handles of the readers of check 102.
+  static mut manyHandles: u64[90];
 }
 
 /// Exits with `status` unless `got` equals `wanted`, after printing both.
@@ -884,6 +891,87 @@ function checkPipeWake(): void {
   Sys::close(endOf(pair, 0));
 }
 
+/// Readers of check 102: enough that, with the threads already running,
+/// some take scheduler slots past 63, while the whole system stays below
+/// its 128 threads.
+const MANY_READERS: u64 = 90;
+
+/// Fewest readers check 102 must start.
+const MANY_READERS_MIN: u64 = 70;
+
+/// Reads 1 byte from the read end in `State::ends` once and stores the
+/// result plus 1 in reader `argument`'s `State::manyDone`.
+function manyReader(argument: u64): u64 {
+  let got: i64 = Sys::read(endOf(&mut State::ends as *mut i32, 0), &mut State::pipeBytes as *mut u8, 1);
+
+  store(slot(&mut State::manyDone as *mut u64, argument), (got + 1) as u64);
+
+  return 0;
+}
+
+/// Readers that have not recorded a result yet, of the first `started`.
+function manyWaiting(started: u64): u64 {
+  let mut waiting: u64 = 0;
+  let mut index: u64 = 0;
+
+  while (index < started) {
+    if (load(slot(&mut State::manyDone as *mut u64, index)) == 0) {
+      waiting += 1;
+    }
+
+    index += 1;
+  }
+
+  return waiting;
+}
+
+/// Many readers blocked on one empty pipe all wake with end of file when
+/// the only write end is closed.
+function checkManyWaiters(): void {
+  let pair: *mut i32 = &mut State::ends as *mut i32;
+
+  makePipe(pair, 102);
+
+  let mut started: u64 = 0;
+
+  while (started < MANY_READERS) {
+    store(slot(&mut State::manyDone as *mut u64, started), 0);
+
+    let handle: i64 = Thread::spawn(Thread::Asm::ignis_thread_function_address(manyReader), started);
+
+    if (handle <= 0) {
+      break;
+    }
+
+    store(slot(&mut State::manyHandles as *mut u64, started), handle as u64);
+    started += 1;
+  }
+
+  require(started > MANY_READERS_MIN, 102);
+  Sys::sleep(0, 200000000);
+  expect(manyWaiting(started) as i64, started as i64, 102);
+  expect(Sys::close(endOf(pair, 1)), 0, 102);
+
+  let mut waits: u64 = 0;
+
+  while (manyWaiting(started) > 0 && waits < MODE_WAITS) {
+    tick();
+    waits += 1;
+  }
+
+  expect(manyWaiting(started) as i64, 0, 102);
+
+  let mut index: u64 = 0;
+
+  while (index < started) {
+    expect(load(slot(&mut State::manyDone as *mut u64, index)) as i64, 1, 102);
+    expect(Thread::join(load(slot(&mut State::manyHandles as *mut u64, index))), 0, 102);
+    index += 1;
+  }
+
+  Sys::close(endOf(pair, 0));
+}
+
 /// Fills the pipe whose write end is `descriptor` with `PIPE_CAPACITY`
 /// bytes, or exits with 10.
 function fillPipe(descriptor: u64): void {
@@ -1066,6 +1154,7 @@ function main(count: u64, values: *u64): u64 {
   checkCloneFlags();
   checkFutex();
   checkPipeWake();
+  checkManyWaiters();
 
   Io::print("threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected\n");
 

@@ -1006,8 +1006,9 @@ namespace Fs::Files {
     return Fs::Vfs::remove(node);
   }
 
-  /// True when a live open file (a descriptor's or a borrow's) points at
-  /// `node`, `node` is a process's current directory, or it is pinned or
+  /// True when a live open file (a descriptor's or a borrow's) of any kind
+  /// points at `node` (a console opened as `/dev/console` keeps its node),
+  /// `node` is a process's current directory, or it is pinned or
   /// mapped. The VFS lock is held.
   function isOpen(node: *mut Fs::Node): boolean {
     if ((*node).pins > 0 || (*node).mappings > 0) {
@@ -1027,7 +1028,7 @@ namespace Fs::Files {
     let mut file: *mut Fs::OpenFile = @pointerFromInteger<*mut Fs::OpenFile>(FilesState::live);
 
     while (file != null) {
-      if ((*file).kind == NODE && (*file).node == node) {
+      if ((*file).node == node) {
         return true;
       }
 

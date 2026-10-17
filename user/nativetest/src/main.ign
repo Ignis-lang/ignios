@@ -452,20 +452,43 @@ function checkLimits(): void {
   expect(Sys::call3(Sys::REMOVE_DIRECTORY, Sys::ROOT, at("/bin/.."), 7), Sys::INVALID, 0, 206);
 }
 
+/// Starts `nativetest MODE` (`arguments`, 18 bytes) with a pipe as its
+/// standard output, waits for it to end with 0, and returns the 8-byte
+/// grandchild id it wrote there, or exits with `status`.
+function grandchildOf(arguments: str, status: u64): u64 {
+  let mut writer: u64 = 0;
+  let reader: u64 = makePipe(&mut writer as *mut u64, status);
+  let maker: u64 = succeed(spawnWith("/bin/nativetest", 15, arguments, 18, 2, Sys::STDIN, writer, Sys::STDERR), status);
+
+  succeed(Sys::call1(Sys::CLOSE, writer), status);
+  expect(Sys::call1(Sys::WAIT, maker), Sys::OK, 0, status);
+  expect(Sys::call3(Sys::READ, reader, buffer() + 400, 8), Sys::OK, 8, status);
+  succeed(Sys::call1(Sys::CLOSE, reader), status);
+
+  return word(buffer() + 400, 0);
+}
+
+/// Writes `id` as 8 bytes to standard output, for `grandchildOf`, and
+/// returns the exit status: 0, or `status` when the write fails.
+function reportId(id: u64, status: u64): u64 {
+  let mut value: u64 = id;
+
+  return Sys::call3(Sys::WRITE, Sys::STDOUT, @integerFromPointer(&mut value as *mut u64), 8).status == Sys::OK ? 0 : status;
+}
+
 /// Parents and children. `nativetest orphan` starts `nativetest nap` and
 /// ends at once, so the napping grandchild becomes an orphan; `nativetest
 /// zombie` starts `/bin/pwd`, lets it end, and ends without waiting for it.
-/// Both exit with the grandchild's id, which fits a status in these runs.
+/// Both write the grandchild's whole 8-byte id to their standard output, a
+/// pipe, so no check depends on ids fitting an 8-bit exit status.
 function checkParents(): void {
-  let orphanMaker: u64 = succeed(spawn("/bin/nativetest", 15, "nativetest\0orphan", 18, 2), 140);
-  let orphan: u64 = succeed(Sys::call1(Sys::WAIT, orphanMaker), 140);
+  let orphan: u64 = grandchildOf("nativetest\0orphan", 140);
 
   expect(Sys::call1(Sys::WAIT, orphan), Sys::NO_CHILD, 0, 141);
   expect(Sys::call1(Sys::SLEEP, 400000000), Sys::OK, 0, 142);
   expect(Sys::call1(Sys::WAIT, orphan), Sys::NOT_FOUND, 0, 142);
 
-  let zombieMaker: u64 = succeed(spawn("/bin/nativetest", 15, "nativetest\0zombie", 18, 2), 143);
-  let zombie: u64 = succeed(Sys::call1(Sys::WAIT, zombieMaker), 143);
+  let zombie: u64 = grandchildOf("nativetest\0zombie", 143);
 
   expect(Sys::call1(Sys::WAIT, zombie), Sys::NOT_FOUND, 0, 143);
 }
@@ -716,14 +739,14 @@ function helper(mode: *u8): u64 {
   }
 
   if (length == 6 && same(@integerFromPointer(mode), "orphan", 6)) {
-    return succeed(spawn("/bin/nativetest", 15, "nativetest\0nap", 15, 2), 150) & 0xFF;
+    return reportId(succeed(spawn("/bin/nativetest", 15, "nativetest\0nap", 15, 2), 150), 150);
   }
 
   if (length == 6 && same(@integerFromPointer(mode), "zombie", 6)) {
     let child: u64 = succeed(spawn("/bin/pwd", 8, "pwd", 4, 1), 151);
 
     Sys::call1(Sys::SLEEP, 100000000);
-    return child & 0xFF;
+    return reportId(child, 151);
   }
 
   return 152;

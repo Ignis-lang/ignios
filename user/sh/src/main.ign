@@ -544,6 +544,12 @@ function run(parsed: *Line): i64 {
       let made: i64 = Sys::pipe(ends);
 
       if (made < 0) {
+        // Close the previous stage's read end now, so a started stage
+        // writing to it sees no reader instead of blocking for ever.
+        if (stage > 0) {
+          closeOwn(reader);
+        }
+
         report("pipe" as *u8, null, made);
         break;
       }
