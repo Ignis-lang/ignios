@@ -71,6 +71,7 @@ emit = ["c"]
 "@syscall" = "kernel/src/syscall"
 "@trap" = "kernel/src/trap"
 "@pci" = "kernel/src/pci"
+"@virtio" = "kernel/src/virtio"
 "@shell" = "kernel/src/shell"
 "@smp" = "kernel/src/smp"
 "@tests" = "kernel/src/tests"

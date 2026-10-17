@@ -1,0 +1,34 @@
+//!
+//! # Virtio
+//!
+//! The modern virtio 1.1 PCI transport and the virtio-blk driver, by polling.
+//!
+//! ## Public API
+//!
+//! | Name              | File         | Purpose                                                   |
+//! |-------------------|--------------|-----------------------------------------------------------|
+//! | `Virtio::Device`  | `device.ign` | capabilities, common configuration, initialization, queue 0 |
+//! | `Virtio::Block`   | `block.ign`  | `start`, `capacity`, `read`, `write`, `flush`, `identify`, `report` |
+//!
+//! `main` calls `Virtio::Block::start` once, with the timer running and the
+//! boot thread able to take a mutex. A disk is a small index, 0 up to
+//! `Virtio::Block::count()`.
+//!
+//! ## Dependencies
+//!
+//! | Imports   | Why                                                  |
+//! |-----------|------------------------------------------------------|
+//! | `Pci`     | the function, its capabilities, `mapBar`, `enable`    |
+//! | `Mm`      | the queue and request frames                         |
+//! | `Boot`    | direct-map pointers to those frames                  |
+//! | `Sched`   | the per-disk mutex                                   |
+//! | `Time`    | the tick count for timeouts                          |
+//! | `Arch`    | fences and `pause`                                   |
+//! | `Drivers` | the boot log                                         |
+//! | `Lib`     | the mutex rank, `Lib::Mem::fill`                     |
+
+import _ from "./device";
+import _ from "./block";
+
+/// Aggregate namespace of the virtio code.
+export namespace Virtio {}

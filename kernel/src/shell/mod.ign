@@ -9,7 +9,7 @@
 //! | Name                    | File                  | Purpose                                                      |
 //! |-------------------------|-----------------------|--------------------------------------------------------------|
 //! | `Shell::Terminal::run`  | `terminal.ign`        | the prompt loop, never returns                               |
-//! | `Shell::Commands`       | `commands.ign`        | matches a line against `uptime`, `ps`, `threads`, `lspci`, `run PROGRAM [ARG...]` |
+//! | `Shell::Commands`       | `commands.ign`        | matches a line against `uptime`, `ps`, `threads`, `lspci`, `disks`, `run PROGRAM [ARG...]` |
 //! | `Shell::ThreadCommands` | `thread_commands.ign` | the `ps` table and the `threads` demo                        |
 //!
 //! ## Dependencies
@@ -26,6 +26,7 @@
 //! | `Sched`   | `ps` and the demo threads                             |
 //! | `Proc`    | `run PROGRAM` starts a program from the file tree      |
 //! | `Pci`     | `lspci`                                               |
+//! | `Virtio`  | `disks`                                               |
 
 import _ from "./commands";
 import _ from "./terminal";

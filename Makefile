@@ -246,9 +246,13 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	grep -q '^pci: [0-9][0-9]* functions' $(SERIAL_LOG)
 	grep -q '^pci: [0-9a-f:.]* [0-9a-f]*:[0-9a-f]* class 06\.00\.' $(SERIAL_LOG)
 	if [ "$(DISK)" = 0 ]; then \
-		grep -q '^pci: self-test ok, no virtio-blk device present' $(SERIAL_LOG) && ! grep -q '1af4:1042' $(SERIAL_LOG); \
+		grep -q '^pci: self-test ok, no virtio-blk device present' $(SERIAL_LOG) && ! grep -q '1af4:1042' $(SERIAL_LOG) \
+			&& grep -q '^virtio: no virtio-blk device found' $(SERIAL_LOG) \
+			&& grep -q '^virtio: block self-test skipped, no scratch disk' $(SERIAL_LOG); \
 	else \
-		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG); \
+		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
+			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "scratch", features version_1 flush' $(SERIAL_LOG) \
+			&& grep -q '^virtio: block self-test ok, 64 sectors written and read back' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 

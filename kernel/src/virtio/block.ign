@@ -1,0 +1,361 @@
+//!
+//! # Virtio Block
+//!
+//! virtio-blk requests over queue 0 of a started `Virtio::Device`, by
+//! polling. One request is in flight per disk.
+//!
+//! ## Requests
+//!
+//! A request is a chain of three descriptors, always 0, 1 and 2 (two for a
+//! flush, which has no data):
+//!
+//! ```text
+//!   0  header   16 bytes   le32 type, le32 reserved, le64 sector   device reads
+//!   1  data     count * 512 bytes (GET_ID: 20)                      device writes for IN and GET_ID
+//!   2  status   1 byte     0 OK, 1 IOERR, 2 UNSUPP                  device writes
+//! ```
+//!
+//! The header and the status live in one DMA frame per disk (header at 0,
+//! status at 16, the GET_ID answer of `start` at 64). The data is at a
+//! caller-given physical address: one request moves at most `MAX_SECTORS`
+//! (8) sectors, so it fits in one 4 KiB frame; a larger transfer is several
+//! requests. The buffer must be physically contiguous for its length.
+//!
+//! ## Submit and Wait
+//!
+//! `submit` fills the descriptors and publishes the chain (ring entry, fence,
+//! `avail.idx`, fence, notify). `wait` polls `used.idx` with volatile loads
+//! until it moves past the last seen value, at most `TIMEOUT_TICKS` ticks,
+//! and then reads the status byte. `request` is the two under the disk's
+//! mutex (`Lib::MutexRank::VIRTIO_BLOCK`). The interrupt path (T3) replaces
+//! the poll in `wait` with a sleep.
+//!
+//! ## Results
+//!
+//! `OK`, `IOERR`, `UNSUPP` (also for a flush the device did not offer),
+//! `TIMEOUT`, `NOT_READY` (no such started disk) and `BAD_REQUEST` (a count
+//! of 0 or above `MAX_SECTORS`).
+//!
+//! ## Boot Log
+//!
+//! `start` prints, per started disk:
+//!
+//! ```text
+//!   virtio: blk BB:DD.F capacity N sectors, serial "S", features version_1[ flush]
+//!   virtio: no virtio-blk device found          (none at all)
+//! ```
+//!
+//! `capacity` is the le64 at device configuration offset 0, in 512-byte
+//! sectors. The serial is the GET_ID answer up to its first zero byte.
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Drivers from "@drivers";
+import Lib from "@lib";
+import Mm from "@mm";
+import Sched from "@sched";
+import Time from "@time";
+import _ from "./device";
+
+/// Per-disk request state. A disk is a `Virtio::Device` index.
+record VirtioBlockState {
+  static mut requestFrames: u64[4];
+  static mut lastUsed: u16[4];
+  static mut locks: Sched::Mutex[4];
+}
+
+/// The block API.
+namespace Virtio::Block {
+  /// Bytes per sector.
+  const SECTOR_SIZE: u64 = 512;
+
+  /// Most sectors one request moves (one 4 KiB frame).
+  const MAX_SECTORS: u64 = 8;
+
+  /// Request types.
+  const T_IN: u32 = 0;
+  const T_OUT: u32 = 1;
+  const T_FLUSH: u32 = 4;
+  const T_GET_ID: u32 = 8;
+
+  /// Length of a GET_ID answer.
+  const ID_LENGTH: u64 = 20;
+
+  /// Results.
+  const OK: u64 = 0;
+  const IOERR: u64 = 1;
+  const UNSUPP: u64 = 2;
+  const TIMEOUT: u64 = 3;
+  const NOT_READY: u64 = 4;
+  const BAD_REQUEST: u64 = 5;
+
+  /// Offsets inside the request frame.
+  const STATUS_OFFSET: u64 = 16;
+  const ID_OFFSET: u64 = 64;
+
+  /// Value the status byte holds until the device writes it.
+  const STATUS_PENDING: u8 = 0xFF;
+
+  /// Ticks `wait` polls before it gives up (1 s at 100 Hz).
+  const TIMEOUT_TICKS: u64 = 100;
+
+  /// Starts every virtio-blk device, reads its serial, and prints the boot
+  /// log. Call once on the boot thread with the timer running.
+  function start(): void {
+    Virtio::Device::startAll();
+
+    if (Virtio::Device::count() == 0) {
+      Drivers::Console::writeLine("virtio: no virtio-blk device found");
+      return;
+    }
+
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Device::count()) {
+      if (Virtio::Device::isReady(disk)) {
+        startDisk(disk);
+      }
+
+      disk += 1;
+    }
+  }
+
+  /// Disks recorded (some may have failed: see `isReady`).
+  function count(): u64 {
+    return Virtio::Device::count();
+  }
+
+  /// True when `disk` takes requests.
+  function isReady(disk: u64): boolean {
+    return Virtio::Device::isReady(disk) && VirtioBlockState::requestFrames[disk] != Mm::Pmm::NO_FRAME;
+  }
+
+  /// Capacity in 512-byte sectors.
+  function capacity(disk: u64): u64 {
+    return Virtio::Device::configQword(disk, 0);
+  }
+
+  /// True when the disk negotiated `VIRTIO_BLK_F_FLUSH`.
+  function hasFlush(disk: u64): boolean {
+    return (Virtio::Device::features(disk) & Virtio::Device::FEATURE_BLK_FLUSH) != 0;
+  }
+
+  /// A pointer to the serial `start` read: `ID_LENGTH` bytes, zero padded
+  /// (not terminated when all 20 are used).
+  function serial(disk: u64): *u8 {
+    return (Boot::Hhdm::toVirtual(VirtioBlockState::requestFrames[disk]) + ID_OFFSET) as *u8;
+  }
+
+  /// True when the serial equals `text` exactly.
+  function serialIs(disk: u64, text: str): boolean {
+    if (!isReady(disk)) {
+      return false;
+    }
+
+    let id: *u8 = serial(disk);
+    let mut cursor: *u8 = text as *u8;
+    let mut index: u64 = 0;
+
+    while (*cursor != 0) {
+      if (index == ID_LENGTH || *(id + index) != *cursor) {
+        return false;
+      }
+
+      index += 1;
+      cursor = cursor + 1;
+    }
+
+    return index == ID_LENGTH || *(id + index) == 0;
+  }
+
+  /// Reads `count` sectors from `sector` into physical `buffer`.
+  function read(disk: u64, sector: u64, count: u64, buffer: u64): u64 {
+    if (count == 0 || count > MAX_SECTORS) {
+      return BAD_REQUEST;
+    }
+
+    return request(disk, T_IN, sector, buffer, count * SECTOR_SIZE);
+  }
+
+  /// Writes `count` sectors at `sector` from physical `buffer`.
+  function write(disk: u64, sector: u64, count: u64, buffer: u64): u64 {
+    if (count == 0 || count > MAX_SECTORS) {
+      return BAD_REQUEST;
+    }
+
+    return request(disk, T_OUT, sector, buffer, count * SECTOR_SIZE);
+  }
+
+  /// Makes the written data durable. `UNSUPP` when the disk has no flush.
+  function flush(disk: u64): u64 {
+    if (isReady(disk) && !hasFlush(disk)) {
+      return UNSUPP;
+    }
+
+    return request(disk, T_FLUSH, 0, 0, 0);
+  }
+
+  /// Reads the 20-byte device id into physical `buffer`.
+  function identify(disk: u64, buffer: u64): u64 {
+    return request(disk, T_GET_ID, 0, buffer, ID_LENGTH);
+  }
+
+  /// One request under the disk's mutex: `submit` then `wait`.
+  function request(disk: u64, kind: u32, sector: u64, buffer: u64, length: u64): u64 {
+    if (!isReady(disk)) {
+      return NOT_READY;
+    }
+
+    let lock: *mut Sched::Mutex = lockOf(disk);
+
+    Sched::Mutex::lock(lock);
+    submit(disk, kind, sector, buffer, length);
+    let result: u64 = wait(disk);
+    Sched::Mutex::unlock(lock);
+
+    return result;
+  }
+
+  /// Fills the header, the status and the descriptor chain, and publishes
+  /// it. The caller holds the disk's mutex.
+  function submit(disk: u64, kind: u32, sector: u64, buffer: u64, length: u64): void {
+    let frame: u64 = VirtioBlockState::requestFrames[disk];
+    let header: u64 = Boot::Hhdm::toVirtual(frame) as u64;
+
+    @writeVolatile<u32>(@pointerFromInteger<*mut u32>(header), kind);
+    @writeVolatile<u32>(@pointerFromInteger<*mut u32>(header + 4), 0);
+    @writeVolatile<u64>(@pointerFromInteger<*mut u64>(header + 8), sector);
+    @writeVolatile<u8>(@pointerFromInteger<*mut u8>(header + STATUS_OFFSET), STATUS_PENDING);
+
+    let next: u16 = Virtio::Device::DESC_F_NEXT;
+    let writable: u16 = Virtio::Device::DESC_F_WRITE;
+
+    Virtio::Device::setDescriptor(disk, 0, frame, 16, next, 1);
+
+    if (length == 0) {
+      Virtio::Device::setDescriptor(disk, 1, frame + STATUS_OFFSET, 1, writable, 0);
+    } else {
+      let mut dataFlags: u16 = next;
+
+      if (kind == T_IN || kind == T_GET_ID) {
+        dataFlags |= writable;
+      }
+
+      Virtio::Device::setDescriptor(disk, 1, buffer, length as u32, dataFlags, 2);
+      Virtio::Device::setDescriptor(disk, 2, frame + STATUS_OFFSET, 1, writable, 0);
+    }
+
+    Virtio::Device::publish(disk, 0);
+  }
+
+  /// Polls the used ring for the request `submit` published and returns its
+  /// result. The caller holds the disk's mutex. After a timeout the request
+  /// may still complete later; the next `wait` would see it first, so the
+  /// disk is not usable after `TIMEOUT` (T3 resets it).
+  function wait(disk: u64): u64 {
+    let expected: u16 = VirtioBlockState::lastUsed[disk] + 1;
+    let deadline: u64 = Time::Timer::ticks() + TIMEOUT_TICKS;
+
+    while (Virtio::Device::usedIndex(disk) != expected) {
+      if (Time::Timer::ticks() > deadline) {
+        return TIMEOUT;
+      }
+
+      Arch::Cpu::pause();
+    }
+
+    Arch::Cpu::fence();
+    VirtioBlockState::lastUsed[disk] = expected;
+
+    let header: u64 = Boot::Hhdm::toVirtual(VirtioBlockState::requestFrames[disk]) as u64;
+    let status: u8 = @readVolatile<u8>(@pointerFromInteger<*mut u8>(header + STATUS_OFFSET));
+
+    if (status == 0) {
+      return OK;
+    }
+
+    if (status == 2) {
+      return UNSUPP;
+    }
+
+    return IOERR;
+  }
+
+  /// Gives `disk` its request frame and mutex, reads its serial and prints
+  /// its boot line.
+  function startDisk(disk: u64): void {
+    VirtioBlockState::requestFrames[disk] = Mm::Pmm::NO_FRAME;
+    VirtioBlockState::lastUsed[disk] = 0;
+    Sched::Mutex::initialize(lockOf(disk), Lib::MutexRank::VIRTIO_BLOCK);
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      Virtio::Device::fail(disk, "no frame for requests");
+      return;
+    }
+
+    Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, Virtio::Device::PAGE_SIZE);
+    VirtioBlockState::requestFrames[disk] = frame;
+
+    let result: u64 = identify(disk, frame + ID_OFFSET);
+
+    if (result != OK) {
+      Lib::Mem::fill(Boot::Hhdm::toVirtual(frame) + ID_OFFSET, 0, ID_LENGTH);
+    }
+
+    reportDisk(disk);
+  }
+
+  /// Prints the boot line of every started disk, or the line that says
+  /// there is none (`disks` in the kernel terminal).
+  function report(): void {
+    if (Virtio::Device::count() == 0) {
+      Drivers::Console::writeLine("virtio: no virtio-blk device found");
+      return;
+    }
+
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Device::count()) {
+      if (isReady(disk)) {
+        reportDisk(disk);
+      }
+
+      disk += 1;
+    }
+  }
+
+  /// Prints the boot line of `disk`.
+  function reportDisk(disk: u64): void {
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("virtio: blk ");
+    Virtio::Device::putLocation(Virtio::Device::pciIndex(disk));
+    Drivers::Console::putText(" capacity ");
+    Drivers::Console::putDecimal(capacity(disk));
+    Drivers::Console::putText(" sectors, serial \"");
+
+    let id: *u8 = serial(disk);
+    let mut index: u64 = 0;
+
+    while (index < ID_LENGTH && *(id + index) != 0) {
+      Drivers::Console::put(*(id + index));
+      index += 1;
+    }
+
+    Drivers::Console::putText("\", features version_1");
+
+    if (hasFlush(disk)) {
+      Drivers::Console::putText(" flush");
+    }
+
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
+  }
+
+  /// The mutex of `disk`.
+  function lockOf(disk: u64): *mut Sched::Mutex {
+    return &mut VirtioBlockState::locks as *mut Sched::Mutex + disk;
+  }
+}

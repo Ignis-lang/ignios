@@ -27,6 +27,7 @@
 //!     launch: table, then the slot's regions (reset, adoptImage)
 //!     a copy to user memory under VFS faults: VFS, then the space
 //!     resolve of a file page without VFS: drop the space, take VFS, retake
+//!   anything ──► virtio-blk disk (50)                one request, polled
 //! ```
 //!
 //! Gaps are left so a new lock fits between two existing ones.
@@ -91,4 +92,10 @@ namespace Lib::MutexRank {
   /// (`Proc::Memory`), shared by the threads of the process. A page fault
   /// takes it, also inside a system call that holds the VFS lock.
   const ADDRESS_SPACE: u64 = 40;
+
+  /// The request lock of one virtio-blk disk (`Virtio::Block`), held across
+  /// submit and the polled wait. Ranked above the VFS and address space
+  /// locks so a future block cache may call in with them held; nothing is
+  /// taken under it.
+  const VIRTIO_BLOCK: u64 = 50;
 }

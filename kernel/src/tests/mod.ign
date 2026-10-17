@@ -21,6 +21,7 @@
 //! | `Tests::FileMapping`  | `file_mapping.ign`  | file regions: cache frames, private copy on write, shared writes, reservations |
 //! | `Tests::ProgramImage` | `program_image.ign` | ELF segments from the page cache: shared text, private data copies, BUSY files |
 //! | `Tests::Pci`          | `pci.ign`           | host bridge, BARs restored after sizing, the virtio-blk capabilities, a mapped BAR |
+//! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
 //! | `Tests::Context`      | `context.ign`       | the stack switch, the argument, alignment, registers       |
@@ -64,6 +65,7 @@ import _ from "./threads";
 import _ from "./timer";
 import _ from "./user";
 import _ from "./vfs";
+import _ from "./virtio_block";
 import _ from "./vmm";
 
 /// Aggregate namespace of the boot self-tests. The files above contribute the

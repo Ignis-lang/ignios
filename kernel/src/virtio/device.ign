@@ -1,0 +1,525 @@
+//!
+//! # Virtio Devices
+//!
+//! The virtio 1.1 PCI transport of the modern block devices (1af4:1042):
+//! the vendor capabilities, the common configuration registers, the device
+//! initialization of spec section 3.1.1 and the one split virtqueue each
+//! device gets.
+//!
+//! ## Capabilities
+//!
+//! Each vendor capability (id 0x09) names a structure inside a memory BAR:
+//!
+//! ```text
+//!   +3  cfg_type   1 common, 2 notify, 3 ISR, 4 device, 5 PCI access
+//!   +4  bar        BAR index
+//!   +8  offset     le32, inside the BAR
+//!   +12 length     le32
+//!   +16 notify_off_multiplier   le32, NOTIFY only
+//! ```
+//!
+//! The first capability of each of the types 1-4 is used; the BAR it names is
+//! mapped with `Pci::Devices::mapBar` (the virtio BAR of q35 is above 4 GiB,
+//! outside the direct map) and the structure must lie inside it.
+//!
+//! ## Common Configuration
+//!
+//! `struct virtio_pci_common_cfg`, every access volatile and of the field's
+//! width. The 64-bit queue addresses are written as two 32-bit halves, low
+//! first, which the spec (4.1.3.1) requires devices to accept.
+//!
+//! ```text
+//!   0x00 device_feature_select le32    0x16 queue_select      le16
+//!   0x04 device_feature        le32    0x18 queue_size        le16
+//!   0x08 driver_feature_select le32    0x1A queue_msix_vector le16
+//!   0x0C driver_feature        le32    0x1C queue_enable      le16
+//!   0x10 msix_config           le16    0x1E queue_notify_off  le16
+//!   0x12 num_queues            le16    0x20 queue_desc        le64
+//!   0x14 device_status         u8      0x28 queue_driver      le64
+//!   0x15 config_generation     u8      0x30 queue_device      le64
+//! ```
+//!
+//! ## Initialization
+//!
+//! `start` resets the device (status 0, read back until 0), sets ACKNOWLEDGE
+//! and DRIVER, accepts `VIRTIO_F_VERSION_1` (bit 32, required) and
+//! `VIRTIO_BLK_F_FLUSH` (bit 9, when offered) and nothing else, sets
+//! FEATURES_OK and reads it back, sets up queue 0, routes the configuration
+//! and queue 0 to `NO_VECTOR` and sets DRIVER_OK. On a failure it sets
+//! FAILED, logs `virtio: blk BB:DD.F failed: REASON` and leaves the device.
+//!
+//! ## Queue Layout
+//!
+//! Queue 0 has `min(device maximum, 16)` entries (D4) and lives in one zeroed
+//! 4 KiB frame, every part at more than its required alignment:
+//!
+//! ```text
+//!   0x000  descriptor table   16 bytes per entry   (align 16)
+//!   0x400  available ring     flags, idx, ring[n], used_event   (align 2)
+//!   0x800  used ring          flags, idx, ring[n] {id, len}, avail_event (align 4)
+//! ```
+//!
+//! ## Concurrency
+//!
+//! `start` runs once per device on the boot thread. After it the queue is
+//! used only by `Virtio::Block` under the device's mutex.
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Drivers from "@drivers";
+import Lib from "@lib";
+import Mm from "@mm";
+import Pci from "@pci";
+import Time from "@time";
+
+/// The per-device state. Index `d` of every array describes device `d`.
+record VirtioDeviceState {
+  static mut count: u64 = 0;
+
+  static mut pciIndices: u64[4];
+  static mut commonConfigs: u64[4];
+  static mut notifyBases: u64[4];
+  static mut notifyMultipliers: u32[4];
+  static mut isrs: u64[4];
+  static mut deviceConfigs: u64[4];
+  static mut notifyAddresses: u64[4];
+  static mut queueSizes: u16[4];
+  static mut queueFrames: u64[4];
+  static mut features: u64[4];
+  static mut ready: u8[4];
+}
+
+/// The transport API.
+namespace Virtio::Device {
+  /// Most devices recorded.
+  const MAX_DEVICES: u64 = 4;
+
+  /// Vendor id of virtio devices.
+  const VENDOR: u16 = 0x1AF4;
+
+  /// Device id of the modern block device.
+  const BLOCK_DEVICE: u16 = 0x1042;
+
+  /// Capability id of a vendor-specific capability.
+  const VENDOR_CAPABILITY: u8 = 0x09;
+
+  /// `cfg_type` values.
+  const COMMON_CFG: u8 = 1;
+  const NOTIFY_CFG: u8 = 2;
+  const ISR_CFG: u8 = 3;
+  const DEVICE_CFG: u8 = 4;
+
+  /// Common configuration offsets.
+  const DEVICE_FEATURE_SELECT: u64 = 0x00;
+  const DEVICE_FEATURE: u64 = 0x04;
+  const DRIVER_FEATURE_SELECT: u64 = 0x08;
+  const DRIVER_FEATURE: u64 = 0x0C;
+  const MSIX_CONFIG: u64 = 0x10;
+  const NUM_QUEUES: u64 = 0x12;
+  const DEVICE_STATUS: u64 = 0x14;
+  const CONFIG_GENERATION: u64 = 0x15;
+  const QUEUE_SELECT: u64 = 0x16;
+  const QUEUE_SIZE: u64 = 0x18;
+  const QUEUE_MSIX_VECTOR: u64 = 0x1A;
+  const QUEUE_ENABLE: u64 = 0x1C;
+  const QUEUE_NOTIFY_OFF: u64 = 0x1E;
+  const QUEUE_DESC: u64 = 0x20;
+  const QUEUE_DRIVER: u64 = 0x28;
+  const QUEUE_DEVICE: u64 = 0x30;
+
+  /// Size of the common configuration structure.
+  const COMMON_CFG_LENGTH: u64 = 0x38;
+
+  /// Device status bits.
+  const STATUS_ACKNOWLEDGE: u8 = 1;
+  const STATUS_DRIVER: u8 = 2;
+  const STATUS_DRIVER_OK: u8 = 4;
+  const STATUS_FEATURES_OK: u8 = 8;
+  const STATUS_FAILED: u8 = 128;
+
+  /// Feature bits.
+  const FEATURE_BLK_FLUSH: u64 = 0x200;
+  const FEATURE_VERSION_1: u64 = 0x100000000;
+
+  /// MSI-X vector meaning "none".
+  const NO_VECTOR: u16 = 0xFFFF;
+
+  /// Largest queue the driver sets up (D4).
+  const MAX_QUEUE_SIZE: u16 = 16;
+
+  /// Offsets of the rings inside the queue frame.
+  const AVAIL_OFFSET: u64 = 0x400;
+  const USED_OFFSET: u64 = 0x800;
+
+  /// Descriptor flags.
+  const DESC_F_NEXT: u16 = 1;
+  const DESC_F_WRITE: u16 = 2;
+
+  /// Ticks `start` waits for a reset to read back 0.
+  const RESET_TICKS: u64 = 100;
+
+  /// Size of a page and a frame.
+  const PAGE_SIZE: u64 = 4096;
+
+  /// Finds and starts every modern virtio-blk function, logging each one.
+  /// Returns how many started. Needs the timer running (the reset wait).
+  function startAll(): u64 {
+    let mut index: u64 = Pci::Devices::find(VENDOR, BLOCK_DEVICE, 0);
+    let mut started: u64 = 0;
+
+    while (index != Pci::Devices::NOT_FOUND) {
+      if (VirtioDeviceState::count < MAX_DEVICES) {
+        if (start(index)) {
+          started += 1;
+        }
+      }
+
+      index = Pci::Devices::find(VENDOR, BLOCK_DEVICE, index + 1);
+    }
+
+    return started;
+  }
+
+  /// Devices recorded, started or failed.
+  function count(): u64 {
+    return VirtioDeviceState::count;
+  }
+
+  /// True when device `device` reached DRIVER_OK.
+  function isReady(device: u64): boolean {
+    return device < VirtioDeviceState::count && VirtioDeviceState::ready[device] != 0;
+  }
+
+  /// The PCI table index of device `device`.
+  function pciIndex(device: u64): u64 {
+    return VirtioDeviceState::pciIndices[device];
+  }
+
+  /// The features both sides agreed on.
+  function features(device: u64): u64 {
+    return VirtioDeviceState::features[device];
+  }
+
+  /// The virtual address of the device configuration.
+  function deviceConfig(device: u64): u64 {
+    return VirtioDeviceState::deviceConfigs[device];
+  }
+
+  /// The number of entries of queue 0.
+  function queueSize(device: u64): u16 {
+    return VirtioDeviceState::queueSizes[device];
+  }
+
+  /// A direct-map pointer to the queue frame.
+  function queueBase(device: u64): u64 {
+    return Boot::Hhdm::toVirtual(VirtioDeviceState::queueFrames[device]) as u64;
+  }
+
+  /// Writes descriptor `slot` of queue 0.
+  function setDescriptor(device: u64, slot: u64, address: u64, length: u32, flags: u16, next: u16): void {
+    let base: u64 = queueBase(device) + slot * 16;
+
+    @writeVolatile<u64>(@pointerFromInteger<*mut u64>(base), address);
+    @writeVolatile<u32>(@pointerFromInteger<*mut u32>(base + 8), length);
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(base + 12), flags);
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(base + 14), next);
+  }
+
+  /// Makes the chain at descriptor `head` available and notifies the device:
+  /// the ring entry, a fence, the new index, a fence, the notify write.
+  function publish(device: u64, head: u16): void {
+    let avail: u64 = queueBase(device) + AVAIL_OFFSET;
+    let size: u64 = VirtioDeviceState::queueSizes[device] as u64;
+    let index: u16 = @readVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 2));
+
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 4 + ((index as u64) % size) * 2), head);
+    Arch::Cpu::fence();
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 2), index + 1);
+    Arch::Cpu::fence();
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(VirtioDeviceState::notifyAddresses[device]), 0);
+  }
+
+  /// The used ring's index, read volatile.
+  function usedIndex(device: u64): u16 {
+    return @readVolatile<u16>(@pointerFromInteger<*mut u16>(queueBase(device) + USED_OFFSET + 2));
+  }
+
+  /// The descriptor id of used ring entry `index` (taken modulo the size).
+  function usedId(device: u64, index: u16): u32 {
+    let size: u64 = VirtioDeviceState::queueSizes[device] as u64;
+    let entry: u64 = queueBase(device) + USED_OFFSET + 4 + ((index as u64) % size) * 8;
+
+    return @readVolatile<u32>(@pointerFromInteger<*mut u32>(entry));
+  }
+
+  /// Reads a byte of the device configuration.
+  function configByte(device: u64, offset: u64): u8 {
+    return @readVolatile<u8>(@pointerFromInteger<*mut u8>(VirtioDeviceState::deviceConfigs[device] + offset));
+  }
+
+  /// Reads a le32 of the device configuration.
+  function configDword(device: u64, offset: u64): u32 {
+    return @readVolatile<u32>(@pointerFromInteger<*mut u32>(VirtioDeviceState::deviceConfigs[device] + offset));
+  }
+
+  /// Reads a le64 of the device configuration as two le32 halves, retried
+  /// until `config_generation` is the same before and after (spec 4.1.4.3).
+  function configQword(device: u64, offset: u64): u64 {
+    let common: u64 = VirtioDeviceState::commonConfigs[device];
+    let mut before: u8 = read8(common, CONFIG_GENERATION);
+    let mut value: u64 = 0;
+
+    while (true) {
+      let low: u32 = configDword(device, offset);
+      let high: u32 = configDword(device, offset + 4);
+      let after: u8 = read8(common, CONFIG_GENERATION);
+
+      value = ((high as u64) << 32) | (low as u64);
+
+      if (after == before) {
+        break;
+      }
+
+      before = after;
+    }
+
+    return value;
+  }
+
+  /// Prints `BB:DD.F` of PCI function `index`. The caller holds the console.
+  function putLocation(index: u64): void {
+    Pci::Devices::putHexDigits(Pci::Devices::bus(index) as u64, 2);
+    Drivers::Console::put(0x3A);
+    Pci::Devices::putHexDigits(Pci::Devices::device(index) as u64, 2);
+    Drivers::Console::put(0x2E);
+    Pci::Devices::putHexDigits(Pci::Devices::functionNumber(index) as u64, 1);
+  }
+
+  /// Records PCI function `index` as the next device and runs the
+  /// initialization sequence. Returns true at DRIVER_OK.
+  function start(index: u64): boolean {
+    let device: u64 = VirtioDeviceState::count;
+
+    VirtioDeviceState::count = device + 1;
+    VirtioDeviceState::pciIndices[device] = index;
+    VirtioDeviceState::ready[device] = 0;
+    VirtioDeviceState::features[device] = 0;
+    VirtioDeviceState::queueFrames[device] = Mm::Pmm::NO_FRAME;
+
+    if (!findStructures(device, index)) {
+      return false;
+    }
+
+    Pci::Devices::enable(index);
+
+    let common: u64 = VirtioDeviceState::commonConfigs[device];
+
+    write8(common, DEVICE_STATUS, 0);
+
+    let deadline: u64 = Time::Timer::ticks() + RESET_TICKS;
+
+    while (read8(common, DEVICE_STATUS) != 0) {
+      if (Time::Timer::ticks() > deadline) {
+        return fail(device, "reset did not complete");
+      }
+
+      Arch::Cpu::pause();
+    }
+
+    let mut status: u8 = STATUS_ACKNOWLEDGE;
+
+    write8(common, DEVICE_STATUS, status);
+    status |= STATUS_DRIVER;
+    write8(common, DEVICE_STATUS, status);
+
+    write32(common, DEVICE_FEATURE_SELECT, 0);
+    let low: u32 = read32(common, DEVICE_FEATURE);
+    write32(common, DEVICE_FEATURE_SELECT, 1);
+    let high: u32 = read32(common, DEVICE_FEATURE);
+    let offered: u64 = ((high as u64) << 32) | (low as u64);
+
+    if ((offered & FEATURE_VERSION_1) == 0) {
+      return fail(device, "no VIRTIO_F_VERSION_1");
+    }
+
+    let accepted: u64 = offered & (FEATURE_VERSION_1 | FEATURE_BLK_FLUSH);
+
+    write32(common, DRIVER_FEATURE_SELECT, 0);
+    write32(common, DRIVER_FEATURE, (accepted & 0xFFFFFFFF) as u32);
+    write32(common, DRIVER_FEATURE_SELECT, 1);
+    write32(common, DRIVER_FEATURE, (accepted >> 32) as u32);
+
+    status |= STATUS_FEATURES_OK;
+    write8(common, DEVICE_STATUS, status);
+
+    if ((read8(common, DEVICE_STATUS) & STATUS_FEATURES_OK) == 0) {
+      return fail(device, "features not accepted");
+    }
+
+    VirtioDeviceState::features[device] = accepted;
+
+    if (!setUpQueue(device)) {
+      return false;
+    }
+
+    write16(common, MSIX_CONFIG, NO_VECTOR);
+
+    status |= STATUS_DRIVER_OK;
+    write8(common, DEVICE_STATUS, status);
+
+    VirtioDeviceState::ready[device] = 1;
+
+    return true;
+  }
+
+  /// Finds the four structures and maps their BARs.
+  function findStructures(device: u64, index: u64): boolean {
+    let mut found: u64 = 0;
+    let mut capability: u64 = 0;
+
+    while (capability < Pci::Devices::capabilityCount(index)) {
+      if (Pci::Devices::capabilityId(index, capability) == VENDOR_CAPABILITY) {
+        let offset: u64 = Pci::Devices::capabilityOffset(index, capability);
+        let cfgType: u8 = Pci::Devices::readConfigByte(index, offset + 3);
+        let bar: u64 = Pci::Devices::readConfigByte(index, offset + 4) as u64;
+        let start: u64 = Pci::Devices::readConfig(index, offset + 8) as u64;
+        let length: u64 = Pci::Devices::readConfig(index, offset + 12) as u64;
+        let bit: u64 = (1 as u64) << (cfgType as u64);
+
+        if (cfgType >= COMMON_CFG && cfgType <= DEVICE_CFG && (found & bit) == 0) {
+          if (bar >= Pci::Devices::MAX_BARS || start + length > Pci::Devices::barSize(index, bar)) {
+            return fail(device, "a capability lies outside its BAR");
+          }
+
+          let base: u64 = Pci::Devices::mapBar(index, bar);
+
+          if (base == Pci::Devices::NO_MAPPING) {
+            return fail(device, "cannot map a BAR");
+          }
+
+          if (cfgType == COMMON_CFG) {
+            if (length < COMMON_CFG_LENGTH) {
+              return fail(device, "common configuration too short");
+            }
+
+            VirtioDeviceState::commonConfigs[device] = base + start;
+          } else if (cfgType == NOTIFY_CFG) {
+            VirtioDeviceState::notifyBases[device] = base + start;
+            VirtioDeviceState::notifyMultipliers[device] = Pci::Devices::readConfig(index, offset + 16);
+          } else if (cfgType == ISR_CFG) {
+            VirtioDeviceState::isrs[device] = base + start;
+          } else {
+            VirtioDeviceState::deviceConfigs[device] = base + start;
+          }
+
+          found |= bit;
+        }
+      }
+
+      capability += 1;
+    }
+
+    if (found != 0x1E) {
+      return fail(device, "a common, notify, ISR or device capability is missing");
+    }
+
+    return true;
+  }
+
+  /// Sets up queue 0 in one zeroed frame and enables it.
+  function setUpQueue(device: u64): boolean {
+    let common: u64 = VirtioDeviceState::commonConfigs[device];
+
+    write16(common, QUEUE_SELECT, 0);
+
+    let maximum: u16 = read16(common, QUEUE_SIZE);
+
+    if (maximum == 0) {
+      return fail(device, "queue 0 is not available");
+    }
+
+    let mut size: u16 = maximum;
+
+    if (size > MAX_QUEUE_SIZE) {
+      size = MAX_QUEUE_SIZE;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      return fail(device, "no frame for the queue");
+    }
+
+    Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, PAGE_SIZE);
+
+    VirtioDeviceState::queueFrames[device] = frame;
+    VirtioDeviceState::queueSizes[device] = size;
+
+    write16(common, QUEUE_SIZE, size);
+    write16(common, QUEUE_MSIX_VECTOR, NO_VECTOR);
+    write64(common, QUEUE_DESC, frame);
+    write64(common, QUEUE_DRIVER, frame + AVAIL_OFFSET);
+    write64(common, QUEUE_DEVICE, frame + USED_OFFSET);
+
+    let notifyOff: u64 = read16(common, QUEUE_NOTIFY_OFF) as u64;
+
+    VirtioDeviceState::notifyAddresses[device] = VirtioDeviceState::notifyBases[device]
+      + notifyOff * (VirtioDeviceState::notifyMultipliers[device] as u64);
+
+    write16(common, QUEUE_ENABLE, 1);
+
+    return true;
+  }
+
+  /// Sets FAILED, logs `reason` and returns false. The queue frame, if any,
+  /// stays with the device: it may still hold its address.
+  function fail(device: u64, reason: str): boolean {
+    let common: u64 = VirtioDeviceState::commonConfigs[device];
+
+    if (common != 0) {
+      write8(common, DEVICE_STATUS, read8(common, DEVICE_STATUS) | STATUS_FAILED);
+    }
+
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("virtio: blk ");
+    putLocation(VirtioDeviceState::pciIndices[device]);
+    Drivers::Console::putText(" failed: ");
+    Drivers::Console::putText(reason);
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
+
+    return false;
+  }
+
+  /// Volatile register access of each width at `base + offset`.
+  function read8(base: u64, offset: u64): u8 {
+    return @readVolatile<u8>(@pointerFromInteger<*mut u8>(base + offset));
+  }
+
+  function read16(base: u64, offset: u64): u16 {
+    return @readVolatile<u16>(@pointerFromInteger<*mut u16>(base + offset));
+  }
+
+  function read32(base: u64, offset: u64): u32 {
+    return @readVolatile<u32>(@pointerFromInteger<*mut u32>(base + offset));
+  }
+
+  function write8(base: u64, offset: u64, value: u8): void {
+    @writeVolatile<u8>(@pointerFromInteger<*mut u8>(base + offset), value);
+  }
+
+  function write16(base: u64, offset: u64, value: u16): void {
+    @writeVolatile<u16>(@pointerFromInteger<*mut u16>(base + offset), value);
+  }
+
+  function write32(base: u64, offset: u64, value: u32): void {
+    @writeVolatile<u32>(@pointerFromInteger<*mut u32>(base + offset), value);
+  }
+
+  /// A le64 field as two le32 writes, low half first.
+  function write64(base: u64, offset: u64, value: u64): void {
+    write32(base, offset, (value & 0xFFFFFFFF) as u32);
+    write32(base, offset + 4, (value >> 32) as u32);
+  }
+}

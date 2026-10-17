@@ -1,0 +1,160 @@
+//!
+//! # Virtio Block Self-Test
+//!
+//! Writes and reads the scratch disk through `Virtio::Block`.
+//!
+//! ## Overview
+//!
+//! Only the disk whose serial reads `scratch` is used (D3); no other disk is
+//! ever written. Its capacity must be 2048 sectors (the 1 MiB image). The test
+//! writes 64 sectors of a pattern distinct per sector and per word, eight
+//! sectors per request, reads them back into another frame and compares;
+//! flushes when the disk negotiated it; reads sector `capacity`, which the
+//! device must answer with IOERR; and checks that the free frame count is
+//! the same at the end. It panics on the first violation. Without a scratch
+//! disk (`make DISK=0`) it says so and passes.
+
+import Boot from "@boot";
+import Drivers from "@drivers";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+namespace Tests::VirtioBlock {
+  /// Serial of the scratch disk.
+  const SCRATCH_SERIAL: str = "scratch";
+
+  /// Sectors of the 1 MiB scratch image.
+  const SCRATCH_SECTORS: u64 = 2048;
+
+  /// Sectors the test writes and reads.
+  const TEST_SECTORS: u64 = 64;
+
+  /// Runs the checks. Panics on the first violation.
+  function run(): void {
+    let disk: u64 = findScratch();
+
+    if (disk == Virtio::Block::count()) {
+      Drivers::Console::writeLine("virtio: block self-test skipped, no scratch disk");
+      return;
+    }
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+
+    if (Virtio::Block::capacity(disk) != SCRATCH_SECTORS) {
+      @panic("virtio self-test: the scratch disk is not 2048 sectors");
+    }
+
+    checkWriteRead(disk);
+
+    if (Virtio::Block::hasFlush(disk) && Virtio::Block::flush(disk) != Virtio::Block::OK) {
+      @panic("virtio self-test: flush failed");
+    }
+
+    checkPastEnd(disk);
+
+    if (Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("virtio self-test: frames leaked");
+    }
+
+    Drivers::Console::writeLine("virtio: block self-test ok, 64 sectors written and read back");
+  }
+
+  /// The index of the scratch disk, or `Virtio::Block::count()`.
+  function findScratch(): u64 {
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Block::count()) {
+      if (Virtio::Block::serialIs(disk, SCRATCH_SERIAL)) {
+        return disk;
+      }
+
+      disk += 1;
+    }
+
+    return disk;
+  }
+
+  /// The pattern word `word` of sector `sector`.
+  function patternOf(sector: u64, word: u64): u32 {
+    return (((sector << 16) | word) ^ 0x5A5A0000) as u32;
+  }
+
+  /// Writes the pattern to sectors 0-63 and reads it back, eight sectors at
+  /// a time.
+  function checkWriteRead(disk: u64): void {
+    let source: u64 = Mm::Pmm::allocateFrame();
+    let target: u64 = Mm::Pmm::allocateFrame();
+
+    if (source == Mm::Pmm::NO_FRAME || target == Mm::Pmm::NO_FRAME) {
+      @panic("virtio self-test: no frames");
+    }
+
+    let words: u64 = Virtio::Block::SECTOR_SIZE / 4;
+    let step: u64 = Virtio::Block::MAX_SECTORS;
+    let mut first: u64 = 0;
+
+    while (first < TEST_SECTORS) {
+      let out: *mut u32 = Boot::Hhdm::toVirtual(source) as *mut u32;
+      let mut index: u64 = 0;
+
+      while (index < step * words) {
+        *(out + index) = patternOf(first + index / words, index % words);
+        index += 1;
+      }
+
+      if (Virtio::Block::write(disk, first, step, source) != Virtio::Block::OK) {
+        @panic("virtio self-test: write failed");
+      }
+
+      first += step;
+    }
+
+    first = 0;
+
+    while (first < TEST_SECTORS) {
+      let back: *mut u32 = Boot::Hhdm::toVirtual(target) as *mut u32;
+      let mut index: u64 = 0;
+
+      while (index < step * words) {
+        *(back + index) = 0;
+        index += 1;
+      }
+
+      if (Virtio::Block::read(disk, first, step, target) != Virtio::Block::OK) {
+        @panic("virtio self-test: read failed");
+      }
+
+      index = 0;
+
+      while (index < step * words) {
+        if (*(back + index) != patternOf(first + index / words, index % words)) {
+          @panic("virtio self-test: a sector read back differs from what was written");
+        }
+
+        index += 1;
+      }
+
+      first += step;
+    }
+
+    Mm::Pmm::freeFrame(source);
+    Mm::Pmm::freeFrame(target);
+  }
+
+  /// A read of sector `capacity` must fail with IOERR.
+  function checkPastEnd(disk: u64): void {
+    let buffer: u64 = Mm::Pmm::allocateFrame();
+
+    if (buffer == Mm::Pmm::NO_FRAME) {
+      @panic("virtio self-test: no frames");
+    }
+
+    let result: u64 = Virtio::Block::read(disk, Virtio::Block::capacity(disk), 1, buffer);
+
+    Mm::Pmm::freeFrame(buffer);
+
+    if (result != Virtio::Block::IOERR) {
+      @panic("virtio self-test: a read past the end did not fail with IOERR");
+    }
+  }
+}

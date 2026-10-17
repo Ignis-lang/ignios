@@ -60,6 +60,8 @@
 //!   ├─ Sched::Scheduler::enablePreemption
 //!   ├─ Tests::Scheduler::runPreemptive, Tests::Locks::run
 //!   │  .................................... preemption, locks, wake tokens  tests/     doc 24, 25
+//!   ├─ Virtio::Block::start + Tests::VirtioBlock
+//!   │  .................................... virtio-blk disks, scratch I/O  virtio/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
 //!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/
@@ -98,6 +100,7 @@ import Syscall from "@syscall";
 import Tests from "@tests";
 import Time from "@time";
 import Trap from "@trap";
+import Virtio from "@virtio";
 import _ from "./panic";
 
 /// The ISA interrupt line of the PS/2 keyboard (IRQ1). The IOAPIC routes it
@@ -217,6 +220,12 @@ function kmain(): void {
 
   Tests::Scheduler::runPreemptive();
   Tests::Locks::run();
+
+  // The virtio-blk driver polls with a tick timeout and takes a mutex per
+  // request, so it starts once the timer runs and threads can block, and
+  // before the other processors join (the self-test assumes no contention).
+  Virtio::Block::start();
+  Tests::VirtioBlock::run();
 
   // The 8042 is set up by polling with interrupts off, so that the IRQ1
   // handler does not take the controller's replies. That holds only while

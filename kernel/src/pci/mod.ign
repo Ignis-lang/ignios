@@ -25,8 +25,7 @@
 //! | `Mm`      | `Mm::Vmm::map` maps memory BARs uncached               |
 //! | `Drivers` | `report` prints the boot log on the console            |
 //!
-//! There is no `@pci` alias in `ignis.toml`; the importers name this file by
-//! its relative path.
+//! Importers use the `@pci` alias of `ignis.toml`.
 
 import _ from "./config";
 import _ from "./devices";
