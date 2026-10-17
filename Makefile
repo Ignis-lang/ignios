@@ -131,10 +131,23 @@ DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMA
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch $(DATA_DISK)) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
 
-QEMU_MACHINE := -machine q35,accel=kvm:tcg -cpu max -m 256M -smp $(SMP) \
+# The machine without the virtio disks, which `baddisktest` attaches itself.
+QEMU_BASE := -machine q35,accel=kvm:tcg -cpu max -m 256M -smp $(SMP) \
 	-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive if=pflash,unit=1,format=raw,file=$(OVMF_VARS_COPY) \
-	-drive format=raw,file=$(IMAGE) $(SCRATCH_DISK)
+	-drive format=raw,file=$(IMAGE)
+QEMU_MACHINE := $(QEMU_BASE) $(SCRATCH_DISK)
+
+# `baddisktest` (storage S4, D10): a data disk that is not the seeded image,
+# build/bad.img (64 MiB of zeros, serial `data`), and then the scratch disk
+# alone. Both boots must reach the prompt with the seeded-image self-tests
+# skipped; bad.img must not change.
+BAD_IMAGE := $(BUILD)/bad.img
+BAD_SUM := $(BUILD)/bad.sha256
+SCRATCH_ONLY := -drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch
+BAD_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(BAD_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
 # triple fault ends the run instead of rebooting in a loop.
@@ -146,7 +159,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -241,11 +254,20 @@ $(DISKROOT_STAMP): scripts/mkdiskroot.py
 	touch $@
 
 # Writes the data disk from the seeded tree. Phony, so every boot starts
-# from the same image; nothing with DISK=0.
+# from the same image; nothing with DISK=0. mke2fs zeroes the tail of a
+# file's last block, so the reader's zero fill would go untested: bytes
+# 21-4095 of hello.txt's only block are then set to 0xAA (outside the file,
+# so e2fsck still passes), and disktest checks that a mapping shows zeros.
+# The kernel tests recognize the image by DATA_UUID (superblock bytes
+# 104-119), so it must match Tests::Seeded::UUID.
 datadisk: $(DISKROOT_STAMP)
 	$(if $(filter 0,$(DISK)),,rm -f $(DATA_IMAGE) && E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 \
 		-O none,filetype,sparse_super -U $(DATA_UUID) -E root_owner=0:0,hash_seed=$(DATA_HASH_SEED) \
-		-d $(DISKROOT) -F $(DATA_IMAGE) 64M)
+		-d $(DISKROOT) -F $(DATA_IMAGE) 64M \
+		&& block=$$(debugfs -R 'blocks /hello.txt' $(DATA_IMAGE) 2> /dev/null | tr -d ' ') \
+		&& test -n "$$block" \
+		&& head -c 4075 /dev/zero | tr '\000' '\252' \
+			| dd of=$(DATA_IMAGE) bs=1 seek=$$((block * 4096 + 21)) conv=notrunc status=none)
 
 # Opens a QEMU window. The serial port is connected to the terminal.
 run: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
@@ -333,6 +355,35 @@ screenshot: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	$(DISK_CHECK)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
 	@echo "wrote $(SCREEN_PNG)"
+
+# Boots twice without the seeded data disk (D10): with build/bad.img (zeros,
+# serial `data`) the mount must refuse it and the seeded-image self-tests
+# skip; with the scratch disk alone there is no data disk. Both reach the
+# prompt, and bad.img is byte for byte unchanged.
+baddisktest: $(IMAGE) $(OVMF_VARS_COPY) scratch
+	rm -f $(BAD_IMAGE) $(SERIAL_LOG)
+	truncate -s 64M $(BAD_IMAGE)
+	sha256sum $(BAD_IMAGE) > $(BAD_SUM)
+	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(BAD_DISK) -no-reboot -display none \
+		-serial file:$(SERIAL_LOG) || test $$? -eq 124
+	cat $(SERIAL_LOG)
+	sha256sum -c --quiet $(BAD_SUM)
+	grep -q '^vfs: nothing mounted at /disk, the data disk no ext2 magic' $(SERIAL_LOG)
+	grep -q '^blocks: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
+	grep -q '^ext2: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
+	grep -q '^mount: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG)
+	grep -q '^user: disktest skipped, the data disk is not the seeded image' $(SERIAL_LOG)
+	grep -q '^> ' $(SERIAL_LOG)
+	rm -f $(SERIAL_LOG)
+	truncate -s 0 $(SCRATCH_IMAGE) && truncate -s 1M $(SCRATCH_IMAGE)
+	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(SCRATCH_ONLY) -no-reboot -display none \
+		-serial file:$(SERIAL_LOG) || test $$? -eq 124
+	cat $(SERIAL_LOG)
+	grep -q '^vfs: no data disk' $(SERIAL_LOG)
+	grep -q '^blocks: self-test skipped, no data disk' $(SERIAL_LOG)
+	grep -q '^ext2: self-test skipped, no data disk' $(SERIAL_LOG)
+	grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG)
+	grep -q '^> ' $(SERIAL_LOG)
 
 # Boots headless, types a key sequence through the QEMU monitor once the
 # prompt appears, checks the echo in the serial log and saves the screen to

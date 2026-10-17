@@ -23,11 +23,14 @@
 //! (`Dev::Blocks::forget` keeps none), the heap did not grow (a spare block
 //! taken and freed first makes room for the new nodes), and the free frame
 //! count is its start less the page cache pages the reads filled, which the
-//! cache keeps. It panics on the first violation. Without a mount it says so
-//! and passes.
+//! cache keeps. It panics on the first violation. Without a mount, or when
+//! the mounted disk is not the seeded image (`Tests::Seeded`, decision D10),
+//! it says so and passes.
 //!
 //! ```text
 //!   mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held
+//!   mount: self-test skipped, nothing mounted at /disk
+//!   mount: self-test skipped, the data disk is not the seeded image
 //! ```
 
 import Arch from "@arch";
@@ -36,6 +39,7 @@ import Drivers from "@drivers";
 import Fs from "@fs";
 import Lib from "@lib";
 import Mm from "@mm";
+import _ from "./seeded";
 
 /// The test's read buffer.
 record MountTestState {
@@ -66,6 +70,11 @@ namespace Tests::Mount {
     }
 
     let disk: u64 = Fs::Mount::findDisk();
+
+    if (!Tests::Seeded::isSeeded(disk)) {
+      Drivers::Console::writeLine("mount: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
 
     Arch::Cpu::enableInterrupts();
 

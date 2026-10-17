@@ -1,0 +1,66 @@
+//!
+//! # Seeded Image Check
+//!
+//! Tells whether the data disk is the seeded image the Makefile builds
+//! (storage S4, decision D10), so the self-tests that expect its contents
+//! run only on it.
+//!
+//! ## Overview
+//!
+//! The Makefile pins the UUID of the image (`DATA_UUID`, `mke2fs -U`):
+//! `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a60`, stored as those 16 bytes at
+//! offset 104 of the superblock (byte 1128 of the disk). `isSeeded` reads
+//! sector 2 straight through `Virtio::Block`, without the block cache, and
+//! compares them. A disk that cannot be read, that is too small, or whose
+//! bytes differ is not the seeded image. `Tests::Blocks`, `Tests::Ext2`,
+//! `Tests::Mount` and `Tests::User`'s disk run skip with a line ending in
+//! `the data disk is not the seeded image` when it returns false.
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+namespace Tests::Seeded {
+  /// The sector that holds the superblock's UUID.
+  const UUID_SECTOR: u64 = 2;
+
+  /// Offset of `s_uuid` in that sector (superblock offset 104).
+  const UUID_OFFSET: u64 = 104;
+
+  /// The pinned UUID as two little-endian words: bytes 0-7 and 8-15.
+  const UUID_LOW: u64 = 0x8A4E3B5D2C0E1F6A;
+  const UUID_HIGH: u64 = 0x605A4F3E2D1B7F9C;
+
+  /// True when `disk` holds the seeded image's UUID. Turns interrupts on
+  /// for the read (the driver sleeps on its interrupt) and leaves them as
+  /// it found them.
+  function isSeeded(disk: u64): boolean {
+    if (disk >= Virtio::Block::count()) {
+      return false;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("seeded image check: no frame");
+    }
+
+    let wasEnabled: boolean = Arch::Cpu::interruptsEnabled();
+
+    Arch::Cpu::enableInterrupts();
+
+    let status: u64 = Virtio::Block::read(disk, UUID_SECTOR, 1, frame);
+
+    if (!wasEnabled) {
+      Arch::Cpu::disableInterrupts();
+    }
+
+    let words: *u64 = (Boot::Hhdm::toVirtual(frame) + UUID_OFFSET) as *u64;
+    let seeded: boolean = status == Virtio::Block::OK && *words == UUID_LOW && *(words + 1) == UUID_HIGH;
+
+    Mm::Pmm::freeFrame(frame);
+
+    return seeded;
+  }
+}

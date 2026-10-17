@@ -39,7 +39,9 @@
 //! | 40-46  | `fstat`: `st_ino`, `st_size` and `st_mode` (type and permission bits) of `/disk`, `hello.txt`, `big`, `huge`, `dir` and `empty` |
 //! | 50-52  | a `PROT_READ` `MAP_PRIVATE` mapping of all of `huge` reads the pattern, and one at file page 1036 (the first double indirect block) too |
 //! | 53-55  | a store into a `PROT_READ \| PROT_WRITE` `MAP_PRIVATE` mapping of `hello.txt` changes the mapping, not what `read` returns; a read-only `MAP_SHARED` mapping maps |
-//! | 60-71  | every change is `-EROFS`: `open` with `O_WRONLY`, `O_RDWR`, `O_TRUNC`, `O_CREAT` of a new name (63 in `/disk`, 64 in `/disk/dir`), `mkdir` of a new name (65), `unlink` of a file, `rmdir` of an empty directory, `MAP_SHARED` with `PROT_WRITE`; `write` to a read-only descriptor is `-EBADF`; `rmdir /disk` is `-EBUSY` |
+//! | 56-58  | the tail of `hello.txt`'s block past byte 21, which the Makefile fills with 0xAA on the disk, reads as zeros in a `PROT_READ` `MAP_PRIVATE` mapping (56) and in a `PROT_READ` `MAP_SHARED` one (58), and `read` returns exactly 21 bytes (57). Only 58 sees the page cache frame itself (a private mapping copies a partial last page and zeroes past the file), so only 58 catches a reader that does not zero the tail |
+//! | 60-71  | every change is `-EROFS`: `open` with `O_WRONLY`, `O_RDWR`, `O_TRUNC`, `O_CREAT` of a new name (63 in `/disk`, 64 in `/disk/dir`), `mkdir` of a new name (65), `unlink` of a file, `rmdir` of an empty directory; `MAP_SHARED` with `PROT_WRITE` on a read-only descriptor is `-EACCES` (69, Linux checks the access mode first); `write` to a read-only descriptor is `-EBADF`; `rmdir /disk` is `-EBUSY` |
+//! | 79-85  | Linux's order in `do_unlinkat`, `do_rmdir` and `open`: the read-only mount is checked before the lookup, so `unlink /disk/nonexistent` (79), `unlink /disk/dir` (80), `rmdir /disk/hello.txt` (81), `rmdir /disk/nonexistent` (82) and `unlink` of a mapped `hello.txt` (85) are `-EROFS`; `open /disk/dir` with `O_RDONLY \| O_TRUNC` is `-EISDIR` (83); 84 is the `-EACCES` of 69 on a descriptor opened again |
 //! | 76-78  | an existing name is answered before the read-only mount, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
 //! | 72-75  | after all of that `/disk` lists the same 8 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
 //!
@@ -397,6 +399,47 @@ function checkMappings(): void {
   require(same(@pointerFromInteger<*u8>(shared as u64), HELLO as *u8, HELLO_LENGTH), 55);
   expect(Sys::munmap(shared as u64, PAGE), 0, 55);
   Sys::close(hello);
+  checkTail();
+}
+
+/// Checks 56-58: the bytes of `hello.txt`'s block past its size are 0xAA on
+/// the disk, but a private and a shared mapping show zeros there and `read`
+/// stops at 21 bytes.
+function checkTail(): void {
+  let hello: u64 = openRead("/disk/hello.txt", 56);
+
+  checkTailMapping(hello, Sys::MAP_PRIVATE, 56);
+  checkTailMapping(hello, Sys::MAP_SHARED, 58);
+  expect(Sys::read(hello, buffer(), PAGE), HELLO_LENGTH as i64, 57);
+  expect(Sys::read(hello, buffer(), PAGE), 0, 57);
+  Sys::close(hello);
+}
+
+/// Maps the first page of `hello` with `PROT_READ` and `kind`: the text,
+/// then zeros to the end of the page. Fails with `status`.
+function checkTailMapping(hello: u64, kind: u64, status: u64): void {
+  let mapped: i64 = Sys::mmap(PAGE, Sys::PROT_READ, kind, hello, 0);
+
+  require(mapped > 0, status);
+
+  let bytes: *u8 = @pointerFromInteger<*u8>(mapped as u64);
+
+  require(same(bytes, HELLO as *u8, HELLO_LENGTH), status);
+
+  let mut offset: u64 = HELLO_LENGTH;
+
+  while (offset < PAGE) {
+    if (byteAt(bytes, offset) != 0) {
+      Io::print("disktest: hello.txt maps a non-zero byte past its end at ");
+      Io::printNumber(offset as i64);
+      Io::print("\n");
+      Sys::exit(status);
+    }
+
+    offset += 1;
+  }
+
+  expect(Sys::munmap(mapped as u64, PAGE), 0, status);
 }
 
 /// Checks 60-71.
@@ -421,11 +464,34 @@ function checkRefusals(): void {
 
   let hello: u64 = openRead("/disk/hello.txt", 69);
 
-  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, hello, 0), refused, 69);
+  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, hello, 0), 0 - Sys::EACCES, 69);
   expect(Sys::write(hello, HELLO as *u8, 1), 0 - Sys::EBADF, 70);
   Sys::close(hello);
 
   expect(Sys::removeDirectory("/disk" as *u8), 0 - Sys::EBUSY, 71);
+  checkOrder();
+}
+
+/// Checks 79-85: Linux's errno order under a read-only mount.
+function checkOrder(): void {
+  let refused: i64 = 0 - EROFS;
+
+  expect(Sys::unlink("/disk/nonexistent" as *u8), refused, 79);
+  expect(Sys::unlink("/disk/dir" as *u8), refused, 80);
+  expect(Sys::removeDirectory("/disk/hello.txt" as *u8), refused, 81);
+  expect(Sys::removeDirectory("/disk/nonexistent" as *u8), refused, 82);
+  expect(Sys::open("/disk/dir" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 83);
+
+  let hello: u64 = openRead("/disk/hello.txt", 84);
+
+  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, hello, 0), 0 - Sys::EACCES, 84);
+
+  let mapped: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_PRIVATE, hello, 0);
+
+  require(mapped > 0, 85);
+  expect(Sys::unlink("/disk/hello.txt" as *u8), refused, 85);
+  expect(Sys::munmap(mapped as u64, PAGE), 0, 85);
+  Sys::close(hello);
 }
 
 /// Exits 0 when `/disk` does not exist, 1 when it does.

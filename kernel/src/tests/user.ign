@@ -20,7 +20,7 @@
 //! | hello             | a real static ELF64 from the initramfs, argc and argv  |
 //! | files             | `/bin/fstest` checks every file system call and error from ring 3, pipes and duplicates included; nothing leaks, no pipe or open file stays alive |
 //! | memory            | `/bin/mmtest` checks `mmap`, `munmap` and `std::alloc`; four forbidden accesses to mappings are killed; a double free panics; nothing leaks; no TLB shootdown is sent (one thread) |
-//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk` and gets `-EROFS` for every change; a second run takes no frame and no heap byte (the nodes and pages stay cached); nothing leaks; without a data disk, `disktest absent` finds no `/disk` |
+//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk` and gets `-EROFS` for every change; a second run takes no frame and no heap byte (the nodes and pages stay cached); nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it |
 //! | native            | `/bin/nativetest` checks every native call and status code; the loader refuses an IgniOS note of another version and one that runs past the file |
 //! | stress            | `/bin/stress` runs four processes on the file tree and memory at once; a timer tick lands inside a system call; nothing leaks |
 //! | threads           | `/bin/threadtest`: an exact counter under a futex mutex, threads on two processors at once (skipped with one), join through the cleared tid, per-thread FS base, `munmap` between siblings; a sibling reading an unmapped page, `exit_group(42)` and a fault in one thread end the whole process; pipe readers wake for a write and for the last close; `exit_group` ends threads blocked on pipes; a write with no reader ends the process with 141 (SIGPIPE), also from a blocked writer; nothing leaks |
@@ -47,6 +47,7 @@ import Time from "@time";
 import Trap from "@trap";
 import Virtio from "@virtio";
 import _ from "./ext2";
+import _ from "./seeded";
 
 /// Functions implemented in `user_test_asm.S`.
 extern UserTestAsm {
@@ -348,16 +349,24 @@ namespace Tests::User {
   /// second must find everything loaded and take back exactly the frames,
   /// heap bytes and reservations it used. Without a data disk the boot
   /// mounts nothing, and `disktest absent` checks that `/disk` is missing.
+  /// A data disk that is not the seeded image (`Tests::Seeded`, decision
+  /// D10) skips the run.
   function runDisk(): void {
     let pipesBefore: u64 = Fs::Pipes::liveCount();
     let filesBefore: u64 = Fs::Files::liveCount();
+    let disk: u64 = Tests::Ext2::findDisk(Tests::Ext2::DATA_SERIAL);
 
-    if (Tests::Ext2::findDisk(Tests::Ext2::DATA_SERIAL) == Virtio::Block::count()) {
+    if (disk == Virtio::Block::count()) {
       if (Proc::Programs::runNamed("disktest absent") != 0) {
         @panic("user test: /disk exists without a data disk");
       }
 
       Drivers::Console::writeLine("user: disktest passed, no /disk without a data disk");
+      return;
+    }
+
+    if (!Tests::Seeded::isSeeded(disk)) {
+      Drivers::Console::writeLine("user: disktest skipped, the data disk is not the seeded image");
       return;
     }
 

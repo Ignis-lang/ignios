@@ -499,7 +499,8 @@ namespace Fs::Files {
   /// lookup or the creation, `TOO_MANY_OPEN` before anything is created,
   /// `NOT_DIRECTORY` for `DIRECTORY` on something else, `IS_DIRECTORY` for
   /// `WRITE` on a directory, `CREATE` on a directory or on a path that ends
-  /// with `/`, `READ_ONLY` for `WRITE`, `TRUNCATE` or `CREATE` under a
+  /// with `/`, `IS_DIRECTORY` for `TRUNCATE` on a directory of a read-only
+  /// mount, `READ_ONLY` for `WRITE`, `TRUNCATE` or `CREATE` under a
   /// read-only mount, `NO_MEMORY`, and `BAD_DESCRIPTOR` for a `table` that
   /// is not a process slot.
   function open(
@@ -570,6 +571,12 @@ namespace Fs::Files {
     }
 
     if ((flags & WRITE) != 0 && (*node).kind == Fs::Vfs::DIRECTORY) {
+      return Fs::Vfs::IS_DIRECTORY;
+    }
+
+    // Linux answers `O_TRUNC` on a directory with `EISDIR` before the
+    // read-only mount; for an in-memory directory it is ignored, as before.
+    if ((flags & TRUNCATE) != 0 && (*node).kind == Fs::Vfs::DIRECTORY && Fs::Vfs::isReadOnly(node)) {
       return Fs::Vfs::IS_DIRECTORY;
     }
 
@@ -969,6 +976,10 @@ namespace Fs::Files {
   /// when removing a file as a directory or a file named with a trailing
   /// `/`, `NOT_EMPTY`, and `BUSY` when a descriptor has the node open or a
   /// memory region maps it: both point at the node, which must stay alive.
+  /// In a directory of a read-only mount every name, missing or not, file
+  /// or directory, open or mapped, is `READ_ONLY`, as Linux's
+  /// `do_unlinkat` and `do_rmdir` check for a writable mount before the
+  /// lookup.
   function remove(base: *mut Fs::Node, path: *u8, length: u64, directory: boolean): u64 {
     Fs::Vfs::lock();
 
@@ -988,6 +999,10 @@ namespace Fs::Files {
 
     if (status != Fs::Vfs::OK) {
       return status;
+    }
+
+    if (Fs::Vfs::isReadOnly(parent)) {
+      return Fs::Vfs::READ_ONLY;
     }
 
     let node: *mut Fs::Node = Fs::Vfs::findChild(parent, path + nameOffset, nameLength);
