@@ -26,8 +26,8 @@ shift 3
 
 # The session runs in /bin/sh, which the kernel starts after the boot: a
 # word without a slash is a program in /bin, `cd` and `exit` are built in.
-# The last entries end the shell with Ctrl+D, run one command in the kernel
-# terminal that takes over, start a second shell from it and end that one
+# The last entries end the shell with Ctrl+D, run `pwd` and `lspci` in the
+# kernel terminal that takes over, start a second shell from it and end that one
 # with `exit 3`. An entry with `;` types more lines after the command,
 # for a program that reads the keyboard: each part is typed and followed by
 # Enter, and `^D` is Ctrl+D (the end of input). `|`, `<` and `>` are typed
@@ -86,6 +86,7 @@ commands=(
   "/bin/nope"
   "^D"
   "pwd"
+  "lspci"
   "sh"
   "mkdir /m"
   "touch /m/x /m/y"
@@ -99,8 +100,9 @@ commands=(
 # up to the next prompt, are what the command printed. Each block must match
 # exactly, line for line, as regular expressions, after the ELF loader's
 # report (`elf: ...`) is dropped. `S` stands for the line the kernel prints
-# when a program ends. Directories list in creation order: `/dev` comes after
-# the initramfs, whose members tar wrote sorted by name.
+# when a program ends. `PCI` stands for the PCI lines of the boot log
+# (`lspci` prints the same ones). Directories list in creation order: `/dev`
+# comes after the initramfs, whose members tar wrote sorted by name.
 expected='> cat /etc/motd
 Welcome to IgniOS\.
 S0
@@ -279,6 +281,8 @@ shell: /bin/sh ended, the kernel terminal takes over
 > pwd
 /
 S0
+> lspci
+PCI
 > sh
 > mkdir /m
 S0
@@ -399,6 +403,8 @@ if start < 0:
     sys.exit("shelltest: no cpu local line in the serial log")
 
 lines = [line.rstrip("\r") for line in raw[start:].split("\n")[1:]]
+boot_pci = [line.rstrip("\r") for line in raw[:start].split("\n")]
+boot_pci = [line for line in boot_pci if line.startswith("pci: ") and not line.startswith("pci: self-test")]
 lines = [line for line in lines if not line.startswith("elf: ")]
 
 
@@ -425,7 +431,15 @@ def pattern(entry):
     return entry
 
 
-wanted = blocks(os.environ["EXPECTED"].split("\n"))
+expected_lines = []
+
+for entry in os.environ["EXPECTED"].split("\n"):
+    if entry == "PCI":
+        expected_lines.extend(re.escape(line) for line in boot_pci)
+    else:
+        expected_lines.append(entry)
+
+wanted = blocks(expected_lines)
 actual = [block for block in blocks(lines) if block != ["> "]]
 checked = 0
 

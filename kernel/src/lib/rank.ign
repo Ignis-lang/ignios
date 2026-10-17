@@ -17,6 +17,7 @@
 //!   spinlocks
 //!   mutex guard (20) ──► run queue (60)              waking a waiter
 //!   pipe (50) ──► run queue (60)                     waking a pipe waiter
+//!   anything ──► PCI configuration (95)              one port write and read
 //!   heap (70) ──► page tables (75) ──► frames (80)   the heap grows
 //!   anything ──► console (90) ──► serial (91)        printing
 //!
@@ -63,6 +64,11 @@ namespace Lib::Rank {
 
   /// The serial port.
   const SERIAL: u64 = 91;
+
+  /// PCI configuration access (`Pci::Config`): held only across one port
+  /// write and read, with nothing taken inside, so it ranks above everything,
+  /// the console and serial included.
+  const PCI_CONFIG: u64 = 95;
 }
 
 /// Mutex ranks.

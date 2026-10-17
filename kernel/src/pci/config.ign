@@ -1,0 +1,108 @@
+//!
+//! # PCI Configuration Access
+//!
+//! Reads and writes the configuration space of a PCI function through the
+//! legacy mechanism #1: ports 0xCF8 (address) and 0xCFC (data).
+//!
+//! ## Address Register (0xCF8)
+//!
+//! ```text
+//!    31      30..24    23..16   15..11    10..8      7..2      1..0
+//!   ┌──────┬─────────┬────────┬────────┬──────────┬──────────┬──────┐
+//!   │enable│ reserved│  bus   │ device │ function │ register │  00  │
+//!   └──────┴─────────┴────────┴────────┴──────────┴──────────┴──────┘
+//! ```
+//!
+//! The kernel writes the address of a dword, then reads or writes it at 0xCFC.
+//! Bytes and words are taken out of the dword they belong to; a narrow write
+//! reads the dword, merges and writes it back. The two port accesses must not
+//! interleave with another processor's, so every access takes one spinlock.
+//! Only the first 256 bytes of a function are reachable this way (no ECAM).
+
+import Arch from "@arch";
+import Lib from "@lib";
+
+/// The configuration lock.
+record PciConfigState {
+  /// Held with `lockIrq` around each address and data pair.
+  static mut lock: Arch::SpinLock;
+}
+
+/// The configuration space API. Call `initialize` once before the first
+/// access.
+namespace Pci::Config {
+  /// The address port.
+  const ADDRESS_PORT: u16 = 0xCF8;
+
+  /// The data port.
+  const DATA_PORT: u16 = 0xCFC;
+
+  /// Address register bit 31: the access goes to configuration space.
+  const ENABLE: u32 = 0x80000000;
+
+  /// Rank of the configuration lock (`Lib::Rank::PCI_CONFIG`).
+  const LOCK_RANK: u64 = Lib::Rank::PCI_CONFIG;
+
+  /// Sets up the lock.
+  function initialize(): void {
+    Arch::Spin::initialize(&mut PciConfigState::lock as *mut Arch::SpinLock, LOCK_RANK);
+  }
+
+  /// Reads the dword at `offset` (rounded down to a multiple of 4) of
+  /// function `bus:device.functionNumber`. A function that does not exist reads as
+  /// all ones.
+  function readDword(bus: u8, device: u8, functionNumber: u8, offset: u64): u32 {
+    Arch::Spin::lockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+    Arch::Port::writeDword(ADDRESS_PORT, address(bus, device, functionNumber, offset));
+    let value: u32 = Arch::Port::readDword(DATA_PORT);
+    Arch::Spin::unlockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+
+    return value;
+  }
+
+  /// Writes the dword at `offset` (rounded down to a multiple of 4).
+  function writeDword(bus: u8, device: u8, functionNumber: u8, offset: u64, value: u32): void {
+    Arch::Spin::lockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+    Arch::Port::writeDword(ADDRESS_PORT, address(bus, device, functionNumber, offset));
+    Arch::Port::writeDword(DATA_PORT, value);
+    Arch::Spin::unlockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+  }
+
+  /// Reads the 16 bits at `offset`, which must be even.
+  function readWord(bus: u8, device: u8, functionNumber: u8, offset: u64): u16 {
+    return ((readDword(bus, device, functionNumber, offset) >> shiftOf(offset)) & 0xFFFF) as u16;
+  }
+
+  /// Reads the byte at `offset`.
+  function readByte(bus: u8, device: u8, functionNumber: u8, offset: u64): u8 {
+    return ((readDword(bus, device, functionNumber, offset) >> shiftOf(offset)) & 0xFF) as u8;
+  }
+
+  /// Writes the 16 bits at `offset`, which must be even, keeping the other
+  /// half of the dword. Do not use it on a register whose other half clears
+  /// bits when written with ones (the status register next to the command
+  /// register does): write the dword with those bits zero instead.
+  function writeWord(bus: u8, device: u8, functionNumber: u8, offset: u64, value: u16): void {
+    Arch::Spin::lockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+    Arch::Port::writeDword(ADDRESS_PORT, address(bus, device, functionNumber, offset));
+    let old: u32 = Arch::Port::readDword(DATA_PORT);
+    let shift: u32 = shiftOf(offset);
+    let merged: u32 = (old & ~((0xFFFF as u32) << shift)) | ((value as u32) << shift);
+    Arch::Port::writeDword(DATA_PORT, merged);
+    Arch::Spin::unlockIrq(&mut PciConfigState::lock as *mut Arch::SpinLock);
+  }
+
+  /// The address register value for a dword.
+  function address(bus: u8, device: u8, functionNumber: u8, offset: u64): u32 {
+    return ENABLE
+      | ((bus as u32) << 16)
+      | (((device as u32) & 0x1F) << 11)
+      | (((functionNumber as u32) & 0x7) << 8)
+      | ((offset as u32) & 0xFC);
+  }
+
+  /// Bit position of the byte at `offset` inside its dword.
+  function shiftOf(offset: u64): u32 {
+    return ((offset & 3) * 8) as u32;
+  }
+}

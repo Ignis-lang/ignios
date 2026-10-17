@@ -1,0 +1,168 @@
+//!
+//! # PCI Self-Test
+//!
+//! Checks the PCI scan against the q35 machine and the scratch disk.
+//!
+//! ## Overview
+//!
+//! The scan must have found the host bridge (class 06.00). Every BAR must
+//! read back the value it had before `Pci::Devices::scan` sized it. When a
+//! modern virtio-blk function (1af4:1042) is present there must be exactly
+//! one, with revision 1 or above, a memory BAR and a capability list that
+//! holds vendor-specific capabilities (id 0x09) of every configuration type
+//! the driver needs: common 1, notify 2, ISR 3 and device 4. The BAR of the
+//! common configuration is mapped and its first dword read. Without the
+//! device (`make DISK=0`) the test says so and passes. It panics on the first
+//! violation.
+
+import Drivers from "@drivers";
+import Pci from "@pci";
+
+namespace Tests::Pci {
+  /// Vendor id of virtio devices.
+  const VIRTIO_VENDOR: u16 = 0x1AF4;
+
+  /// Device id of the modern virtio block device.
+  const VIRTIO_BLOCK_DEVICE: u16 = 0x1042;
+
+  /// Capability id of a vendor-specific capability.
+  const VENDOR_CAPABILITY: u8 = 0x09;
+
+  /// Offset of `cfg_type` inside a virtio capability.
+  const CFG_TYPE_OFFSET: u64 = 3;
+
+  /// Offset of `bar` inside a virtio capability.
+  const CAPABILITY_BAR_OFFSET: u64 = 4;
+
+  /// virtio `cfg_type` of the common configuration.
+  const COMMON_CFG: u8 = 1;
+
+  /// Highest virtio `cfg_type` the test requires (device configuration).
+  const DEVICE_CFG: u8 = 4;
+
+  /// Runs the checks. Panics on the first violation.
+  function run(): void {
+    checkHostBridge();
+    checkBarsRestored();
+
+    let first: u64 = Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, 0);
+
+    if (first == Pci::Devices::NOT_FOUND) {
+      Drivers::Console::writeLine("pci: self-test ok, no virtio-blk device present");
+      return;
+    }
+
+    if (Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, first + 1) != Pci::Devices::NOT_FOUND) {
+      @panic("pci self-test: more than one virtio-blk function");
+    }
+
+    checkVirtioBlock(first);
+
+    Drivers::Console::writeLine("pci: self-test ok, virtio-blk checked");
+  }
+
+  /// Panics unless a function of class 06, subclass 00 was recorded.
+  function checkHostBridge(): void {
+    let mut index: u64 = 0;
+
+    while (index < Pci::Devices::count()) {
+      if (Pci::Devices::classCode(index) == 0x06 && Pci::Devices::subclass(index) == 0x00) {
+        return;
+      }
+
+      index += 1;
+    }
+
+    @panic("pci self-test: no host bridge");
+  }
+
+  /// Panics when a BAR register reads differently from the value the scan
+  /// found before sizing it.
+  function checkBarsRestored(): void {
+    let mut index: u64 = 0;
+
+    while (index < Pci::Devices::count()) {
+      let mut bar: u64 = 0;
+
+      while (bar < Pci::Devices::barCount(index)) {
+        let offset: u64 = Pci::Devices::BAR_OFFSET + bar * 4;
+
+        if (Pci::Devices::readConfig(index, offset) != Pci::Devices::barOriginal(index, bar)) {
+          @panic("pci self-test: a BAR was not restored after sizing");
+        }
+
+        bar += 1;
+      }
+
+      index += 1;
+    }
+  }
+
+  /// Checks the virtio-blk function at table index `index`.
+  function checkVirtioBlock(index: u64): void {
+    if (Pci::Devices::revision(index) < 1) {
+      @panic("pci self-test: virtio-blk revision below 1");
+    }
+
+    let mut hasMemoryBar: boolean = false;
+    let mut bar: u64 = 0;
+
+    while (bar < Pci::Devices::barCount(index)) {
+      if (Pci::Devices::barIsMemory(index, bar)) {
+        hasMemoryBar = true;
+      }
+
+      bar += 1;
+    }
+
+    if (!hasMemoryBar) {
+      @panic("pci self-test: virtio-blk has no memory BAR");
+    }
+
+    // Bit n set: a vendor capability of cfg_type n was seen.
+    let mut seen: u64 = 0;
+    let mut commonBar: u64 = Pci::Devices::MAX_BARS;
+    let mut capability: u64 = 0;
+
+    while (capability < Pci::Devices::capabilityCount(index)) {
+      if (Pci::Devices::capabilityId(index, capability) == VENDOR_CAPABILITY) {
+        let offset: u64 = Pci::Devices::capabilityOffset(index, capability);
+        let cfgType: u8 = Pci::Devices::readConfigByte(index, offset + CFG_TYPE_OFFSET);
+
+        if (cfgType >= COMMON_CFG && cfgType <= DEVICE_CFG) {
+          seen |= (1 as u64) << (cfgType as u64);
+        }
+
+        if (cfgType == COMMON_CFG) {
+          commonBar = Pci::Devices::readConfigByte(index, offset + CAPABILITY_BAR_OFFSET) as u64;
+        }
+      }
+
+      capability += 1;
+    }
+
+    if (seen != 0x1E) {
+      @panic("pci self-test: virtio-blk lacks a common, notify, ISR or device capability");
+    }
+
+    if (commonBar >= Pci::Devices::barCount(index) || !Pci::Devices::barIsMemory(index, commonBar)) {
+      @panic("pci self-test: the common configuration is not in a memory BAR");
+    }
+
+    let address: u64 = Pci::Devices::mapBar(index, commonBar);
+
+    if (address == Pci::Devices::NO_MAPPING) {
+      @panic("pci self-test: cannot map the BAR of the common configuration");
+    }
+
+    if (Pci::Devices::mapBar(index, commonBar) != address) {
+      @panic("pci self-test: mapping a BAR twice gave another address");
+    }
+
+    // The scan leaves memory decoding as the firmware set it; the driver
+    // turns it on with `enable`. The read must not fault either way.
+    Pci::Devices::enable(index);
+
+    let _first: u32 = @readVolatile<u32>(@pointerFromInteger<*mut u32>(address));
+  }
+}

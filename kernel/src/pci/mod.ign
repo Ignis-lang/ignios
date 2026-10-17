@@ -1,0 +1,36 @@
+//!
+//! # Pci
+//!
+//! The PCI bus: configuration space access, the function table built at boot,
+//! BAR sizing and mapping, and capability lists.
+//!
+//! ## Public API
+//!
+//! | Name           | File          | Purpose                                                       |
+//! |----------------|---------------|---------------------------------------------------------------|
+//! | `Pci::Config`  | `config.ign`  | configuration dwords, words and bytes through 0xCF8/0xCFC      |
+//! | `Pci::Devices` | `devices.ign` | the scan, the function table, `mapBar`, `enable`, the boot log |
+//!
+//! A driver finds its function with `Pci::Devices::find(vendor, device, 0)`,
+//! walks `capabilityCount`/`capabilityId`/`capabilityOffset` and reads the
+//! capability fields with `readConfig`/`readConfigByte`, maps a memory BAR
+//! with `mapBar` and turns on memory decoding and bus mastering with
+//! `enable`.
+//!
+//! ## Dependencies
+//!
+//! | Imports   | Why                                                    |
+//! |-----------|--------------------------------------------------------|
+//! | `Arch`    | port I/O and the configuration spinlock                |
+//! | `Mm`      | `Mm::Vmm::map` maps memory BARs uncached               |
+//! | `Drivers` | `report` prints the boot log on the console            |
+//!
+//! There is no `@pci` alias in `ignis.toml`; the importers name this file by
+//! its relative path.
+
+import _ from "./config";
+import _ from "./devices";
+
+/// Aggregate namespace of the PCI code. The files above contribute
+/// `Pci::Config` and `Pci::Devices`.
+export namespace Pci {}

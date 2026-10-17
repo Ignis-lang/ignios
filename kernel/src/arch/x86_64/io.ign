@@ -22,6 +22,7 @@
 //! | `0x42-0x43`, `0x61`      | PIT channel 2                               | `pit.ign`            |
 //! | `0x60`, `0x64`           | 8042 PS/2 controller                        | `drivers/ps2.ign`    |
 //! | `0x80`                   | POST diagnostic port, used as a short delay | `pic.ign`            |
+//! | `0xCF8`, `0xCFC`         | PCI configuration address and data          | `pci/config.ign`     |
 //!
 //! Inline `asm` blocks are opaque to the optimizer, so the compiler neither
 //! drops nor reorders these accesses and no `volatile` qualifier is needed.
@@ -50,5 +51,16 @@ namespace Arch::Port {
   /// Writes 16 bits to `port` (`out dx, ax`).
   function writeWord(port: u16, value: u16): void {
     asm (port in dx, value in ax) { out {port}, {value} }
+  }
+
+  /// Reads 32 bits from `port` (`in eax, dx`), for the PCI configuration
+  /// data port.
+  function readDword(port: u16): u32 {
+    return asm (port in dx) -> (value: u32 in eax) { in {value}, {port} };
+  }
+
+  /// Writes 32 bits to `port` (`out dx, eax`).
+  function writeDword(port: u16, value: u32): void {
+    asm (port in dx, value in eax) { out {port}, {value} }
   }
 }

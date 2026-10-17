@@ -1,0 +1,709 @@
+//!
+//! # PCI Functions
+//!
+//! The table of PCI functions found at boot: their identity, BARs and
+//! capability lists, the uncached mapping of memory BARs, and the boot log.
+//!
+//! ## Scan
+//!
+//! `scan` walks bus 0, devices 0-31. A device whose function 0 reads vendor
+//! 0xFFFF is absent. Function 0's header type bit 7 says the device has
+//! functions 1-7 too. A function with header type 1 is a PCI-to-PCI bridge,
+//! and the scan recurses into its secondary bus (byte 0x19) when that number
+//! is above the bridge's own bus. At most `MAX_FUNCTIONS` functions are
+//! recorded; the others are counted and logged as dropped.
+//!
+//! ## BARs
+//!
+//! A header type 0 function has six BAR registers at 0x10-0x24, a bridge two.
+//! Each one is sized with memory and I/O decoding off in the command
+//! register: write all ones, read back, write the original value. The bits
+//! that stay zero give the size. A 64-bit memory BAR uses the next register
+//! for its upper half, sized the same way; that register is then recorded as
+//! `BAR_UPPER`. Memory BARs are mapped only when a driver asks (`mapBar`),
+//! I/O BARs never.
+//!
+//! ```text
+//!   memory BAR   bit 0 = 0   bits 2..1 type (0 = 32-bit, 2 = 64-bit)
+//!                            bit 3 prefetchable, bits 31..4 base
+//!   I/O BAR      bit 0 = 1   bits 31..2 base
+//! ```
+//!
+//! ## Mapping
+//!
+//! `mapBar` maps a memory BAR uncached, page by page, at the next free
+//! address of a region that starts at `MAPPING_BASE` (0xFFFFA00000100000,
+//! above the local APIC and IOAPIC pages) and remembers it, so a second call
+//! returns the same address. The region is never given back. It must be
+//! called by one thread at a time (the boot thread or a driver's start-up).
+//!
+//! ## Boot Log Format
+//!
+//! One line per function, then one indented line per implemented BAR, then
+//! the total:
+//!
+//! ```text
+//!   pci: BB:DD.F VVVV:DDDD class CC.SS.PP rev RR irq N pin P
+//!   pci:   bar B mem32|mem64 [pref] base 0xBASE size 0xSIZE
+//!   pci:   bar B io base 0xBASE size 0xSIZE
+//!   pci: N functions
+//! ```
+//!
+//! Bus, device, function, ids, class, subclass, prog-if and revision are hex.
+//! `irq` is the Interrupt Line register in decimal (255 when unset) and `pin`
+//! is A-D, or `-` when the function uses no interrupt pin. Bases and sizes
+//! are hex without leading zeros. `lspci` in the kernel terminal prints the
+//! same lines.
+
+import Drivers from "@drivers";
+import Mm from "@mm";
+import _ from "./config";
+
+/// The function table. Index `i` of every array describes the `i`-th function
+/// found; BAR arrays hold `MAX_BARS` entries per function, capability arrays
+/// `MAX_CAPABILITIES` per function.
+record PciDevicesState {
+  static mut count: u64 = 0;
+  static mut dropped: u64 = 0;
+  static mut nextMapping: u64 = 0;
+
+  static mut buses: u8[32];
+  static mut devices: u8[32];
+  static mut functions: u8[32];
+  static mut vendorIds: u16[32];
+  static mut deviceIds: u16[32];
+  static mut classCodes: u8[32];
+  static mut subclasses: u8[32];
+  static mut progIfs: u8[32];
+  static mut revisions: u8[32];
+  static mut headerTypes: u8[32];
+  static mut interruptLines: u8[32];
+  static mut interruptPins: u8[32];
+
+  /// BARs per function: `MAX_BARS` entries each.
+  static mut barKinds: u8[192];
+  static mut barPrefetchable: u8[192];
+  static mut barOriginals: u32[192];
+  static mut barBases: u64[192];
+  static mut barSizes: u64[192];
+  static mut barMappings: u64[192];
+
+  /// Capabilities per function: `MAX_CAPABILITIES` entries each.
+  static mut capabilityCounts: u8[32];
+  static mut capabilityIds: u8[512];
+  static mut capabilityOffsets: u8[512];
+}
+
+/// The function table API. Call `scan` once, then look functions up by index.
+namespace Pci::Devices {
+  /// Most functions the table records (D1).
+  const MAX_FUNCTIONS: u64 = 32;
+
+  /// BAR registers of a header type 0 function.
+  const MAX_BARS: u64 = 6;
+
+  /// Most capabilities recorded per function.
+  const MAX_CAPABILITIES: u64 = 16;
+
+  /// Returned by `find` when no function matches.
+  const NOT_FOUND: u64 = 0xFFFFFFFFFFFFFFFF;
+
+  /// Returned by `mapBar` when the BAR cannot be mapped.
+  const NO_MAPPING: u64 = 0;
+
+  /// Kind of an unimplemented BAR, or of a register past the function's BARs.
+  const BAR_NONE: u8 = 0;
+
+  /// Kind of an I/O BAR.
+  const BAR_IO: u8 = 1;
+
+  /// Kind of a 32-bit memory BAR.
+  const BAR_MEMORY32: u8 = 2;
+
+  /// Kind of a 64-bit memory BAR (its upper half is the next register).
+  const BAR_MEMORY64: u8 = 3;
+
+  /// Kind of the register that holds the upper half of a 64-bit BAR.
+  const BAR_UPPER: u8 = 4;
+
+  /// Offset of the first BAR register.
+  const BAR_OFFSET: u64 = 0x10;
+
+  /// Offset of the command register (16 bits; the status register follows).
+  const COMMAND_OFFSET: u64 = 0x04;
+
+  /// Offset of the status register.
+  const STATUS_OFFSET: u64 = 0x06;
+
+  /// Offset of the capability pointer.
+  const CAPABILITY_POINTER_OFFSET: u64 = 0x34;
+
+  /// Command bit 0: the function decodes I/O accesses.
+  const COMMAND_IO_SPACE: u16 = 0x1;
+
+  /// Command bit 1: the function decodes memory accesses.
+  const COMMAND_MEMORY_SPACE: u16 = 0x2;
+
+  /// Command bit 2: the function may master the bus (DMA).
+  const COMMAND_BUS_MASTER: u16 = 0x4;
+
+  /// Status bit 4: the function has a capability list.
+  const STATUS_CAPABILITIES: u16 = 0x10;
+
+  /// Start of the region memory BARs are mapped in (D2).
+  const MAPPING_BASE: u64 = 0xFFFFA00000100000;
+
+  /// Size of the mapping region; `mapBar` refuses a BAR that does not fit.
+  const MAPPING_LIMIT: u64 = 0x10000000;
+
+  /// Size of a page.
+  const PAGE_SIZE: u64 = 4096;
+
+  /// Most buses the scan descends through, bus 0 included.
+  const MAX_DEPTH: u64 = 8;
+
+  /// Records every function on bus 0 and behind its bridges. Call it once,
+  /// with the kernel page tables ready.
+  function scan(): void {
+    Pci::Config::initialize();
+    PciDevicesState::nextMapping = MAPPING_BASE;
+    scanBus(0, 0);
+  }
+
+  /// How many functions were recorded.
+  function count(): u64 {
+    return PciDevicesState::count;
+  }
+
+  /// The index of the first function at `start` or later with `vendor` and
+  /// `deviceId`, or `NOT_FOUND`.
+  function find(vendor: u16, deviceId: u16, start: u64): u64 {
+    let mut index: u64 = start;
+
+    while (index < PciDevicesState::count) {
+      if (PciDevicesState::vendorIds[index] == vendor && PciDevicesState::deviceIds[index] == deviceId) {
+        return index;
+      }
+
+      index += 1;
+    }
+
+    return NOT_FOUND;
+  }
+
+  /// The bus number of function `index`.
+  function bus(index: u64): u8 {
+    return PciDevicesState::buses[index];
+  }
+
+  /// The device number (0-31) of function `index`.
+  function device(index: u64): u8 {
+    return PciDevicesState::devices[index];
+  }
+
+  /// The function number (0-7) of function `index`.
+  function functionNumber(index: u64): u8 {
+    return PciDevicesState::functions[index];
+  }
+
+  /// The vendor id.
+  function vendorId(index: u64): u16 {
+    return PciDevicesState::vendorIds[index];
+  }
+
+  /// The device id.
+  function deviceId(index: u64): u16 {
+    return PciDevicesState::deviceIds[index];
+  }
+
+  /// The base class (0x06 is a bridge, 0x01 mass storage).
+  function classCode(index: u64): u8 {
+    return PciDevicesState::classCodes[index];
+  }
+
+  /// The subclass.
+  function subclass(index: u64): u8 {
+    return PciDevicesState::subclasses[index];
+  }
+
+  /// The programming interface byte.
+  function progIf(index: u64): u8 {
+    return PciDevicesState::progIfs[index];
+  }
+
+  /// The revision id.
+  function revision(index: u64): u8 {
+    return PciDevicesState::revisions[index];
+  }
+
+  /// The header type without the multi-function bit.
+  function headerType(index: u64): u8 {
+    return PciDevicesState::headerTypes[index];
+  }
+
+  /// The Interrupt Line register: the GSI the firmware wired, 0xFF if none.
+  function interruptLine(index: u64): u8 {
+    return PciDevicesState::interruptLines[index];
+  }
+
+  /// The Interrupt Pin register: 0 for none, 1-4 for INTA-INTD.
+  function interruptPin(index: u64): u8 {
+    return PciDevicesState::interruptPins[index];
+  }
+
+  /// BAR registers the function has: 6 for header type 0, 2 for a bridge, 0
+  /// otherwise.
+  function barCount(index: u64): u64 {
+    let kind: u8 = PciDevicesState::headerTypes[index];
+
+    if (kind == 0) {
+      return MAX_BARS;
+    }
+
+    if (kind == 1) {
+      return 2;
+    }
+
+    return 0;
+  }
+
+  /// `BAR_NONE`, `BAR_IO`, `BAR_MEMORY32`, `BAR_MEMORY64` or `BAR_UPPER`.
+  function barKind(index: u64, bar: u64): u8 {
+    return PciDevicesState::barKinds[index * MAX_BARS + bar];
+  }
+
+  /// True for a 32- or 64-bit memory BAR.
+  function barIsMemory(index: u64, bar: u64): boolean {
+    let kind: u8 = barKind(index, bar);
+
+    return kind == BAR_MEMORY32 || kind == BAR_MEMORY64;
+  }
+
+  /// True for a prefetchable memory BAR.
+  function barPrefetchable(index: u64, bar: u64): boolean {
+    return PciDevicesState::barPrefetchable[index * MAX_BARS + bar] != 0;
+  }
+
+  /// The physical (or I/O port) base of the BAR.
+  function barBase(index: u64, bar: u64): u64 {
+    return PciDevicesState::barBases[index * MAX_BARS + bar];
+  }
+
+  /// The size in bytes the sizing found.
+  function barSize(index: u64, bar: u64): u64 {
+    return PciDevicesState::barSizes[index * MAX_BARS + bar];
+  }
+
+  /// The BAR register's value before sizing, as the firmware left it.
+  function barOriginal(index: u64, bar: u64): u32 {
+    return PciDevicesState::barOriginals[index * MAX_BARS + bar];
+  }
+
+  /// How many capabilities were recorded.
+  function capabilityCount(index: u64): u64 {
+    return PciDevicesState::capabilityCounts[index] as u64;
+  }
+
+  /// The id of capability `capability` (0x09 is vendor specific).
+  function capabilityId(index: u64, capability: u64): u8 {
+    return PciDevicesState::capabilityIds[index * MAX_CAPABILITIES + capability];
+  }
+
+  /// The configuration offset of capability `capability`: its id byte, then
+  /// the next pointer, then the capability's own fields.
+  function capabilityOffset(index: u64, capability: u64): u64 {
+    return PciDevicesState::capabilityOffsets[index * MAX_CAPABILITIES + capability] as u64;
+  }
+
+  /// Reads a configuration dword of function `index`.
+  function readConfig(index: u64, offset: u64): u32 {
+    return Pci::Config::readDword(bus(index), device(index), functionNumber(index), offset);
+  }
+
+  /// Writes a configuration dword of function `index`.
+  function writeConfig(index: u64, offset: u64, value: u32): void {
+    Pci::Config::writeDword(bus(index), device(index), functionNumber(index), offset, value);
+  }
+
+  /// Reads a configuration byte of function `index`.
+  function readConfigByte(index: u64, offset: u64): u8 {
+    return Pci::Config::readByte(bus(index), device(index), functionNumber(index), offset);
+  }
+
+  /// Reads a configuration word of function `index`; `offset` must be even.
+  function readConfigWord(index: u64, offset: u64): u16 {
+    return Pci::Config::readWord(bus(index), device(index), functionNumber(index), offset);
+  }
+
+  /// Turns on memory decoding and bus mastering in the command register of
+  /// function `index`, for a driver that is about to use its BARs and DMA.
+  function enable(index: u64): void {
+    let command: u16 = readConfigWord(index, COMMAND_OFFSET);
+
+    setCommand(index, command | COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER);
+  }
+
+  /// Maps memory BAR `bar` of function `index` uncached and returns the
+  /// virtual address of its first byte. A second call returns the same
+  /// address. Returns `NO_MAPPING` for a BAR that is not memory, that does not
+  /// fit in the region, or whose pages cannot be mapped.
+  function mapBar(index: u64, bar: u64): u64 {
+    if (index >= PciDevicesState::count || bar >= MAX_BARS || !barIsMemory(index, bar)) {
+      return NO_MAPPING;
+    }
+
+    let slot: u64 = index * MAX_BARS + bar;
+
+    if (PciDevicesState::barMappings[slot] != NO_MAPPING) {
+      return PciDevicesState::barMappings[slot];
+    }
+
+    let base: u64 = PciDevicesState::barBases[slot];
+    let pages: u64 = (PciDevicesState::barSizes[slot] + PAGE_SIZE - 1) / PAGE_SIZE;
+    let start: u64 = PciDevicesState::nextMapping;
+
+    if (base % PAGE_SIZE != 0 || pages == 0 || start + pages * PAGE_SIZE > MAPPING_BASE + MAPPING_LIMIT) {
+      return NO_MAPPING;
+    }
+
+    let flags: u64 = Mm::Vmm::WRITABLE | Mm::Vmm::NO_EXECUTE | Mm::Vmm::UNCACHED;
+    let mut page: u64 = 0;
+
+    while (page < pages) {
+      if (!Mm::Vmm::map(start + page * PAGE_SIZE, base + page * PAGE_SIZE, flags)) {
+        @panic("pci: cannot map a BAR page");
+      }
+
+      page += 1;
+    }
+
+    PciDevicesState::nextMapping = start + pages * PAGE_SIZE;
+    PciDevicesState::barMappings[slot] = start;
+
+    return start;
+  }
+
+  /// Prints the boot log lines described in the module header.
+  function report(): void {
+    let mut index: u64 = 0;
+
+    while (index < PciDevicesState::count) {
+      reportFunction(index);
+      index += 1;
+    }
+
+    let held: boolean = Drivers::Console::acquire();
+    Drivers::Console::putText("pci: ");
+    Drivers::Console::putDecimal(PciDevicesState::count);
+    Drivers::Console::putText(" functions");
+
+    if (PciDevicesState::dropped != 0) {
+      Drivers::Console::putText(", ");
+      Drivers::Console::putDecimal(PciDevicesState::dropped);
+      Drivers::Console::putText(" more not recorded");
+    }
+
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
+  }
+
+  /// Prints the line of function `index` and the lines of its BARs.
+  function reportFunction(index: u64): void {
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("pci: ");
+    putHexDigits(bus(index) as u64, 2);
+    Drivers::Console::put(0x3A);
+    putHexDigits(device(index) as u64, 2);
+    Drivers::Console::put(0x2E);
+    putHexDigits(functionNumber(index) as u64, 1);
+    Drivers::Console::put(0x20);
+    putHexDigits(vendorId(index) as u64, 4);
+    Drivers::Console::put(0x3A);
+    putHexDigits(deviceId(index) as u64, 4);
+    Drivers::Console::putText(" class ");
+    putHexDigits(classCode(index) as u64, 2);
+    Drivers::Console::put(0x2E);
+    putHexDigits(subclass(index) as u64, 2);
+    Drivers::Console::put(0x2E);
+    putHexDigits(progIf(index) as u64, 2);
+    Drivers::Console::putText(" rev ");
+    putHexDigits(revision(index) as u64, 2);
+    Drivers::Console::putText(" irq ");
+    Drivers::Console::putDecimal(interruptLine(index) as u64);
+    Drivers::Console::putText(" pin ");
+
+    let pin: u8 = interruptPin(index);
+
+    if (pin >= 1 && pin <= 4) {
+      Drivers::Console::put((0x40 as u8) + pin);
+    } else {
+      Drivers::Console::put(0x2D);
+    }
+
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+
+    let mut bar: u64 = 0;
+
+    while (bar < barCount(index)) {
+      let kind: u8 = barKind(index, bar);
+
+      if (kind == BAR_IO || kind == BAR_MEMORY32 || kind == BAR_MEMORY64) {
+        Drivers::Console::putText("pci:   bar ");
+        Drivers::Console::putDecimal(bar);
+
+        if (kind == BAR_IO) {
+          Drivers::Console::putText(" io");
+        } else if (kind == BAR_MEMORY32) {
+          Drivers::Console::putText(" mem32");
+        } else {
+          Drivers::Console::putText(" mem64");
+        }
+
+        if (barPrefetchable(index, bar)) {
+          Drivers::Console::putText(" pref");
+        }
+
+        Drivers::Console::putText(" base 0x");
+        putHexDigits(barBase(index, bar), 0);
+        Drivers::Console::putText(" size 0x");
+        putHexDigits(barSize(index, bar), 0);
+        Drivers::Console::put(Drivers::Console::NEWLINE);
+      }
+
+      bar += 1;
+    }
+
+    Drivers::Console::release(held);
+  }
+
+  /// Puts `value` in lowercase hex with at least `digits` digits (0: no
+  /// leading zeros, at least one digit). The caller holds the console.
+  function putHexDigits(value: u64, digits: u64): void {
+    let mut width: u64 = 1;
+
+    while (width < 16 && (value >> (width * 4)) != 0) {
+      width += 1;
+    }
+
+    if (width < digits) {
+      width = digits;
+    }
+
+    while (width > 0) {
+      width -= 1;
+
+      let nibble: u8 = ((value >> (width * 4)) & 0xF) as u8;
+
+      if (nibble < 10) {
+        Drivers::Console::put((0x30 as u8) + nibble);
+      } else {
+        Drivers::Console::put((0x57 as u8) + nibble);
+      }
+    }
+  }
+
+  /// Records the functions of `bus`, recursing into bridges.
+  function scanBus(bus: u8, depth: u64): void {
+    let mut slot: u8 = 0;
+
+    while (slot < 32) {
+      if (Pci::Config::readWord(bus, slot, 0, 0) != 0xFFFF) {
+        let multiFunction: boolean = (Pci::Config::readByte(bus, slot, 0, 0x0E) & 0x80) != 0;
+        let mut functionLimit: u8 = 1;
+
+        if (multiFunction) {
+          functionLimit = 8;
+        }
+
+        let mut part: u8 = 0;
+
+        while (part < functionLimit) {
+          if (Pci::Config::readWord(bus, slot, part, 0) != 0xFFFF) {
+            scanFunction(bus, slot, part, depth);
+          }
+
+          part += 1;
+        }
+      }
+
+      slot += 1;
+    }
+  }
+
+  /// Records one function, then descends into it when it is a bridge.
+  function scanFunction(bus: u8, device: u8, functionNumber: u8, depth: u64): void {
+    let headerType: u8 = Pci::Config::readByte(bus, device, functionNumber, 0x0E) & 0x7F;
+
+    if (PciDevicesState::count < MAX_FUNCTIONS) {
+      recordFunction(bus, device, functionNumber, headerType);
+    } else {
+      PciDevicesState::dropped += 1;
+    }
+
+    if (headerType == 1 && depth + 1 < MAX_DEPTH) {
+      let secondary: u8 = Pci::Config::readByte(bus, device, functionNumber, 0x19);
+
+      if (secondary > bus) {
+        scanBus(secondary, depth + 1);
+      }
+    }
+  }
+
+  /// Fills table entry `count` with the function's registers, BARs and
+  /// capabilities.
+  function recordFunction(bus: u8, device: u8, functionNumber: u8, headerType: u8): void {
+    let index: u64 = PciDevicesState::count;
+    let identity: u32 = Pci::Config::readDword(bus, device, functionNumber, 0x00);
+    let classes: u32 = Pci::Config::readDword(bus, device, functionNumber, 0x08);
+    let interrupt: u32 = Pci::Config::readDword(bus, device, functionNumber, 0x3C);
+
+    PciDevicesState::buses[index] = bus;
+    PciDevicesState::devices[index] = device;
+    PciDevicesState::functions[index] = functionNumber;
+    PciDevicesState::vendorIds[index] = (identity & 0xFFFF) as u16;
+    PciDevicesState::deviceIds[index] = (identity >> 16) as u16;
+    PciDevicesState::revisions[index] = (classes & 0xFF) as u8;
+    PciDevicesState::progIfs[index] = ((classes >> 8) & 0xFF) as u8;
+    PciDevicesState::subclasses[index] = ((classes >> 16) & 0xFF) as u8;
+    PciDevicesState::classCodes[index] = (classes >> 24) as u8;
+    PciDevicesState::headerTypes[index] = headerType;
+    PciDevicesState::interruptLines[index] = (interrupt & 0xFF) as u8;
+    PciDevicesState::interruptPins[index] = ((interrupt >> 8) & 0xFF) as u8;
+    PciDevicesState::count = index + 1;
+
+    let mut bar: u64 = 0;
+
+    while (bar < MAX_BARS) {
+      let slot: u64 = index * MAX_BARS + bar;
+
+      PciDevicesState::barKinds[slot] = BAR_NONE;
+      PciDevicesState::barPrefetchable[slot] = 0;
+      PciDevicesState::barOriginals[slot] = 0;
+      PciDevicesState::barBases[slot] = 0;
+      PciDevicesState::barSizes[slot] = 0;
+      PciDevicesState::barMappings[slot] = NO_MAPPING;
+      bar += 1;
+    }
+
+    sizeBars(index);
+    recordCapabilities(index);
+  }
+
+  /// Sizes every BAR of function `index` with I/O and memory decoding off,
+  /// then restores the command register.
+  function sizeBars(index: u64): void {
+    let bars: u64 = barCount(index);
+
+    if (bars == 0) {
+      return;
+    }
+
+    let command: u16 = readConfigWord(index, COMMAND_OFFSET);
+
+    setCommand(index, command & ~(COMMAND_IO_SPACE | COMMAND_MEMORY_SPACE));
+
+    let mut bar: u64 = 0;
+
+    while (bar < bars) {
+      bar += sizeBar(index, bar, bars);
+    }
+
+    setCommand(index, command);
+  }
+
+  /// Sizes BAR `bar` and returns how many registers it took (2 for a 64-bit
+  /// memory BAR, 1 otherwise).
+  function sizeBar(index: u64, bar: u64, bars: u64): u64 {
+    let slot: u64 = index * MAX_BARS + bar;
+    let offset: u64 = BAR_OFFSET + bar * 4;
+    let original: u32 = readConfig(index, offset);
+
+    writeConfig(index, offset, 0xFFFFFFFF);
+    let sized: u32 = readConfig(index, offset);
+    writeConfig(index, offset, original);
+
+    PciDevicesState::barOriginals[slot] = original;
+
+    if ((original & 1) != 0) {
+      let mask: u32 = (sized & 0xFFFFFFFC) | 0xFFFF0000;
+
+      if ((sized & 0xFFFFFFFC) != 0) {
+        PciDevicesState::barKinds[slot] = BAR_IO;
+        PciDevicesState::barBases[slot] = (original & 0xFFFFFFFC) as u64;
+        PciDevicesState::barSizes[slot] = ((~mask) as u64) + 1;
+      }
+
+      return 1;
+    }
+
+    let prefetchable: u8 = ((original >> 3) & 1) as u8;
+    let is64: boolean = ((original >> 1) & 3) == 2 && bar + 1 < bars;
+
+    if (!is64) {
+      let mask: u32 = sized & 0xFFFFFFF0;
+
+      if (mask != 0) {
+        PciDevicesState::barKinds[slot] = BAR_MEMORY32;
+        PciDevicesState::barPrefetchable[slot] = prefetchable;
+        PciDevicesState::barBases[slot] = (original & 0xFFFFFFF0) as u64;
+        PciDevicesState::barSizes[slot] = ((~mask) as u64) + 1;
+      }
+
+      return 1;
+    }
+
+    let upperOffset: u64 = offset + 4;
+    let upperOriginal: u32 = readConfig(index, upperOffset);
+
+    writeConfig(index, upperOffset, 0xFFFFFFFF);
+    let upperSized: u32 = readConfig(index, upperOffset);
+    writeConfig(index, upperOffset, upperOriginal);
+
+    PciDevicesState::barOriginals[slot + 1] = upperOriginal;
+    PciDevicesState::barKinds[slot + 1] = BAR_UPPER;
+
+    let mask: u64 = ((upperSized as u64) << 32) | ((sized & 0xFFFFFFF0) as u64);
+
+    if (mask != 0) {
+      PciDevicesState::barKinds[slot] = BAR_MEMORY64;
+      PciDevicesState::barPrefetchable[slot] = prefetchable;
+      PciDevicesState::barBases[slot] = ((upperOriginal as u64) << 32) | ((original & 0xFFFFFFF0) as u64);
+      PciDevicesState::barSizes[slot] = (~mask) + 1;
+    }
+
+    return 2;
+  }
+
+  /// Records the capability list of function `index` when its status
+  /// register says it has one.
+  function recordCapabilities(index: u64): void {
+    PciDevicesState::capabilityCounts[index] = 0;
+
+    if ((readConfigWord(index, STATUS_OFFSET) & STATUS_CAPABILITIES) == 0) {
+      return;
+    }
+
+    let mut pointer: u64 = (readConfigByte(index, CAPABILITY_POINTER_OFFSET) & 0xFC) as u64;
+    let mut recorded: u64 = 0;
+
+    // Offsets below 0x40 are the header, so a pointer there ends the list,
+    // and the count bounds a list that loops.
+    while (pointer >= 0x40 && recorded < MAX_CAPABILITIES) {
+      let slot: u64 = index * MAX_CAPABILITIES + recorded;
+
+      PciDevicesState::capabilityIds[slot] = readConfigByte(index, pointer);
+      PciDevicesState::capabilityOffsets[slot] = pointer as u8;
+      recorded += 1;
+      pointer = (readConfigByte(index, pointer + 1) & 0xFC) as u64;
+    }
+
+    PciDevicesState::capabilityCounts[index] = recorded as u8;
+  }
+
+  /// Writes the command register. The status register shares the dword and
+  /// clears the bits written with one, so it is written as zero.
+  function setCommand(index: u64, command: u16): void {
+    writeConfig(index, COMMAND_OFFSET, command as u32);
+  }
+}

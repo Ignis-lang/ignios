@@ -49,6 +49,8 @@
 //!   ├─ Sched::Scheduler::initialize, Proc::Process::initialize, Syscall::initialize
 //!   ├─ Trap::Setup::initializeUserMode .... EFER.SCE, SYSCALL MSRs        trap/      doc 14
 //!   ├─ Acpi::initialize/report ............ RSDP, XSDT, MADT              acpi/      doc 12
+//!   ├─ Pci::Devices::scan/report + Tests::Pci
+//!   │  .................................... PCI functions, BARs, caps     pci/
 //!   ├─ Arch::Pic::initialize .............. remap and mask the 8259       arch/      doc 05
 //!   ├─ Apic::Lapic::initialize ............ local APIC on                 apic/      doc 05
 //!   ├─ Apic::Ioapic::initialize + routeIsa(keyboard)                      apic/      doc 12
@@ -87,6 +89,7 @@ import Boot from "@boot";
 import Drivers from "@drivers";
 import Fs from "@fs";
 import Mm from "@mm";
+import Pci from "@pci";
 import Proc from "@proc";
 import Sched from "@sched";
 import Shell from "@shell";
@@ -174,6 +177,12 @@ function kmain(): void {
 
   Acpi::initialize();
   Acpi::report();
+
+  // Configuration access is by I/O port, so the scan needs only the page
+  // tables (for `mapBar`) and the console.
+  Pci::Devices::scan();
+  Pci::Devices::report();
+  Tests::Pci::run();
 
   // The 8259 is remapped to vectors 0x20-0x2F, away from the CPU exceptions
   // 0-31, and fully masked. The kernel receives device interrupts through the

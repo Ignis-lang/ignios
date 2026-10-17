@@ -15,7 +15,8 @@
 # Common targets: `make run` (window), `make run-headless` (serial log check),
 # `make keytest` (types keys and checks the echo), `make shelltest` (types a
 # session of cat, ls, touch and mkdir and checks the output), `make powertest`
-# (reboots, then shuts down), `make clean`.
+# (reboots, then shuts down), `make clean`. Every boot target attaches the
+# 1 MiB scratch disk build/scratch.img; `DISK=0` boots without it.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
 IGNIS ?= ignis
@@ -87,10 +88,19 @@ LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 # Processors QEMU emulates; every automated target runs with them.
 SMP ?= 4
 
+# The scratch disk: 1 MiB of zeros, recreated before every boot, attached as
+# a modern virtio-blk device (no legacy interface) whose virtio serial reads
+# `scratch`. Only a disk with that serial is ever written by a self-test.
+# `make DISK=0 ...` boots without it, so the path without a disk stays tested.
+DISK ?= 1
+SCRATCH_IMAGE := $(BUILD)/scratch.img
+SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch)
+
 QEMU_MACHINE := -machine q35,accel=kvm:tcg -cpu max -m 256M -smp $(SMP) \
 	-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 	-drive if=pflash,unit=1,format=raw,file=$(OVMF_VARS_COPY) \
-	-drive format=raw,file=$(IMAGE)
+	-drive format=raw,file=$(IMAGE) $(SCRATCH_DISK)
 
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
 # triple fault ends the run instead of rebooting in a loop.
@@ -102,7 +112,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image run run-headless screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch run run-headless screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -182,15 +192,21 @@ $(OVMF_VARS_COPY):
 	@mkdir -p $(BUILD)
 	install -m 644 $(OVMF_VARS) $@
 
+# Writes a fresh scratch disk image. Phony, so every boot starts from zeros.
+scratch:
+	@mkdir -p $(BUILD)
+	rm -f $(SCRATCH_IMAGE)
+	truncate -s 1M $(SCRATCH_IMAGE)
+
 # Opens a QEMU window. The serial port is connected to the terminal.
-run: $(IMAGE) $(OVMF_VARS_COPY)
+run: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	$(QEMU) $(QEMU_MACHINE) -serial stdio
 
 # Boots without a display for HEADLESS_SECONDS, then checks the serial log:
 # the boot banner, the prompt, and the i64 minimum the hello program prints
 # (it cannot check its own output). The kernel halts instead of exiting, so
 # the timeout is the normal end.
-run-headless: $(IMAGE) $(OVMF_VARS_COPY)
+run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	rm -f $(SERIAL_LOG)
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_FLAGS) -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
@@ -227,11 +243,18 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY)
 	grep -q '^locks: scratch self-test ok' $(SERIAL_LOG)
 	grep -q '^locks: wake token self-test ok' $(SERIAL_LOG)
 	grep -q '^locks: vfs self-test ok' $(SERIAL_LOG)
+	grep -q '^pci: [0-9][0-9]* functions' $(SERIAL_LOG)
+	grep -q '^pci: [0-9a-f:.]* [0-9a-f]*:[0-9a-f]* class 06\.00\.' $(SERIAL_LOG)
+	if [ "$(DISK)" = 0 ]; then \
+		grep -q '^pci: self-test ok, no virtio-blk device present' $(SERIAL_LOG) && ! grep -q '1af4:1042' $(SERIAL_LOG); \
+	else \
+		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG); \
+	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 
 # Boots without a display until the console prompt appears on COM1, then
 # saves the framebuffer to build/screen.ppm and build/screen.png.
-screenshot: $(IMAGE) $(OVMF_VARS_COPY)
+screenshot: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	scripts/screenshot.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
@@ -240,7 +263,7 @@ screenshot: $(IMAGE) $(OVMF_VARS_COPY)
 # Boots headless, types a key sequence through the QEMU monitor once the
 # prompt appears, checks the echo in the serial log and saves the screen to
 # build/screen.png.
-keytest: $(IMAGE) $(OVMF_VARS_COPY)
+keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	scripts/keytest.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 	pnmtopng $(SCREEN_PPM) > $(SCREEN_PNG)
@@ -248,13 +271,13 @@ keytest: $(IMAGE) $(OVMF_VARS_COPY)
 
 # Boots without a display, types a shell session (cat, ls, touch, mkdir,
 # pipes, redirections and their errors) through the QEMU monitor and checks the serial log.
-shelltest: $(IMAGE) $(OVMF_VARS_COPY)
+shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 
 # Boots without a display and without -no-reboot, types `reboot`, waits for
 # the second boot, types `shutdown` and checks that QEMU exits by itself.
-powertest: $(IMAGE) $(OVMF_VARS_COPY)
+powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	scripts/powertest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
 

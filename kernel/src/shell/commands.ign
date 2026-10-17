@@ -11,6 +11,7 @@
 //! | `uptime`    | Time since the timer started, from the tick counter     |
 //! | `ps`        | Lists the kernel threads (`thread_commands.ign`)        |
 //! | `threads`   | Starts the demo threads (`thread_commands.ign`)         |
+//! | `lspci`     | Lists the PCI functions, as the boot log does           |
 //! | `run PROGRAM [ARG...]` | Runs PROGRAM in ring 3; a name without `/` is in /bin |
 //!
 //! Any other line runs as a program, as if it started with `run`: `cat
@@ -19,6 +20,7 @@
 //! bounded by the length the terminal passes in.
 
 import Drivers from "@drivers";
+import Pci from "@pci";
 import Proc from "@proc";
 import Time from "@time";
 import _ from "./thread_commands";
@@ -33,6 +35,9 @@ namespace Shell::Commands {
 
   /// Starts the demo threads.
   const THREADS_COMMAND: str = "threads";
+
+  /// Lists the PCI functions found at boot.
+  const LSPCI_COMMAND: str = "lspci";
 
   /// Runs a program from the file tree: `run hello`, `run /bin/cat /etc/motd`.
   /// The command is a prefix followed by the program and its arguments.
@@ -115,6 +120,8 @@ namespace Shell::Commands {
       if (!Shell::ThreadCommands::startDemo()) {
         Drivers::Console::writeLine("threads: the thread table is full");
       }
+    } else if (lineIs(line, length, LSPCI_COMMAND)) {
+      Pci::Devices::report();
     } else if (lineStartsWith(line, length, RUN_COMMAND)) {
       Proc::Programs::run((line + RUN_COMMAND_LENGTH) as *u8, length - RUN_COMMAND_LENGTH);
     } else if (!isBlank(line, length)) {
