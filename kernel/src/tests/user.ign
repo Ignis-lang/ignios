@@ -18,11 +18,11 @@
 //! | syscalls          | `write`, `getpid`, `sched_yield`, `nanosleep` and their errors |
 //! | isolation (9 programs) | a fault or a forbidden instruction kills only that process, no frame leaks |
 //! | hello             | a real static ELF64 from the initramfs, argc and argv  |
-//! | files             | `/bin/fstest` checks every file system call and error from ring 3; nothing leaks |
+//! | files             | `/bin/fstest` checks every file system call and error from ring 3, pipes and duplicates included; nothing leaks, no pipe or open file stays alive |
 //! | memory            | `/bin/mmtest` checks `mmap`, `munmap` and `std::alloc`; four forbidden accesses to mappings are killed; a double free panics; nothing leaks; no TLB shootdown is sent (one thread) |
 //! | native            | `/bin/nativetest` checks every native call and status code; the loader refuses an IgniOS note of another version and one that runs past the file |
 //! | stress            | `/bin/stress` runs four processes on the file tree and memory at once; a timer tick lands inside a system call; nothing leaks |
-//! | threads           | `/bin/threadtest`: an exact counter under a futex mutex, threads on two processors at once (skipped with one), join through the cleared tid, per-thread FS base, `munmap` between siblings; a sibling reading an unmapped page, `exit_group(42)` and a fault in one thread end the whole process; nothing leaks |
+//! | threads           | `/bin/threadtest`: an exact counter under a futex mutex, threads on two processors at once (skipped with one), join through the cleared tid, per-thread FS base, `munmap` between siblings; a sibling reading an unmapped page, `exit_group(42)` and a fault in one thread end the whole process; pipe readers wake for a write and for the last close; `exit_group` ends threads blocked on pipes; a write with no reader ends the process with 141 (SIGPIPE), also from a blocked writer; nothing leaks |
 //! | clone             | a thread through `clone`: registers, stack, FS base on several processors, tid words, refused flags; `exit` ends the thread, `exit_group` the process |
 //! | refused           | a missing program, a directory, a file that is not ELF, an empty line and 33 arguments start nothing and leak nothing |
 //!
@@ -256,6 +256,9 @@ namespace Tests::User {
   function runFiles(): void {
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
     let heapBefore: u64 = Mm::Heap::allocatedBytes();
+    let pipesBefore: u64 = Fs::Pipes::liveCount();
+    let filesBefore: u64 = Fs::Files::liveCount();
+
     if (Proc::Programs::runNamed("fstest selfkill") != 137) {
       @panic("user test: Linux kill(getpid(), SIGTERM) did not end the process with 137");
     }
@@ -273,6 +276,10 @@ namespace Tests::User {
 
     if (Mm::Pmm::freeFrameCount() != freeBefore || Mm::Heap::allocatedBytes() != heapBefore) {
       @panic("user test: fstest leaked frames or heap memory");
+    }
+
+    if (Fs::Pipes::liveCount() != pipesBefore || Fs::Files::liveCount() != filesBefore) {
+      @panic("user test: fstest left a pipe or an open file alive");
     }
 
     Drivers::Console::writeLine("user: fstest passed, and removing /fstest gave back every byte it used");
@@ -341,9 +348,15 @@ namespace Tests::User {
   /// (SIGSEGV). Then the exit status of the last thread when the first
   /// thread ends first (9) or last (6), and two threads waiting for the
   /// console when the process ends through `exit_group(7)` or a kill (137):
-  /// both must wake (C4 D17), within 3 s. No frame, reservation or process
-  /// slot may stay taken.
+  /// both must wake (C4 D17), within 3 s. Then the pipe modes, each within
+  /// 3 s: threads blocked reading an empty pipe and writing a full one end
+  /// with `exit_group(8)`, and a write with no read end ends the process
+  /// with 141 (128 + SIGPIPE), also when the writer was blocked and the
+  /// last read end closed under it. No frame, reservation, process slot,
+  /// pipe or open file may stay taken.
   function runThreads(): void {
+    let pipesBefore: u64 = Fs::Pipes::liveCount();
+    let filesBefore: u64 = Fs::Files::liveCount();
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
     let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
     let slotsBefore: u64 = Proc::Process::usedSlots();
@@ -364,6 +377,13 @@ namespace Tests::User {
     expectThreadsEnded("threadtest exit-last", 6);
     expectEndedWithin("threadtest console-exit-group", 7);
     expectEndedWithin("threadtest console-kill", Proc::Process::KILLED);
+    expectEndedWithin("threadtest pipe-exit-group", 8);
+    expectEndedWithin("threadtest sigpipe", Proc::Process::BROKEN_PIPE);
+    expectEndedWithin("threadtest sigpipe-blocked", Proc::Process::BROKEN_PIPE);
+
+    if (Fs::Pipes::liveCount() != pipesBefore || Fs::Files::liveCount() != filesBefore) {
+      @panic("user test: threadtest left a pipe or an open file alive");
+    }
 
     if (Mm::Pmm::freeFrameCount() != freeBefore || Mm::Pmm::reservedFrameCount() != reservedBefore) {
       @panic("user test: threadtest leaked frames or reservations");
@@ -374,9 +394,9 @@ namespace Tests::User {
     }
 
     if (oneCpu) {
-      Drivers::Console::writeLine("user: threadtest passed with the overlap check skipped, one processor; a sibling reading an unmapped page, exit_group(42), a fault in one thread and the end of a process with two console readers ended the whole process, nothing leaked");
+      Drivers::Console::writeLine("user: threadtest passed with the overlap check skipped, one processor; a sibling reading an unmapped page, exit_group(42), a fault in one thread and the end of a process with two console readers ended the whole process; pipe waits woke, a write with no reader ended with 141, nothing leaked");
     } else {
-      Drivers::Console::writeLine("user: threadtest passed, threads counted exactly under a futex mutex and ran on two processors at once; a sibling reading an unmapped page, exit_group(42), a fault in one thread and the end of a process with two console readers ended the whole process, nothing leaked");
+      Drivers::Console::writeLine("user: threadtest passed, threads counted exactly under a futex mutex and ran on two processors at once; a sibling reading an unmapped page, exit_group(42), a fault in one thread and the end of a process with two console readers ended the whole process; pipe waits woke, a write with no reader ended with 141, nothing leaked");
     }
   }
 

@@ -88,6 +88,21 @@ export namespace Sys {
   /// Linux system call number 217.
   const GETDENTS64: u64 = 217;
 
+  /// Linux system call number 22.
+  const PIPE: u64 = 22;
+
+  /// Linux system call number 293.
+  const PIPE2: u64 = 293;
+
+  /// Linux system call number 32.
+  const DUP: u64 = 32;
+
+  /// Linux system call number 33.
+  const DUP2: u64 = 33;
+
+  /// Linux system call number 292.
+  const DUP3: u64 = 292;
+
   /// Linux system call number 257.
   const OPENAT: u64 = 257;
 
@@ -199,6 +214,12 @@ export namespace Sys {
 
   /// `openat`: every write goes to the end.
   const O_APPEND: u64 = 0x400;
+
+  /// `openat`, `pipe2`: a pipe end that would wait fails with `-EAGAIN`.
+  const O_NONBLOCK: u64 = 0x800;
+
+  /// `openat`, `pipe2`, `dup3`: accepted, no effect (there is no exec).
+  const O_CLOEXEC: u64 = 0x80000;
 
   /// `openat`: fail unless the path is a directory.
   const O_DIRECTORY: u64 = 0x10000;
@@ -445,6 +466,35 @@ export namespace Sys {
     return openAt(AT_FDCWD, path, flags, mode);
   }
 
+  /// `pipe2(fds, flags)`: writes the read end to `descriptors[0]` and the
+  /// write end to `descriptors[1]`. 0 or -errno.
+  function pipe2(descriptors: *mut i32, flags: u64): i64 {
+    return call2(PIPE2, @integerFromPointer(descriptors), flags);
+  }
+
+  /// `pipe(fds)`: `pipe2` without flags.
+  function pipe(descriptors: *mut i32): i64 {
+    return call1(PIPE, @integerFromPointer(descriptors));
+  }
+
+  /// `dup(fd)`: the lowest free descriptor, sharing the open file, or
+  /// -errno.
+  function dup(descriptor: u64): i64 {
+    return call1(DUP, descriptor);
+  }
+
+  /// `dup2(old, target)`: `target`, now sharing the open file of `old`, or
+  /// -errno. An open `target` is closed first.
+  function dup2(old: u64, target: u64): i64 {
+    return call2(DUP2, old, target);
+  }
+
+  /// `dup3(old, target, flags)`: `dup2` with flags (only `O_CLOEXEC`);
+  /// `old == target` is `-EINVAL`.
+  function dup3(old: u64, target: u64, flags: u64): i64 {
+    return call3(DUP3, old, target, flags);
+  }
+
   /// `close(fd)`: 0 or -errno.
   function close(descriptor: u64): i64 {
     return call1(CLOSE, descriptor);
@@ -515,6 +565,9 @@ export namespace Sys {
 
   /// `S_IFCHR`.
   const S_IFCHR: u64 = 0x2000;
+
+  /// `S_IFIFO`: a pipe end.
+  const S_IFIFO: u64 = 0x1000;
 
   /// Describes the file open as `descriptor`: 0 or -errno.
   function info(descriptor: u64, result: *mut Sys::FileInfo): i64 {

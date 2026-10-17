@@ -40,6 +40,14 @@ namespace Syscall::Linux {
   /// No child processes (10).
   const ECHILD: i64 = 10;
 
+  /// Try again (11): a non-blocking pipe end would wait.
+  const EAGAIN: i64 = 11;
+
+  /// Broken pipe (32): a write with no read end. A Linux process gets
+  /// SIGPIPE first, and so does an IgniOS one: it ends with status 141, so
+  /// no call returns it.
+  const EPIPE: i64 = 32;
+
   /// Out of memory (12).
   const ENOMEM: i64 = 12;
 
@@ -73,7 +81,7 @@ namespace Syscall::Linux {
   /// File too large (27): a write or truncation past the largest file.
   const EFBIG: i64 = 27;
 
-  /// Illegal seek (29): the descriptor is the console.
+  /// Illegal seek (29): the descriptor is the console or a pipe.
   const ESPIPE: i64 = 29;
 
   /// Result too large (34): `getcwd` into a buffer too small.
@@ -110,6 +118,9 @@ namespace Syscall::Linux {
       Fs::Files::BAD_DESCRIPTOR -> EBADF,
       Fs::Files::TOO_MANY_OPEN -> EMFILE,
       Fs::Files::NOT_SEEKABLE -> ESPIPE,
+      Fs::Files::WOULD_BLOCK -> EAGAIN,
+      Fs::Files::BROKEN_PIPE -> EPIPE,
+      Fs::Files::INTERRUPTED -> EINTR,
       Syscall::Core::BAD_ADDRESS -> EFAULT,
       Syscall::Core::NO_DEVICE -> ENODEV,
       Syscall::Core::ACCESS -> EACCES,

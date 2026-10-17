@@ -51,10 +51,10 @@
 //! | 0      | `st_dev`     | 1, the only file system                               |
 //! | 8      | `st_ino`     | the node id                                           |
 //! | 16     | `st_nlink`   | 2 for a directory, 1 otherwise                        |
-//! | 24     | `st_mode`    | `S_IFREG` `0x8000`, `S_IFDIR` `0x4000` or `S_IFCHR` `0x2000`, with the permission bits |
+//! | 24     | `st_mode`    | `S_IFREG` `0x8000`, `S_IFDIR` `0x4000`, `S_IFCHR` `0x2000` or, for a pipe end, `S_IFIFO` `0x1000`, with the permission bits (0600 for a pipe) |
 //! | 28, 32 | `st_uid`, `st_gid` | 0                                               |
 //! | 40     | `st_rdev`    | `0x501` (major 5, minor 1) for the console, else 0    |
-//! | 48     | `st_size`    | the file size, 0 otherwise                            |
+//! | 48     | `st_size`    | the file size; the bytes buffered in a pipe; 0 otherwise |
 //! | 56     | `st_blksize` | 4096                                                  |
 //! | 64     | `st_blocks`  | 512-byte blocks: size rounded up                      |
 //! | 72-119 | the three times | 0, there is no clock date yet                      |
@@ -126,6 +126,9 @@ namespace Syscall::Linux {
 
   /// Character device.
   const S_IFCHR: u64 = 0x2000;
+
+  /// A pipe (FIFO).
+  const S_IFIFO: u64 = 0x1000;
 
   /// `st_rdev` of the console: major 5, minor 1, `makedev(5, 1)`.
   const CONSOLE_RDEV: u64 = 0x501;
@@ -243,6 +246,10 @@ namespace Syscall::Linux {
       // `/dev/console` opened by path has its device node; the standard
       // descriptors have none.
       return (*file).node != null ? writeStat((*file).node, buffer) : writeConsoleStat(buffer);
+    }
+
+    if ((*file).kind == Fs::Files::PIPE_READ || (*file).kind == Fs::Files::PIPE_WRITE) {
+      return writeStatBits(S_IFIFO, 1, 0, (*(*file).pipe).id, Fs::Pipes::MODE, Fs::Pipes::buffered((*file).pipe), buffer);
     }
 
     return Linux::failure(Linux::EBADF);
@@ -550,15 +557,23 @@ namespace Syscall::Linux {
   /// Fills the STAT part of the scratch area with a node `kind`, `id`,
   /// `mode` and `size` and copies it to the user address `buffer`.
   function writeStatOf(kind: u64, id: u64, mode: u64, size: u64, buffer: u64): u64 {
-    let stat: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::STAT);
     let typeBits: u64 = kind == Fs::Vfs::DIRECTORY ? S_IFDIR : (kind == Fs::Vfs::DEVICE ? S_IFCHR : S_IFREG);
+
+    return writeStatBits(typeBits, kind == Fs::Vfs::DIRECTORY ? 2 : 1, kind == Fs::Vfs::DEVICE ? CONSOLE_RDEV : 0, id, mode, size, buffer);
+  }
+
+  /// Fills the STAT part of the scratch area with the file type bits
+  /// `typeBits`, the link count `links`, `rdev`, `id`, `mode` and `size`
+  /// and copies it to the user address `buffer`.
+  function writeStatBits(typeBits: u64, links: u64, rdev: u64, id: u64, mode: u64, size: u64, buffer: u64): u64 {
+    let stat: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::STAT);
 
     Lib::Mem::fill(stat, 0, STAT_SIZE);
     putWord(stat, 0, 1);
     putWord(stat, 8, id);
-    putWord(stat, 16, kind == Fs::Vfs::DIRECTORY ? 2 : 1);
+    putWord(stat, 16, links);
     putHalf(stat, 24, typeBits | (mode & Fs::Files::PERMISSION_MASK));
-    putWord(stat, 40, kind == Fs::Vfs::DEVICE ? CONSOLE_RDEV : 0);
+    putWord(stat, 40, rdev);
     putWord(stat, 48, size);
     putWord(stat, 56, 4096);
     putWord(stat, 64, (size + 511) / 512);

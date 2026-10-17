@@ -45,8 +45,8 @@
 //!
 //! | Offset | Field | Value                                         |
 //! |--------|-------|-----------------------------------------------|
-//! | 0      | kind  | 1 regular file, 2 directory, 3 device         |
-//! | 8      | size  | bytes of a file, 0 otherwise                  |
+//! | 0      | kind  | 1 regular file, 2 directory, 3 device, 4 pipe end |
+//! | 8      | size  | bytes of a file, bytes buffered in a pipe, 0 otherwise |
 //! | 16     | id    | unique to the file                            |
 //! | 24     | mode  | the permission bits                           |
 //!
@@ -114,6 +114,9 @@ namespace Syscall::Native {
 
   /// Bytes of the info record.
   const INFO_SIZE: u64 = 32;
+
+  /// The info record kind of a pipe end.
+  const PIPE_KIND: u64 = 4;
 
   /// Bytes of a directory entry before its name.
   const ENTRY_HEADER: u64 = 24;
@@ -267,6 +270,10 @@ namespace Syscall::Native {
       // `/dev/console` opened by path has its device node; the standard
       // descriptors have none.
       return (*file).node != null ? writeInfo((*file).node, buffer) : writeConsoleInfo(buffer);
+    }
+
+    if ((*file).kind == Fs::Files::PIPE_READ || (*file).kind == Fs::Files::PIPE_WRITE) {
+      return writeInfoOf(PIPE_KIND, Fs::Pipes::buffered((*file).pipe), (*(*file).pipe).id, Fs::Pipes::MODE, buffer);
     }
 
     return Fs::Files::BAD_DESCRIPTOR;

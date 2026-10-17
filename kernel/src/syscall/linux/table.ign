@@ -8,8 +8,12 @@
 //!
 //! | Linux no | Name          | Operation            | Notes                           |
 //! |----------|---------------|----------------------|---------------------------------|
-//! | 1        | `write`       | `Operation::WRITE`   | fd 1 and 2 only, to the console |
+//! | 0        | `read`        | `Operation::READ`    | any descriptor open for reading (`linux/files.ign`) |
+//! | 1        | `write`       | `Operation::WRITE`   | any descriptor open for writing; a pipe with no read end ends the process with 141 |
+//! | 22       | `pipe`        | `Operation::PIPE`    | `pipe2` without flags (`linux/pipe.ign`) |
 //! | 24       | `sched_yield` | `Operation::YIELD`   | returns 0                       |
+//! | 32       | `dup`         | `Operation::DUPLICATE` | the lowest free descriptor    |
+//! | 33       | `dup2`        | `Operation::DUPLICATE_TO` | closes `new` first; `old == new` returns `new` |
 //! | 35       | `nanosleep`   | `Operation::SLEEP`   | rounded up to 10 ms ticks       |
 //! | 39       | `getpid`      | `Operation::GET_PID` | the process id                  |
 //! | 56       | `clone`       | `Operation::CLONE`   | threads only (`linux/thread.ign`) |
@@ -19,7 +23,12 @@
 //! | 202      | `futex`       | `Operation::FUTEX`   | WAIT and WAKE (`linux/futex.ign`) |
 //! | 218      | `set_tid_address` | `Operation::SET_TID_ADDRESS` | records the address, returns the tid |
 //! | 231      | `exit_group`  | `Operation::EXIT`    | ends every thread, status & 0xFF |
+//! | 292      | `dup3`        | `Operation::DUPLICATE_TO` | flags only `O_CLOEXEC`; `old == new` is `-EINVAL` |
+//! | 293      | `pipe2`       | `Operation::PIPE`    | flags `O_CLOEXEC` (no effect) and `O_NONBLOCK` |
 //! | 309      | `getcpu`      | `Operation::GET_CPU` | the processor index and node 0; the cache argument is ignored |
+//!
+//! The file calls (`close`, `lseek`, `fstat`, `openat`, `getdents64` and
+//! the rest) are listed in `linux/files.ign`, memory in `linux/memory.ign`.
 //!
 //! Every other number maps to `Operation::NONE` and fails with `-ENOSYS` (-38).
 //! The numbers come from the Linux x86_64 syscall table,
@@ -57,6 +66,21 @@ namespace Syscall::Linux {
 
   /// `munmap`, number 11.
   const NUMBER_MUNMAP: u64 = 11;
+
+  /// `pipe`, number 22.
+  const NUMBER_PIPE: u64 = 22;
+
+  /// `dup`, number 32.
+  const NUMBER_DUP: u64 = 32;
+
+  /// `dup2`, number 33.
+  const NUMBER_DUP2: u64 = 33;
+
+  /// `dup3`, number 292.
+  const NUMBER_DUP3: u64 = 292;
+
+  /// `pipe2`, number 293.
+  const NUMBER_PIPE2: u64 = 293;
 
   /// `sched_yield`, number 24.
   const NUMBER_SCHED_YIELD: u64 = 24;
@@ -149,6 +173,11 @@ namespace Syscall::Linux {
     *(table + NUMBER_FUTEX) = Operation::FUTEX;
     *(table + NUMBER_EXIT_GROUP) = Operation::EXIT;
     *(table + NUMBER_GETCPU) = Operation::GET_CPU;
+    *(table + NUMBER_PIPE) = Operation::PIPE;
+    *(table + NUMBER_PIPE2) = Operation::PIPE;
+    *(table + NUMBER_DUP) = Operation::DUPLICATE;
+    *(table + NUMBER_DUP2) = Operation::DUPLICATE_TO;
+    *(table + NUMBER_DUP3) = Operation::DUPLICATE_TO;
   }
 
   /// The first byte of the table.

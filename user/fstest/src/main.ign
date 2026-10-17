@@ -26,6 +26,13 @@
 //! | (boot) | `fstest selfkill` sends itself SIGTERM and ends with 137 (`Tests::User::runFiles`) |
 //! | 230-233 | `kill`: pid 0 or a negative pid `-EINVAL`; an unknown signal `-EINVAL`; signal 0 of itself 0, of an unknown pid `-ESRCH`; signal 9 of an unknown pid `-ESRCH` |
 //! | 220-224 | `reboot` with a wrong first or second magic number, or an unknown command, is `-EINVAL`; `getcwd` into 1 byte `-ERANGE`, into 2 bytes 2; `unlinkat(".", AT_REMOVEDIR)` `-EINVAL`; `chdir("")` and `unlink("")` `-ENOENT` |
+//! | 150-153 | `pipe2`: bytes written come out of the read end in order; once the only write end is closed, a read returns the rest, then 0 |
+//! | 154-156 | `pipe`: `fstat` of an end is `S_IFIFO` 0600 (`0x1180`) with the bytes buffered as its size; `lseek` `-ESPIPE`; `getdents64` `-ENOTDIR`; `mmap` `-ENODEV`; reading the write end or writing the read end `-EBADF` |
+//! | 157    | `pipe2` with a flag other than `O_CLOEXEC` and `O_NONBLOCK` is `-EINVAL`, into a bad pointer `-EFAULT`; neither leaves a descriptor open |
+//! | 158-159 | `O_NONBLOCK`: a read of an empty pipe and a write to a full one (4096 bytes buffered) are `-EAGAIN`; `O_CLOEXEC` is accepted |
+//! | 160-161 | `dup` shares the offset of a file; `dup2` onto the only write end of a pipe closes it, so the reader sees the end |
+//! | 162-163 | `dup2(fd, fd)` is `fd`; a bad old descriptor or a new one past 255 is `-EBADF`; `dup2` to 200 grows the table; `dup3(fd, fd)` and `dup3` with a flag other than `O_CLOEXEC` are `-EINVAL` |
+//! | 164-165 | a write of 8192 bytes to a pipe, more than it holds, returns 8192 while a thread reads every byte in order |
 //! | 130-138 | `unlinkat`: a file, then `-ENOENT`; a directory without `AT_REMOVEDIR` `-EISDIR`; a non-empty one `-ENOTEMPTY`; an open one `-EBUSY`, then 0 once closed; a file with `AT_REMOVEDIR` `-ENOTDIR`; `/` and an unknown flag `-EINVAL`; a file named with a trailing `/` `-ENOTDIR`; an open file `-EBUSY` |
 //!
 //! The exit status is the number of the first check that failed, 0 when all
@@ -35,6 +42,7 @@
 import Args from "std::args";
 import Io from "std::io";
 import Sys from "std::sys";
+import Thread from "std::thread";
 import _ from "std::panic";
 
 /// The text of `initramfs/etc/motd`.
@@ -64,6 +72,9 @@ const DT_DIR: u8 = 4;
 /// `d_type` of a regular file.
 const DT_REG: u8 = 8;
 
+/// A user address no region covers: the first page.
+const UNMAPPED_ADDRESS: u64 = 0x1000;
+
 /// Descriptors a process can hold.
 const MAX_DESCRIPTORS: u64 = 256;
 
@@ -77,7 +88,27 @@ record State {
 
   /// A path longer than `PATH_MAX`.
   static mut longPath: u8[4097];
+
+  /// The two descriptors of a pipe.
+  static mut ends: i32[2];
+
+  /// What the big pipe write sends, and what its reader got.
+  static mut big: u8[8192];
+  static mut received: u8[8192];
+
+  /// What the reader of the big write found: 0 in order, 1 a short read,
+  /// 2 a wrong byte, 3 before it ended.
+  static mut readerResult: u64;
 }
+
+/// Bytes a pipe holds.
+const PIPE_CAPACITY: u64 = 4096;
+
+/// The bytes of the big pipe write: more than a pipe holds.
+const BIG_WRITE: u64 = 8192;
+
+/// `st_mode` of a pipe end: `S_IFIFO` (`0x1000`) | 0600.
+const MODE_FIFO_600: u32 = 0x1180;
 
 /// Exits with `status` unless `got` equals `wanted`, after printing both.
 function expect(got: i64, wanted: i64, status: u64): void {
@@ -432,6 +463,194 @@ function checkConsole(): void {
   require((half(stat(), 24) & MODE_TYPE_MASK) == MODE_CHARACTER && word(stat(), 40) == CONSOLE_RDEV, 111);
 }
 
+/// The read end of the last pipe made.
+function readEnd(): u64 {
+  return *(&mut State::ends as *mut i32) as u64;
+}
+
+/// The write end of the last pipe made.
+function writeEnd(): u64 {
+  return *((&mut State::ends as *mut i32) + 1) as u64;
+}
+
+/// Makes a pipe with `flags` into `State::ends`, or exits with `status`.
+function makePipe(flags: u64, status: u64): void {
+  expect(Sys::pipe2(&mut State::ends as *mut i32, flags), 0, status);
+  require(readEnd() >= 3 && writeEnd() >= 3 && readEnd() != writeEnd(), status);
+}
+
+/// The lowest free descriptor: `dup(0)`, closed again.
+function lowestFree(): i64 {
+  let fd: i64 = Sys::dup(0);
+
+  Sys::close(fd as u64);
+
+  return fd;
+}
+
+/// Order and end of file through a pipe.
+function checkPipeOrder(): void {
+  makePipe(0, 150);
+  expect(Sys::write(writeEnd(), "abc" as *u8, 3), 3, 151);
+  expect(Sys::write(writeEnd(), "defg" as *u8, 4), 4, 151);
+  expect(Sys::read(readEnd(), buffer(), 100), 7, 152);
+  require(same(buffer() as *u8, "abcdefg", 7), 152);
+
+  expect(Sys::write(writeEnd(), "xyz" as *u8, 3), 3, 153);
+  expect(Sys::close(writeEnd()), 0, 153);
+  expect(Sys::read(readEnd(), buffer(), 2), 2, 153);
+  require(same(buffer() as *u8, "xy", 2), 153);
+  expect(Sys::read(readEnd(), buffer(), 10), 1, 153);
+  require(*buffer() == 0x7A, 153);
+  expect(Sys::read(readEnd(), buffer(), 10), 0, 153);
+  expect(Sys::close(readEnd()), 0, 153);
+}
+
+/// What a pipe end says about itself, and the calls it refuses.
+function checkPipeDescription(): void {
+  expect(Sys::pipe(&mut State::ends as *mut i32), 0, 154);
+  expect(Sys::write(writeEnd(), "hello" as *u8, 5), 5, 154);
+  expect(Sys::fstat(readEnd(), stat()), 0, 154);
+  require(half(stat(), 24) == MODE_FIFO_600 && word(stat(), 48) == 5, 154);
+  expect(Sys::fstat(writeEnd(), stat()), 0, 154);
+  require(half(stat(), 24) == MODE_FIFO_600, 154);
+
+  expect(Sys::seek(readEnd(), 0, Sys::SEEK_SET), 0 - Sys::ESPIPE, 155);
+  expect(Sys::seek(writeEnd(), 0, Sys::SEEK_CUR), 0 - Sys::ESPIPE, 155);
+
+  expect(Sys::readDirectory(readEnd(), buffer(), 512), 0 - Sys::ENOTDIR, 156);
+  expect(Sys::mmap(4096, Sys::PROT_READ, Sys::MAP_PRIVATE, readEnd(), 0), 0 - Sys::ENODEV, 156);
+  expect(Sys::read(writeEnd(), buffer(), 1), 0 - Sys::EBADF, 156);
+  expect(Sys::write(readEnd(), "x" as *u8, 1), 0 - Sys::EBADF, 156);
+
+  Sys::close(readEnd());
+  Sys::close(writeEnd());
+}
+
+/// `pipe2` refusals, `O_NONBLOCK` and `O_CLOEXEC`.
+function checkPipeFlags(): void {
+  let lowest: i64 = lowestFree();
+
+  expect(Sys::pipe2(&mut State::ends as *mut i32, Sys::O_APPEND), 0 - Sys::EINVAL, 157);
+  expect(Sys::pipe2(@pointerFromInteger<*mut i32>(UNMAPPED_ADDRESS), 0), 0 - Sys::EFAULT, 157);
+  expect(lowestFree(), lowest, 157);
+
+  makePipe(Sys::O_NONBLOCK, 158);
+  expect(Sys::read(readEnd(), buffer(), 1), 0 - Sys::EAGAIN, 158);
+  expect(Sys::write(writeEnd(), &State::big as *u8, PIPE_CAPACITY), PIPE_CAPACITY as i64, 158);
+  expect(Sys::write(writeEnd(), "x" as *u8, 1), 0 - Sys::EAGAIN, 158);
+  expect(Sys::read(readEnd(), buffer(), 512), 512, 158);
+  Sys::close(readEnd());
+  Sys::close(writeEnd());
+
+  makePipe(Sys::O_CLOEXEC, 159);
+  Sys::close(readEnd());
+  Sys::close(writeEnd());
+}
+
+/// `dup`, `dup2` and `dup3`.
+function checkDuplicates(): void {
+  let file: i64 = Sys::open("/etc/motd" as *u8, Sys::O_RDONLY, 0);
+
+  require(file >= 3, 160);
+
+  let copy: i64 = Sys::dup(file as u64);
+
+  require(copy > file, 160);
+  expect(Sys::read(file as u64, buffer(), 7), 7, 160);
+  expect(Sys::read(copy as u64, buffer(), 3), 3, 160);
+  require(same(buffer() as *u8, " to", 3), 160);
+  expect(Sys::seek(copy as u64, 0, Sys::SEEK_CUR), 10, 160);
+  expect(Sys::close(copy as u64), 0, 160);
+
+  // `file` replaces the only write end: the reader sees the end.
+  makePipe(0, 161);
+  expect(Sys::write(writeEnd(), "ab" as *u8, 2), 2, 161);
+  expect(Sys::dup2(file as u64, writeEnd()), writeEnd() as i64, 161);
+  expect(Sys::read(readEnd(), buffer(), 10), 2, 161);
+  expect(Sys::read(readEnd(), buffer(), 10), 0, 161);
+  expect(Sys::seek(writeEnd(), 0, Sys::SEEK_CUR), 10, 161);
+  Sys::close(writeEnd());
+  Sys::close(readEnd());
+
+  expect(Sys::dup2(file as u64, file as u64), file, 162);
+  expect(Sys::dup2(250, 5), 0 - Sys::EBADF, 162);
+  expect(Sys::dup2(file as u64, 256), 0 - Sys::EBADF, 162);
+  expect(Sys::dup2(file as u64, 200), 200, 162);
+  expect(Sys::seek(200, 0, Sys::SEEK_CUR), 10, 162);
+  expect(Sys::close(200), 0, 162);
+
+  let free: i64 = lowestFree();
+
+  expect(Sys::dup3(file as u64, file as u64, 0), 0 - Sys::EINVAL, 163);
+  expect(Sys::dup3(file as u64, free as u64, Sys::O_APPEND), 0 - Sys::EINVAL, 163);
+  expect(Sys::dup3(file as u64, free as u64, Sys::O_CLOEXEC), free, 163);
+  expect(Sys::dup3(250, free as u64, 0), 0 - Sys::EBADF, 163);
+  expect(Sys::close(free as u64), 0, 163);
+  expect(Sys::close(file as u64), 0, 163);
+}
+
+/// The reader of the big write: reads `BIG_WRITE` bytes from the pipe and
+/// stores 0 in `State::readerResult` when every byte arrived in order.
+function bigReader(argument: u64): u64 {
+  let result: u64 = readBig(argument);
+
+  @writeVolatile<u64>(&mut State::readerResult as *mut u64, result);
+
+  return result;
+}
+
+/// The body of `bigReader`.
+function readBig(argument: u64): u64 {
+  let into: *mut u8 = &mut State::received as *mut u8;
+  let mut total: u64 = 0;
+
+  while (total < BIG_WRITE) {
+    let got: i64 = Sys::read(argument, into + total, BIG_WRITE - total);
+
+    if (got <= 0) {
+      return 1;
+    }
+
+    total += got as u64;
+  }
+
+  let mut index: u64 = 0;
+
+  while (index < BIG_WRITE) {
+    if (*(into + index) != *(&State::big as *u8 + index)) {
+      return 2;
+    }
+
+    index += 1;
+  }
+
+  return 0;
+}
+
+/// A write longer than the pipe holds, read by a thread as it goes.
+function checkBigWrite(): void {
+  let bytes: *mut u8 = &mut State::big as *mut u8;
+  let mut index: u64 = 0;
+
+  while (index < BIG_WRITE) {
+    *(bytes + index) = ((index * 7 + index / 251) & 0xFF) as u8;
+    index += 1;
+  }
+
+  makePipe(0, 164);
+  State::readerResult = 3;
+
+  let reader: i64 = Thread::spawn(Thread::Asm::ignis_thread_function_address(bigReader), readEnd());
+
+  require(reader > 0, 164);
+  expect(Sys::write(writeEnd(), bytes as *u8, BIG_WRITE), BIG_WRITE as i64, 164);
+  expect(Thread::join(reader as u64), 0, 165);
+  expect(@readVolatile<u64>(&mut State::readerResult as *mut u64) as i64, 0, 165);
+  Sys::close(readEnd());
+  Sys::close(writeEnd());
+}
+
 /// Runs every check and prints one line when all passed.
 @externName("ignis_main")
 function main(count: u64, values: *u64): u64 {
@@ -455,8 +674,13 @@ function main(count: u64, values: *u64): u64 {
   checkCurrentDirectory();
   checkLimits();
   checkKillCall();
+  checkPipeOrder();
+  checkPipeDescription();
+  checkPipeFlags();
+  checkDuplicates();
+  checkBigWrite();
 
-  Io::print("fstest: openat, read, write, lseek, close, fstat, newfstatat, getdents64 and mkdirat behave as on Linux\n");
+  Io::print("fstest: openat, read, write, lseek, close, fstat, newfstatat, getdents64, mkdirat, pipe2, dup2 and dup3 behave as on Linux\n");
 
   return 0;
 }

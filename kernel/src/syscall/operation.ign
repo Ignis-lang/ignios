@@ -112,4 +112,13 @@ namespace Syscall::Operation {
 
   /// Report the processor the caller runs on.
   const GET_CPU: u8 = 31;
+
+  /// Make a pipe and two descriptors for its ends.
+  const PIPE: u8 = 32;
+
+  /// Point the lowest free descriptor at an open file.
+  const DUPLICATE: u8 = 33;
+
+  /// Point a chosen descriptor at an open file.
+  const DUPLICATE_TO: u8 = 34;
 }

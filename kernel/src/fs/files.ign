@@ -42,6 +42,25 @@
 //!
 //! Code dispatches on `kind`, never on a null `node`.
 //!
+//! ## Kinds
+//!
+//! | Kind         | What it reads and writes                                  |
+//! |--------------|-----------------------------------------------------------|
+//! | `NODE`       | a file or directory of the tree, at `offset`              |
+//! | `CONSOLE`    | the keyboard line and the screen (`Fs::Tty`)              |
+//! | `PIPE_READ`  | the read end of a pipe (`Fs::Pipes`); reads only          |
+//! | `PIPE_WRITE` | the write end of a pipe; writes only                      |
+//!
+//! `openPipe` makes both ends of a new pipe. Each pipe counts the open
+//! files on each of its ends; the open file of an end is freed, like any
+//! other, in `dropLocked`, which then closes that end of the pipe
+//! (`Fs::Pipes::closeEnd`): the other side wakes, and the pipe is freed
+//! with its last end. Several descriptors and borrows of one end hold one
+//! open file, so the pipe sees one end until all of them are gone.
+//!
+//! `duplicate` and `duplicateTo` point another descriptor at the same open
+//! file: offset and flags are shared.
+//!
 //! Each table also has a current directory, where relative paths start
 //! (`currentDirectory`, `changeDirectory`). A node that is a current
 //! directory counts as open: `remove` refuses it with `BUSY`, as it refuses
@@ -62,16 +81,20 @@
 //! | `TRUNCATE`  | with `WRITE`, cut a regular file to 0 bytes                  |
 //! | `APPEND`    | every write goes to the end of the file                      |
 //! | `DIRECTORY` | fail with `NOT_DIRECTORY` unless the path is a directory     |
+//! | `NONBLOCK`  | a pipe end that would wait returns `WOULD_BLOCK` instead     |
 //!
 //! ## Status codes
 //!
-//! The `Fs::Vfs` codes, plus three of this module:
+//! The `Fs::Vfs` codes, plus these of this module:
 //!
 //! | Code             | Meaning                                         | Linux    |
 //! |------------------|-------------------------------------------------|----------|
 //! | `BAD_DESCRIPTOR` | the descriptor is not open, or lacks the access | `EBADF`  |
 //! | `TOO_MANY_OPEN`  | the table holds `MAX_DESCRIPTORS` and is full   | `EMFILE` |
-//! | `NOT_SEEKABLE`   | seeking anything but a node (the console)       | `ESPIPE` |
+//! | `NOT_SEEKABLE`   | seeking anything but a node (the console, a pipe) | `ESPIPE` |
+//! | `WOULD_BLOCK`    | a `NONBLOCK` pipe end has no data or no room    | `EAGAIN` |
+//! | `BROKEN_PIPE`    | writing a pipe with no read end left            | `EPIPE`, but the system call ends the process first (status 141) |
+//! | `INTERRUPTED`    | a pipe wait ended because the process is ending | `EINTR`, never seen: the thread ends at its `checkKill` |
 //!
 //! Reading the console waits for a line typed at the keyboard
 //! (`Fs::Tty`); Ctrl+D on an empty line reads as the end of input.
@@ -79,6 +102,7 @@
 import Drivers from "@drivers";
 import Lib from "@lib";
 import Mm from "@mm";
+import _ from "./pipe";
 import _ from "./tty";
 import _ from "./vfs";
 
@@ -86,7 +110,7 @@ namespace Fs {
   /// What a descriptor points to.
   @cLayout
   record OpenFile {
-    /// `Fs::Files::NODE` or `Fs::Files::CONSOLE`.
+    /// `Fs::Files::NODE`, `CONSOLE`, `PIPE_READ` or `PIPE_WRITE`.
     public kind: u64;
 
     /// The file or directory of a `NODE` open file.
@@ -96,7 +120,8 @@ namespace Fs {
     /// the next entry `getdents64` returns.
     public offset: u64;
 
-    /// The `READ`, `WRITE` and `APPEND` flags it was opened with.
+    /// The `READ`, `WRITE`, `APPEND` and `NONBLOCK` flags it was opened
+    /// with.
     public flags: u64;
 
     /// The descriptors that point to it, plus the borrows in progress.
@@ -104,6 +129,9 @@ namespace Fs {
 
     /// The next live open file (`FilesState::live`).
     public next: *mut Fs::OpenFile;
+
+    /// The pipe of a `PIPE_READ` or `PIPE_WRITE` open file; null otherwise.
+    public pipe: *mut Fs::Pipe;
   }
 }
 
@@ -152,6 +180,12 @@ namespace Fs::Files {
   /// The console.
   const CONSOLE: u64 = 2;
 
+  /// The read end of a pipe.
+  const PIPE_READ: u64 = 3;
+
+  /// The write end of a pipe.
+  const PIPE_WRITE: u64 = 4;
+
   /// The descriptor may read.
   const READ: u64 = 1;
 
@@ -173,6 +207,9 @@ namespace Fs::Files {
   /// The path must be a directory.
   const DIRECTORY: u64 = 64;
 
+  /// A pipe end that would wait returns `WOULD_BLOCK`.
+  const NONBLOCK: u64 = 128;
+
   /// The descriptor is not open or lacks the access.
   const BAD_DESCRIPTOR: u64 = 20;
 
@@ -181,6 +218,15 @@ namespace Fs::Files {
 
   /// The open file cannot seek.
   const NOT_SEEKABLE: u64 = 22;
+
+  /// A `NONBLOCK` pipe end would have waited.
+  const WOULD_BLOCK: u64 = 23;
+
+  /// A write to a pipe with no read end.
+  const BROKEN_PIPE: u64 = 24;
+
+  /// A pipe wait ended because the process is ending.
+  const INTERRUPTED: u64 = 25;
 
   /// `seek` from the start.
   const SEEK_SET: u64 = 0;
@@ -306,12 +352,18 @@ namespace Fs::Files {
   }
 
   /// Drops one reference of `file`, with the VFS lock held, and frees it at
-  /// 0.
+  /// 0. Freeing a pipe end closes that end of the pipe, which wakes the
+  /// other side and frees the pipe with its last end.
   function dropLocked(file: *mut Fs::OpenFile): void {
     (*file).references -= 1;
 
     if ((*file).references == 0) {
       unlinkLive(file);
+
+      if ((*file).kind == PIPE_READ || (*file).kind == PIPE_WRITE) {
+        Fs::Pipes::closeEnd((*file).pipe, (*file).kind == PIPE_WRITE);
+      }
+
       Mm::Heap::free(file as *mut u8);
     }
   }
@@ -512,6 +564,12 @@ namespace Fs::Files {
       return Fs::Vfs::OK;
     }
 
+    if ((*file).kind == PIPE_READ) {
+      // The borrow keeps `file` and its pipe alive while this sleeps, and
+      // the VFS lock is not held.
+      return pipeStatus(Fs::Pipes::read((*file).pipe, buffer, count, ((*file).flags & NONBLOCK) != 0, done));
+    }
+
     if ((*file).kind != NODE) {
       return BAD_DESCRIPTOR;
     }
@@ -559,6 +617,10 @@ namespace Fs::Files {
       return Fs::Vfs::OK;
     }
 
+    if ((*file).kind == PIPE_WRITE) {
+      return pipeStatus(Fs::Pipes::write((*file).pipe, source, count, ((*file).flags & NONBLOCK) != 0, done));
+    }
+
     if ((*file).kind != NODE) {
       return BAD_DESCRIPTOR;
     }
@@ -579,6 +641,180 @@ namespace Fs::Files {
     Fs::Vfs::unlock();
 
     return status;
+  }
+
+  /// The status of this module for an `Fs::Pipes` result.
+  function pipeStatus(result: u64): u64 {
+    return match (result) {
+      Fs::Pipes::OK -> Fs::Vfs::OK,
+      Fs::Pipes::WOULD_BLOCK -> WOULD_BLOCK,
+      Fs::Pipes::BROKEN -> BROKEN_PIPE,
+      _ -> INTERRUPTED,
+    };
+  }
+
+  /// Makes a pipe and points the two lowest free descriptors of `table` at
+  /// its ends: the read end, written to `reader`, then the write end,
+  /// written to `writer`. With `nonblocking` both ends are `NONBLOCK`.
+  /// Returns `BAD_DESCRIPTOR` for a `table` that is not a process slot,
+  /// `TOO_MANY_OPEN` and `NO_MEMORY`, with nothing left open.
+  function openPipe(table: u64, nonblocking: boolean, reader: *mut u64, writer: *mut u64): u64 {
+    Fs::Vfs::lock();
+
+    let result: u64 = openPipeLocked(table, nonblocking, reader, writer);
+
+    Fs::Vfs::unlock();
+
+    return result;
+  }
+
+  /// The body of `openPipe`, with the VFS lock held.
+  function openPipeLocked(table: u64, nonblocking: boolean, reader: *mut u64, writer: *mut u64): u64 {
+    if (table >= MAX_TABLES) {
+      return BAD_DESCRIPTOR;
+    }
+
+    let pipe: *mut Fs::Pipe = Fs::Pipes::create();
+
+    if (pipe == null) {
+      return Fs::Vfs::NO_MEMORY;
+    }
+
+    let extra: u64 = nonblocking ? NONBLOCK : 0;
+    let readEnd: *mut Fs::OpenFile = newOpenFile(PIPE_READ, null, READ | extra);
+
+    if (readEnd == null) {
+      Fs::Pipes::closeEnd(pipe, false);
+      Fs::Pipes::closeEnd(pipe, true);
+      return Fs::Vfs::NO_MEMORY;
+    }
+
+    (*readEnd).pipe = pipe;
+
+    let writeEnd: *mut Fs::OpenFile = newOpenFile(PIPE_WRITE, null, WRITE | extra);
+
+    if (writeEnd == null) {
+      dropLocked(readEnd);
+      Fs::Pipes::closeEnd(pipe, true);
+      return Fs::Vfs::NO_MEMORY;
+    }
+
+    (*writeEnd).pipe = pipe;
+
+    let first: u64 = reserveDescriptor(table);
+
+    if (first == MAX_DESCRIPTORS || first == NO_ROOM) {
+      dropLocked(readEnd);
+      dropLocked(writeEnd);
+      return first == NO_ROOM ? Fs::Vfs::NO_MEMORY : TOO_MANY_OPEN;
+    }
+
+    setEntry(table, first, readEnd);
+
+    let second: u64 = reserveDescriptor(table);
+
+    if (second == MAX_DESCRIPTORS || second == NO_ROOM) {
+      *entryPointer(table, first) = 0;
+      dropLocked(readEnd);
+      dropLocked(writeEnd);
+      return second == NO_ROOM ? Fs::Vfs::NO_MEMORY : TOO_MANY_OPEN;
+    }
+
+    setEntry(table, second, writeEnd);
+    *reader = first;
+    *writer = second;
+
+    return Fs::Vfs::OK;
+  }
+
+  /// Points the lowest free descriptor of `table` at the open file of
+  /// `descriptor`, sharing its offset and flags, and writes it to `copy`.
+  /// Returns `BAD_DESCRIPTOR`, `TOO_MANY_OPEN` and `NO_MEMORY`.
+  function duplicate(table: u64, descriptor: u64, copy: *mut u64): u64 {
+    Fs::Vfs::lock();
+
+    let result: u64 = duplicateLocked(table, descriptor, copy);
+
+    Fs::Vfs::unlock();
+
+    return result;
+  }
+
+  /// The body of `duplicate`, with the VFS lock held.
+  function duplicateLocked(table: u64, descriptor: u64, copy: *mut u64): u64 {
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
+
+    if (file == null) {
+      return BAD_DESCRIPTOR;
+    }
+
+    let free: u64 = reserveDescriptor(table);
+
+    if (free == MAX_DESCRIPTORS) {
+      return TOO_MANY_OPEN;
+    }
+
+    if (free == NO_ROOM) {
+      return Fs::Vfs::NO_MEMORY;
+    }
+
+    (*file).references += 1;
+    setEntry(table, free, file);
+    *copy = free;
+
+    return Fs::Vfs::OK;
+  }
+
+  /// Points `target` of `table` at the open file of `descriptor`, sharing
+  /// its offset and flags; an open `target` is closed first, in the same
+  /// step. `target == descriptor` changes nothing. The table grows when
+  /// `target` is past its end. Returns `BAD_DESCRIPTOR` for a `descriptor`
+  /// that is not open or a `target` of `MAX_DESCRIPTORS` or more, and
+  /// `NO_MEMORY`.
+  function duplicateTo(table: u64, descriptor: u64, target: u64): u64 {
+    Fs::Vfs::lock();
+
+    let result: u64 = duplicateToLocked(table, descriptor, target);
+
+    Fs::Vfs::unlock();
+
+    return result;
+  }
+
+  /// The body of `duplicateTo`, with the VFS lock held.
+  function duplicateToLocked(table: u64, descriptor: u64, target: u64): u64 {
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
+
+    if (file == null || target >= MAX_DESCRIPTORS) {
+      return BAD_DESCRIPTOR;
+    }
+
+    if (target == descriptor) {
+      return Fs::Vfs::OK;
+    }
+
+    let mut capacity: u64 = *capacityPointer(table);
+
+    if (capacity <= target) {
+      while (capacity <= target) {
+        capacity = capacity * 2;
+      }
+
+      if (!grow(table, capacity)) {
+        return Fs::Vfs::NO_MEMORY;
+      }
+    }
+
+    let previous: *mut Fs::OpenFile = getLocked(table, target);
+
+    (*file).references += 1;
+    setEntry(table, target, file);
+
+    if (previous != null) {
+      dropLocked(previous);
+    }
+
+    return Fs::Vfs::OK;
   }
 
   /// Moves the offset of `descriptor` to `offset` (a signed value in two's
@@ -821,6 +1057,7 @@ namespace Fs::Files {
     (*file).offset = 0;
     (*file).flags = flags;
     (*file).references = 1;
+    (*file).pipe = null;
     (*file).next = @pointerFromInteger<*mut Fs::OpenFile>(FilesState::live);
     FilesState::live = @integerFromPointer(file);
     @writeVolatile<u64>(&mut FilesState::liveCount as *mut u64, FilesState::liveCount + 1);

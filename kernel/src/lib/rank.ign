@@ -16,6 +16,7 @@
 //! ```text
 //!   spinlocks
 //!   mutex guard (20) ──► run queue (60)              waking a waiter
+//!   pipe (50) ──► run queue (60)                     waking a pipe waiter
 //!   heap (70) ──► page tables (75) ──► frames (80)   the heap grows
 //!   anything ──► console (90) ──► serial (91)        printing
 //!
@@ -36,6 +37,14 @@ namespace Lib::Rank {
 
   /// The spinlock of a subsystem's wait queue.
   const WAIT_QUEUE: u64 = 30;
+
+  /// The lock of one pipe (`Fs::Pipes`). Its holder copies between the
+  /// ring and a kernel buffer, reads the process's kill flag and wakes
+  /// waiting threads, which takes the run queue, so it ranks below
+  /// `RUN_QUEUE`. It never allocates or frees under it, so it needs no
+  /// place against the heap, and no other spinlock is held when it is
+  /// taken. It is taken with the VFS mutex held, which mutexes allow.
+  const PIPE: u64 = 50;
 
   /// The scheduler's run queue and thread states.
   const RUN_QUEUE: u64 = 60;

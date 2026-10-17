@@ -224,6 +224,11 @@ namespace Proc::Process {
   /// The exit status of a killed process: 128 + 9, as a shell shows SIGKILL.
   const KILLED: u64 = 137;
 
+  /// The status of a process that wrote to a pipe with no read end: 128 +
+  /// SIGPIPE (13). IgniOS has no signal handlers, so this is what SIGPIPE's
+  /// default disposition does on Linux.
+  const BROKEN_PIPE: u64 = 141;
+
   /// `kill` worked.
   const KILL_OK: u64 = 0;
 
@@ -959,6 +964,13 @@ namespace Proc::Process {
     let slot: u64 = currentSlot();
 
     return slot != NO_PROCESS && (*slotPointer(slot)).killPending;
+  }
+
+  /// `killRequested` by its symbol, for `Fs::Pipes`, which sits below this
+  /// module and checks it before each pipe wait.
+  @externName("ignis_process_kill_requested")
+  function killRequestedHook(): boolean {
+    return killRequested();
   }
 
   /// Ends the calling thread when its process is ending; the status was

@@ -26,6 +26,13 @@
 //! | `console-kill` | the same, ending with `kill(getpid(), SIGKILL)`      | 137 |
 //! | `exit-first` | the first thread ends with `exit(3)` while a sibling runs; the sibling ends later with `exit(9)`, the last thread | 9 |
 //! | `exit-last`  | a sibling ends with `exit(5)`; the first thread ends later with `exit(6)`, the last thread | 6 |
+//! | `pipe-exit-group` | a thread reads an empty pipe and another writes to a full one, both for ever; the first thread sleeps 100 ms and calls `exit_group(8)` | 8 |
+//! | `sigpipe`    | closes the only read end of a pipe and writes to it      | 141 |
+//! | `sigpipe-blocked` | a thread writes to a full pipe and waits; the first thread closes the only read end 100 ms later | 141 |
+//!
+//! 141 is 128 + SIGPIPE: IgniOS has no signal handlers, so a write to a
+//! pipe with no reader ends the process as SIGPIPE's default disposition
+//! does.
 //!
 //! The console modes need nobody typing: both readers wait for a line until
 //! the process ends, and each must wake (C4 D17).
@@ -64,6 +71,8 @@
 //! | 87     | `FUTEX_WAKE` with `val` -1 wakes the other one (C4 D19)              |
 //! | 90     | threads started until `clone` fails: the failure is `-EAGAIN`, after at least one thread and before `EAGAIN_LIMIT` |
 //! | 91     | once they are joined, a thread starts again                          |
+//! | 100    | a thread blocked reading an empty pipe wakes with the 2 bytes a sibling writes 100 ms later |
+//! | 101    | a thread blocked reading an empty pipe wakes with 0 when the only write end is closed, within 2 s |
 
 import Args from "std::args";
 import Io from "std::io";
@@ -221,6 +230,21 @@ record State {
 
   /// Set by the marked thread once it stored the three.
   static mut markRan: u64;
+
+  /// The two descriptors of a pipe of the pipe checks and modes.
+  static mut ends: i32[2];
+
+  /// A second pipe, the full one of `pipe-exit-group`.
+  static mut fullEnds: i32[2];
+
+  /// What the pipe reader got, plus 1; 0 while it waits.
+  static mut pipeGot: u64;
+
+  /// The bytes the pipe reader read.
+  static mut pipeBytes: u8[16];
+
+  /// What a full pipe is filled with.
+  static mut filler: u8[4096];
 }
 
 /// Exits with `status` unless `got` equals `wanted`, after printing both.
@@ -776,6 +800,96 @@ function checkEagain(): void {
   expect(Thread::join(again), 0, 91);
 }
 
+/// Bytes a pipe holds.
+const PIPE_CAPACITY: u64 = 4096;
+
+/// The descriptor at `index` of the pipe pair at `pair`.
+function endOf(pair: *mut i32, index: u64): u64 {
+  return *(pair + index) as u64;
+}
+
+/// Makes a pipe into `pair`, or exits with `status`.
+function makePipe(pair: *mut i32, status: u64): void {
+  expect(Sys::pipe2(pair, 0), 0, status);
+}
+
+/// Reads up to 16 bytes from the pipe read end `argument` once and stores
+/// the result plus 1 in `State::pipeGot`.
+function pipeReader(argument: u64): u64 {
+  store(&mut State::stage as *mut u64, 1);
+
+  let got: i64 = Sys::read(argument, &mut State::pipeBytes as *mut u8, 16);
+
+  store(&mut State::pipeGot as *mut u64, (got + 1) as u64);
+
+  return 0;
+}
+
+/// Writes to the pipe write end `argument` for ever: a full pipe blocks it.
+function pipeFiller(argument: u64): u64 {
+  while (true) {
+    Sys::write(argument, &State::filler as *u8, PIPE_CAPACITY);
+  }
+
+  return 1;
+}
+
+/// Waits up to `MODE_WAITS` ticks for `State::pipeGot` and returns it.
+function awaitPipeReader(): u64 {
+  let mut waits: u64 = 0;
+
+  while (load(&mut State::pipeGot as *mut u64) == 0 && waits < MODE_WAITS) {
+    tick();
+    waits += 1;
+  }
+
+  return load(&mut State::pipeGot as *mut u64);
+}
+
+/// A reader blocked on an empty pipe wakes for a sibling's write and for
+/// the close of the last write end.
+function checkPipeWake(): void {
+  let pair: *mut i32 = &mut State::ends as *mut i32;
+
+  makePipe(pair, 100);
+  store(&mut State::stage as *mut u64, 0);
+  store(&mut State::pipeGot as *mut u64, 0);
+
+  let reader: u64 = start(Thread::Asm::ignis_thread_function_address(pipeReader), endOf(pair, 0));
+
+  while (load(&mut State::stage as *mut u64) != 1) {
+    Sys::yield();
+  }
+
+  Sys::sleep(0, 100000000);
+  require(load(&mut State::pipeGot as *mut u64) == 0, 100);
+  expect(Sys::write(endOf(pair, 1), "hi" as *u8, 2), 2, 100);
+  expect(awaitPipeReader() as i64, 3, 100);
+  require(*(&mut State::pipeBytes as *mut u8) == 0x68, 100);
+  expect(Thread::join(reader), 0, 100);
+
+  store(&mut State::stage as *mut u64, 0);
+  store(&mut State::pipeGot as *mut u64, 0);
+
+  let second: u64 = start(Thread::Asm::ignis_thread_function_address(pipeReader), endOf(pair, 0));
+
+  while (load(&mut State::stage as *mut u64) != 1) {
+    Sys::yield();
+  }
+
+  Sys::sleep(0, 100000000);
+  expect(Sys::close(endOf(pair, 1)), 0, 101);
+  expect(awaitPipeReader() as i64, 1, 101);
+  expect(Thread::join(second), 0, 101);
+  Sys::close(endOf(pair, 0));
+}
+
+/// Fills the pipe whose write end is `descriptor` with `PIPE_CAPACITY`
+/// bytes, or exits with 10.
+function fillPipe(descriptor: u64): void {
+  expect(Sys::write(descriptor, &State::filler as *u8, PIPE_CAPACITY), PIPE_CAPACITY as i64, 10);
+}
+
 /// A reader of the console modes: reads descriptor 0 until the process
 /// ends.
 function consoleWorker(argument: u64): u64 {
@@ -886,6 +1000,31 @@ function misbehave(mode: *u8): u64 {
     start(Thread::Asm::ignis_thread_function_address(exitLaterWorker), 0x50000);
     Sys::sleep(0, 100000000);
     Sys::exitThread(6);
+  } else if (modeIs(mode, "pipe-exit-group")) {
+    let pair: *mut i32 = &mut State::ends as *mut i32;
+    let full: *mut i32 = &mut State::fullEnds as *mut i32;
+
+    makePipe(pair, 10);
+    makePipe(full, 10);
+    fillPipe(endOf(full, 1));
+    start(Thread::Asm::ignis_thread_function_address(pipeReader), endOf(pair, 0));
+    start(Thread::Asm::ignis_thread_function_address(pipeFiller), endOf(full, 1));
+    Sys::sleep(0, 100000000);
+    Sys::exit(8);
+  } else if (modeIs(mode, "sigpipe")) {
+    let pair: *mut i32 = &mut State::ends as *mut i32;
+
+    makePipe(pair, 10);
+    Sys::close(endOf(pair, 0));
+    Sys::write(endOf(pair, 1), "x" as *u8, 1);
+  } else if (modeIs(mode, "sigpipe-blocked")) {
+    let pair: *mut i32 = &mut State::ends as *mut i32;
+
+    makePipe(pair, 10);
+    fillPipe(endOf(pair, 1));
+    start(Thread::Asm::ignis_thread_function_address(pipeFiller), endOf(pair, 1));
+    Sys::sleep(0, 100000000);
+    Sys::close(endOf(pair, 0));
   } else {
     Io::print("threadtest: unknown mode\n");
     return 2;
@@ -926,6 +1065,7 @@ function main(count: u64, values: *u64): u64 {
   checkUnmap();
   checkCloneFlags();
   checkFutex();
+  checkPipeWake();
 
   Io::print("threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected\n");
 

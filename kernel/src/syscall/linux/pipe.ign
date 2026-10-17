@@ -1,0 +1,101 @@
+//!
+//! # Linux Pipe and Descriptor Calls
+//!
+//! `pipe`, `pipe2`, `dup`, `dup2` and `dup3`, on top of `Fs::Files`.
+//!
+//! ## Overview
+//!
+//! | Call                      | Result                                              |
+//! |---------------------------|-----------------------------------------------------|
+//! | `pipe(fds)`               | `pipe2(fds, 0)`                                     |
+//! | `pipe2(fds, flags)`       | 0; `fds[0]` the read end, `fds[1]` the write end, two `int`s |
+//! | `dup(old)`                | the lowest free descriptor, sharing the open file   |
+//! | `dup2(old, new)`          | `new`, closed first when open; `old == new` returns `new` when `old` is open |
+//! | `dup3(old, new, flags)`   | `dup2`, but `old == new` is `-EINVAL`               |
+//!
+//! A duplicate shares the open file: its offset and its flags.
+//!
+//! | Error     | When                                                          |
+//! |-----------|---------------------------------------------------------------|
+//! | `EINVAL`  | `pipe2` flags other than `O_CLOEXEC` and `O_NONBLOCK`; `dup3` flags other than `O_CLOEXEC`, or `old == new` |
+//! | `EFAULT`  | `fds` is not 8 writable bytes; no descriptor is left open     |
+//! | `EBADF`   | `old` is not open; `new` is 256 or more                       |
+//! | `EMFILE`  | no free descriptor                                            |
+//! | `ENOMEM`  | the heap is full                                              |
+//!
+//! `O_NONBLOCK` makes both ends non-blocking (`Fs::Files::NONBLOCK`): a
+//! read with no data and a write with no room are `-EAGAIN`. `O_CLOEXEC` is
+//! accepted and does nothing: IgniOS has no `exec`.
+
+import Fs from "@fs";
+import Proc from "@proc";
+import _ from "./errno";
+
+/// The pipe and duplicate handlers.
+namespace Syscall::Linux {
+  /// `pipe2`, `dup3`: no effect, there is no `exec`.
+  const O_CLOEXEC: u64 = 0x80000;
+
+  /// `pipe2`: both ends are non-blocking.
+  const O_NONBLOCK: u64 = 0x800;
+
+  /// `pipe2(fds, flags)`; `pipe(fds)` passes 0.
+  function pipe2(address: u64, flags: u64): u64 {
+    if ((flags & ~(O_CLOEXEC | O_NONBLOCK)) != 0) {
+      return Linux::failure(Linux::EINVAL);
+    }
+
+    let root: u64 = Proc::Process::currentRoot();
+    let table: u64 = Proc::Process::currentSlot();
+
+    if (!Proc::User::isAccessible(root, address, 8, true)) {
+      return Linux::failure(Linux::EFAULT);
+    }
+
+    let mut reader: u64 = 0;
+    let mut writer: u64 = 0;
+    let status: u64 = Fs::Files::openPipe(table, (flags & O_NONBLOCK) != 0, &mut reader as *mut u64, &mut writer as *mut u64);
+
+    if (status != Fs::Vfs::OK) {
+      return Linux::failureFor(status);
+    }
+
+    let mut pair: u32[2];
+
+    *(&mut pair as *mut u32) = reader as u32;
+    *((&mut pair as *mut u32) + 1) = writer as u32;
+
+    // A sibling may unmap the array after the check.
+    if (!Proc::User::copyToUser(root, address, &pair as *u8, 8)) {
+      Fs::Files::close(table, reader);
+      Fs::Files::close(table, writer);
+      return Linux::failure(Linux::EFAULT);
+    }
+
+    return 0;
+  }
+
+  /// `dup(old)`.
+  function dup(old: u64): u64 {
+    let mut copy: u64 = 0;
+    let status: u64 = Fs::Files::duplicate(Proc::Process::currentSlot(), old, &mut copy as *mut u64);
+
+    return status == Fs::Vfs::OK ? copy : Linux::failureFor(status);
+  }
+
+  /// `dup2(old, new)`.
+  function dup2(old: u64, target: u64): u64 {
+    let status: u64 = Fs::Files::duplicateTo(Proc::Process::currentSlot(), old, target);
+
+    return status == Fs::Vfs::OK ? target : Linux::failureFor(status);
+  }
+
+  /// `dup3(old, new, flags)`.
+  function dup3(old: u64, target: u64, flags: u64): u64 {
+    if ((flags & ~O_CLOEXEC) != 0 || old == target) {
+      return Linux::failure(Linux::EINVAL);
+    }
+
+    return dup2(old, target);
+  }
+}

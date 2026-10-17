@@ -27,6 +27,15 @@
 //! The staging buffer of `read` and `write` is the COPY part of the calling
 //! thread's scratch area (`Syscall::Scratch`), so a call preempted or
 //! blocked halfway keeps it while other threads run their own calls.
+//!
+//! A pipe end moves `PIPE_CHUNK` bytes at a time instead, staged in the
+//! PATH part (a read or write copies no path): a write of at most 4096
+//! bytes reaches the pipe in one piece, which is what makes it atomic, and
+//! a read takes what is buffered once and returns, since a second look
+//! would wait. A write to a pipe with no read end ends the process with
+//! `Proc::Process::BROKEN_PIPE` (141, SIGPIPE's default disposition: IgniOS
+//! has no signal handlers) once the borrow is given back; the call does
+//! not return.
 
 import Fs from "@fs";
 import Mm from "@mm";
@@ -85,6 +94,10 @@ namespace Syscall::Core {
   /// Bytes of the COPY part of the scratch area.
   const COPY_BUFFER_SIZE: u64 = 512;
 
+  /// Bytes a pipe end moves per step: `Fs::Pipes::CAPACITY`, staged in the
+  /// PATH part of the scratch area, which is as large.
+  const PIPE_CHUNK: u64 = 4096;
+
   /// Reads up to `count` bytes from `descriptor` of the running process into
   /// the user buffer at `buffer` and writes the number read to `done`: 0 at
   /// the end of a file. Returns `Fs::Files::BAD_DESCRIPTOR`, `BAD_ADDRESS`
@@ -113,10 +126,32 @@ namespace Syscall::Core {
     return status;
   }
 
+  /// True when `file` is an end of a pipe.
+  function isPipe(file: *mut Fs::OpenFile): boolean {
+    return (*file).kind == Fs::Files::PIPE_READ || (*file).kind == Fs::Files::PIPE_WRITE;
+  }
+
+  /// The staging buffer for `file`: the PATH part for a pipe end, the COPY
+  /// part otherwise.
+  function stagingFor(file: *mut Fs::OpenFile): *mut u8 {
+    if (PIPE_CHUNK > Syscall::Scratch::STAT - Syscall::Scratch::PATH) {
+      @panic("syscall: the pipe chunk does not fit the PATH part of the scratch area");
+    }
+
+    return Syscall::Scratch::at(isPipe(file) ? Syscall::Scratch::PATH : Syscall::Scratch::COPY);
+  }
+
+  /// The bytes of one step through `file`.
+  function chunkFor(file: *mut Fs::OpenFile): u64 {
+    return isPipe(file) ? PIPE_CHUNK : COPY_BUFFER_SIZE;
+  }
+
   /// The body of `read`, through the borrowed open file `file`.
   function readThrough(file: *mut Fs::OpenFile, table: u64, buffer: u64, total: u64, done: *mut u64): u64 {
     let root: u64 = Proc::Process::currentRoot();
-    let chunk: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::COPY);
+    let chunk: *mut u8 = stagingFor(file);
+    let size: u64 = chunkFor(file);
+    let pipe: boolean = isPipe(file);
 
     if (!Proc::User::isAccessible(root, buffer, total, true)) {
       return BAD_ADDRESS;
@@ -125,7 +160,7 @@ namespace Syscall::Core {
     let mut moved: u64 = 0;
 
     while (moved < total) {
-      let wanted: u64 = total - moved < COPY_BUFFER_SIZE ? total - moved : COPY_BUFFER_SIZE;
+      let wanted: u64 = total - moved < size ? total - moved : size;
       let mut got: u64 = 0;
       let status: u64 = Fs::Files::readFrom(file, table, chunk, wanted, &mut got as *mut u64);
 
@@ -140,7 +175,8 @@ namespace Syscall::Core {
 
       moved += got;
 
-      if (got < wanted) {
+      // A pipe read returns what was there: another step would wait.
+      if (got < wanted || pipe) {
         break;
       }
     }
@@ -172,13 +208,18 @@ namespace Syscall::Core {
 
     Fs::Files::release(file);
 
+    if (status == Fs::Files::BROKEN_PIPE) {
+      Proc::Process::killCurrent(Proc::Process::BROKEN_PIPE);
+    }
+
     return status;
   }
 
   /// The body of `write`, through the borrowed open file `file`.
   function writeThrough(file: *mut Fs::OpenFile, buffer: u64, total: u64, done: *mut u64): u64 {
     let root: u64 = Proc::Process::currentRoot();
-    let chunk: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::COPY);
+    let chunk: *mut u8 = stagingFor(file);
+    let size: u64 = chunkFor(file);
 
     if (!Proc::User::isAccessible(root, buffer, total, false)) {
       return BAD_ADDRESS;
@@ -187,7 +228,7 @@ namespace Syscall::Core {
     let mut moved: u64 = 0;
 
     while (moved < total) {
-      let piece: u64 = total - moved < COPY_BUFFER_SIZE ? total - moved : COPY_BUFFER_SIZE;
+      let piece: u64 = total - moved < size ? total - moved : size;
       let mut written: u64 = 0;
 
       if (!Proc::User::copyFromUser(root, chunk, buffer + moved, piece)) {

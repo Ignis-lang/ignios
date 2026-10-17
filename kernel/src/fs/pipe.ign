@@ -1,0 +1,404 @@
+//!
+//! # Pipes
+//!
+//! A one-way byte channel between two open files: what the write end takes
+//! the read end gives back, in order.
+//!
+//! ## Overview
+//!
+//! A pipe is a heap object with a ring buffer of `CAPACITY` bytes, its own
+//! spinlock, the number of open files on each end and the threads waiting
+//! on each side (pipes D2). `Fs::Files` makes the two open files
+//! (`PIPE_READ`, `PIPE_WRITE`) and, when the last reference of one goes
+//! (`Fs::Files::dropLocked`, the only place an open file is freed), calls
+//! `closeEnd`. The pipe is freed when both counts reach 0.
+//!
+//! ```text
+//!   OpenFile { PIPE_WRITE } ──┐             ┌── OpenFile { PIPE_READ }
+//!                             ▼             ▼
+//!            Pipe { lock, data[4096], head, used, readers 1, writers 1,
+//!                   waiting readers, waiting writers }
+//! ```
+//!
+//! | Call     | Pipe state                     | Result                         |
+//! |----------|--------------------------------|--------------------------------|
+//! | `read`   | bytes buffered                 | at most the request, at once   |
+//! | `read`   | empty, a write end open        | waits; `WOULD_BLOCK` non-blocking |
+//! | `read`   | empty, no write end            | 0 bytes, the end of the file   |
+//! | `write`  | no read end                    | `BROKEN`, nothing written      |
+//! | `write`  | room for the piece             | copied whole                   |
+//! | `write`  | not enough room                | waits; `WOULD_BLOCK` non-blocking |
+//!
+//! A write of at most `CAPACITY` bytes is atomic: it waits until the whole
+//! of it fits and goes in at once, so writers never interleave inside it
+//! (`PIPE_BUF`). A longer write goes in pieces of `CAPACITY` bytes, each
+//! atomic, and may interleave with other writers between pieces. A
+//! non-blocking write that has put pieces in returns what it wrote.
+//!
+//! ## Waiting
+//!
+//! The futex model (pipes D3): a waiter records its scheduler slot in the
+//! side's mask under the pipe lock, checks its condition and whether its
+//! process is being killed, drops the lock and parks
+//! (`Sched::Scheduler::park`). The other side, under the lock, clears the
+//! mask and wakes every recorded thread. A wake between the unlock and the
+//! park leaves a token, so the park returns at once; the waiter takes the
+//! lock again and looks. A kill sets `killPending` and then interrupts the
+//! parked thread, so the waiter sees it on its next look and returns
+//! `INTERRUPTED`; the system call ends the thread at its `checkKill`.
+//!
+//! A waiter's slot stays in a mask until a waker clears it or the waiter
+//! leaves, which clears its own bit under the lock: a waker never wakes a
+//! slot that a thread no longer waiting holds.
+//!
+//! ## Lock
+//!
+//! The pipe lock is a spinlock of rank `Lib::Rank::PIPE` (50). Under it the
+//! code copies between the ring and a kernel buffer, which cannot fault,
+//! reads the process's kill flag and wakes threads, which takes the run
+//! queue (60). Nothing is allocated or freed under it. It is taken with the
+//! VFS mutex held (`closeEnd` from `dropLocked`) and without; a mutex is
+//! never taken under it.
+//!
+//! The kill check is `Proc::Process::killRequested`, by its symbol: `Fs`
+//! sits below `Proc`.
+
+import Arch from "@arch";
+import Lib from "@lib";
+import Mm from "@mm";
+import Sched from "@sched";
+
+/// `Proc::Process::killRequested`, by its symbol: `Proc` imports `Fs`.
+extern PipeKillHook {
+  /// True when the running process is being ended.
+  function ignis_process_kill_requested(): boolean;
+}
+
+namespace Fs {
+  /// A pipe: the ring buffer and the two ends' counts.
+  @cLayout
+  record Pipe {
+    /// Guards every field below. Rank `Lib::Rank::PIPE`.
+    public lock: Arch::SpinLock;
+
+    /// `Fs::Pipes::CAPACITY` bytes on the heap.
+    public data: *mut u8;
+
+    /// The index in `data` of the oldest byte buffered.
+    public head: u64;
+
+    /// The bytes buffered.
+    public used: u64;
+
+    /// Open files on the read end.
+    public readers: u64;
+
+    /// Open files on the write end.
+    public writers: u64;
+
+    /// Scheduler slots waiting to read: bit `s` of the low word for slot
+    /// `s` below 64, of the high word for `s - 64`.
+    public readWaitLow: u64;
+    public readWaitHigh: u64;
+
+    /// Scheduler slots waiting to write, the same way.
+    public writeWaitLow: u64;
+    public writeWaitHigh: u64;
+
+    /// A number unique to the pipe, its inode number in `fstat`.
+    public id: u64;
+  }
+}
+
+/// The pipes' counters, changed under the VFS lock.
+record PipeState {
+  /// The id the next pipe gets.
+  static mut nextId: u64 = 1;
+
+  /// The pipes alive.
+  static mut liveCount: u64 = 0;
+}
+
+/// The pipe API.
+namespace Fs::Pipes {
+  /// Bytes a pipe holds, and the largest atomic write (`PIPE_BUF`).
+  const CAPACITY: u64 = 4096;
+
+  /// `read` and `write` results.
+  const OK: u64 = 0;
+
+  /// A non-blocking end would have waited.
+  const WOULD_BLOCK: u64 = 1;
+
+  /// A write with no read end left.
+  const BROKEN: u64 = 2;
+
+  /// The process is being ended.
+  const INTERRUPTED: u64 = 3;
+
+  /// The permission bits a pipe end reports: rw-------.
+  const MODE: u64 = 0x180;
+
+  /// A new pipe with one read end and one write end, or null when the heap
+  /// is full. The VFS lock is held: it guards the counters of `PipeState`.
+  function create(): *mut Fs::Pipe {
+    let pipe: *mut Fs::Pipe = Mm::Heap::allocate(@sizeOf<Fs::Pipe>(), 16) as *mut Fs::Pipe;
+
+    if (pipe == null) {
+      return null;
+    }
+
+    let data: *mut u8 = Mm::Heap::allocate(CAPACITY, 16);
+
+    if (data == null) {
+      Mm::Heap::free(pipe as *mut u8);
+      return null;
+    }
+
+    Lib::Mem::fill(pipe as *mut u8, 0, @sizeOf<Fs::Pipe>());
+    Arch::Spin::initialize(&mut (*pipe).lock as *mut Arch::SpinLock, Lib::Rank::PIPE);
+    (*pipe).data = data;
+    (*pipe).readers = 1;
+    (*pipe).writers = 1;
+    (*pipe).id = PipeState::nextId;
+    PipeState::nextId += 1;
+    @writeVolatile<u64>(&mut PipeState::liveCount as *mut u64, PipeState::liveCount + 1);
+
+    return pipe;
+  }
+
+  /// Reads up to `count` bytes into the kernel buffer `buffer` and writes
+  /// the number read to `done`: what is buffered, at most `count`, once
+  /// anything is; 0 when the pipe is empty and no write end is open. Waits
+  /// while it is empty and a write end is open, unless `nonblocking`.
+  /// Returns `OK`, `WOULD_BLOCK` or `INTERRUPTED`.
+  function read(pipe: *mut Fs::Pipe, buffer: *mut u8, count: u64, nonblocking: boolean, done: *mut u64): u64 {
+    let lock: *mut Arch::SpinLock = &mut (*pipe).lock as *mut Arch::SpinLock;
+    let slot: u64 = Sched::Scheduler::currentSlot();
+
+    *done = 0;
+
+    if (count == 0) {
+      return OK;
+    }
+
+    while (true) {
+      Arch::Spin::lock(lock);
+
+      if ((*pipe).used > 0) {
+        let taken: u64 = count < (*pipe).used ? count : (*pipe).used;
+
+        takeBytes(pipe, buffer, taken);
+        forget(&mut (*pipe).readWaitLow as *mut u64, slot);
+        wakeAll(&mut (*pipe).writeWaitLow as *mut u64);
+        Arch::Spin::unlock(lock);
+        *done = taken;
+        return OK;
+      }
+
+      if ((*pipe).writers == 0) {
+        forget(&mut (*pipe).readWaitLow as *mut u64, slot);
+        Arch::Spin::unlock(lock);
+        return OK;
+      }
+
+      if (nonblocking) {
+        Arch::Spin::unlock(lock);
+        return WOULD_BLOCK;
+      }
+
+      if (PipeKillHook::ignis_process_kill_requested()) {
+        forget(&mut (*pipe).readWaitLow as *mut u64, slot);
+        Arch::Spin::unlock(lock);
+        return INTERRUPTED;
+      }
+
+      enlist(&mut (*pipe).readWaitLow as *mut u64, slot);
+      Arch::Spin::unlock(lock);
+      Sched::Scheduler::park();
+    }
+
+    return OK;
+  }
+
+  /// Writes the `count` bytes of the kernel buffer `source` and writes the
+  /// number written to `done`. Pieces of at most `CAPACITY` bytes go in
+  /// whole; each waits for room unless `nonblocking`. Returns `OK` (also
+  /// for a non-blocking write cut short after a piece), `WOULD_BLOCK` when
+  /// nothing went in, `BROKEN` when no read end is open, and `INTERRUPTED`.
+  function write(pipe: *mut Fs::Pipe, source: *u8, count: u64, nonblocking: boolean, done: *mut u64): u64 {
+    let lock: *mut Arch::SpinLock = &mut (*pipe).lock as *mut Arch::SpinLock;
+    let slot: u64 = Sched::Scheduler::currentSlot();
+    let mut moved: u64 = 0;
+
+    *done = 0;
+
+    while (moved < count) {
+      let piece: u64 = count - moved < CAPACITY ? count - moved : CAPACITY;
+
+      Arch::Spin::lock(lock);
+
+      if ((*pipe).readers == 0) {
+        forget(&mut (*pipe).writeWaitLow as *mut u64, slot);
+        Arch::Spin::unlock(lock);
+        *done = moved;
+        return BROKEN;
+      }
+
+      if (CAPACITY - (*pipe).used >= piece) {
+        putBytes(pipe, source + moved, piece);
+        forget(&mut (*pipe).writeWaitLow as *mut u64, slot);
+        wakeAll(&mut (*pipe).readWaitLow as *mut u64);
+        Arch::Spin::unlock(lock);
+        moved += piece;
+        continue;
+      }
+
+      if (nonblocking) {
+        Arch::Spin::unlock(lock);
+        *done = moved;
+        return moved > 0 ? OK : WOULD_BLOCK;
+      }
+
+      if (PipeKillHook::ignis_process_kill_requested()) {
+        forget(&mut (*pipe).writeWaitLow as *mut u64, slot);
+        Arch::Spin::unlock(lock);
+        *done = moved;
+        return INTERRUPTED;
+      }
+
+      enlist(&mut (*pipe).writeWaitLow as *mut u64, slot);
+      Arch::Spin::unlock(lock);
+      Sched::Scheduler::park();
+    }
+
+    *done = moved;
+
+    return OK;
+  }
+
+  /// Closes one end of `pipe`, the write end when `writer`: wakes the
+  /// threads waiting on the other side, which see the end of the file or
+  /// the broken pipe, and frees the pipe when both ends are closed.
+  /// `Fs::Files::dropLocked` calls it, with the VFS lock held, when an
+  /// end's open file is freed.
+  function closeEnd(pipe: *mut Fs::Pipe, writer: boolean): void {
+    let lock: *mut Arch::SpinLock = &mut (*pipe).lock as *mut Arch::SpinLock;
+
+    Arch::Spin::lock(lock);
+
+    if (writer) {
+      (*pipe).writers -= 1;
+
+      if ((*pipe).writers == 0) {
+        wakeAll(&mut (*pipe).readWaitLow as *mut u64);
+      }
+    } else {
+      (*pipe).readers -= 1;
+
+      if ((*pipe).readers == 0) {
+        wakeAll(&mut (*pipe).writeWaitLow as *mut u64);
+      }
+    }
+
+    let unused: boolean = (*pipe).readers == 0 && (*pipe).writers == 0;
+
+    Arch::Spin::unlock(lock);
+
+    // With both ends closed no open file points here, so nobody can take
+    // the lock again.
+    if (unused) {
+      Mm::Heap::free((*pipe).data);
+      Mm::Heap::free(pipe as *mut u8);
+      @writeVolatile<u64>(&mut PipeState::liveCount as *mut u64, PipeState::liveCount - 1);
+    }
+  }
+
+  /// The bytes buffered in `pipe` now.
+  function buffered(pipe: *mut Fs::Pipe): u64 {
+    let lock: *mut Arch::SpinLock = &mut (*pipe).lock as *mut Arch::SpinLock;
+
+    Arch::Spin::lock(lock);
+
+    let used: u64 = (*pipe).used;
+
+    Arch::Spin::unlock(lock);
+
+    return used;
+  }
+
+  /// The number of pipes alive.
+  function liveCount(): u64 {
+    return @readVolatile<u64>(&mut PipeState::liveCount as *mut u64);
+  }
+
+  /// Moves `count` buffered bytes, oldest first, to `buffer`. The lock is
+  /// held and `count` is at most `used`.
+  function takeBytes(pipe: *mut Fs::Pipe, buffer: *mut u8, count: u64): void {
+    let head: u64 = (*pipe).head;
+    let first: u64 = CAPACITY - head < count ? CAPACITY - head : count;
+
+    Lib::Mem::copy(buffer, ((*pipe).data + head) as *u8, first);
+
+    if (first < count) {
+      Lib::Mem::copy(buffer + first, (*pipe).data as *u8, count - first);
+    }
+
+    (*pipe).head = (head + count) % CAPACITY;
+    (*pipe).used -= count;
+  }
+
+  /// Appends the `count` bytes of `source`. The lock is held and they fit.
+  function putBytes(pipe: *mut Fs::Pipe, source: *u8, count: u64): void {
+    let tail: u64 = ((*pipe).head + (*pipe).used) % CAPACITY;
+    let first: u64 = CAPACITY - tail < count ? CAPACITY - tail : count;
+
+    Lib::Mem::copy((*pipe).data + tail, source, first);
+
+    if (first < count) {
+      Lib::Mem::copy((*pipe).data, source + first, count - first);
+    }
+
+    (*pipe).used += count;
+  }
+
+  /// Sets the bit of `slot` in the two-word mask at `mask`.
+  function enlist(mask: *mut u64, slot: u64): void {
+    let word: *mut u64 = mask + slot / 64;
+
+    *word = *word | (1 << (slot % 64));
+  }
+
+  /// Clears the bit of `slot` in the two-word mask at `mask`.
+  function forget(mask: *mut u64, slot: u64): void {
+    let word: *mut u64 = mask + slot / 64;
+
+    *word = *word & ~(1 << (slot % 64));
+  }
+
+  /// Clears the two-word mask at `mask` and wakes every thread it named.
+  /// The pipe lock is held: a recorded thread cannot leave before it takes
+  /// the lock, so its slot still holds it.
+  function wakeAll(mask: *mut u64): void {
+    let mut index: u64 = 0;
+
+    while (index < 2) {
+      let mut bits: u64 = *(mask + index);
+
+      *(mask + index) = 0;
+
+      let mut bit: u64 = 0;
+
+      while (bits != 0) {
+        if ((bits & 1) != 0) {
+          Sched::Scheduler::wake((*Sched::Thread::slotPointer(index * 64 + bit)).id);
+        }
+
+        bits = bits >> 1;
+        bit += 1;
+      }
+
+      index += 1;
+    }
+  }
+}
