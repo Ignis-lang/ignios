@@ -17,6 +17,7 @@
 //!   spinlocks
 //!   mutex guard (20) ──► run queue (60)              waking a waiter
 //!   pipe (50) ──► run queue (60)                     waking a pipe waiter
+//!   virtio-blk completion (55) ──► run queue (60)     the interrupt wakes the waiter
 //!   anything ──► PCI configuration (95)              one port write and read
 //!   heap (70) ──► page tables (75) ──► frames (80)   the heap grows
 //!   anything ──► console (90) ──► serial (91)        printing
@@ -27,7 +28,7 @@
 //!     launch: table, then the slot's regions (reset, adoptImage)
 //!     a copy to user memory under VFS faults: VFS, then the space
 //!     resolve of a file page without VFS: drop the space, take VFS, retake
-//!   anything ──► virtio-blk disk (50)                one request, polled
+//!   anything ──► virtio-blk disk (50)                one request, submit and wait
 //! ```
 //!
 //! Gaps are left so a new lock fits between two existing ones.
@@ -47,6 +48,13 @@ namespace Lib::Rank {
   /// place against the heap, and no other spinlock is held when it is
   /// taken. It is taken with the VFS mutex held, which mutexes allow.
   const PIPE: u64 = 50;
+
+  /// The completion state of one virtio-blk disk (`Virtio::Block`): the
+  /// waiting thread and the interrupt counters. The interrupt handler takes
+  /// it and wakes the waiter under it, which takes the run queue, so it
+  /// ranks below `RUN_QUEUE`. The waiter takes it with `lockIrq` holding no
+  /// other spinlock (the disk mutex is not a spinlock).
+  const VIRTIO_COMPLETION: u64 = 55;
 
   /// The scheduler's run queue and thread states.
   const RUN_QUEUE: u64 = 60;
@@ -94,8 +102,9 @@ namespace Lib::MutexRank {
   const ADDRESS_SPACE: u64 = 40;
 
   /// The request lock of one virtio-blk disk (`Virtio::Block`), held across
-  /// submit and the polled wait. Ranked above the VFS and address space
-  /// locks so a future block cache may call in with them held; nothing is
-  /// taken under it.
+  /// submit and the wait (asleep on the interrupt, or polled). Ranked above
+  /// the VFS and address space locks so a future block cache may call in
+  /// with them held; no mutex is taken under it, only the disk's
+  /// completion spinlock (`Lib::Rank::VIRTIO_COMPLETION`).
   const VIRTIO_BLOCK: u64 = 50;
 }

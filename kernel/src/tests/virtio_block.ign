@@ -13,10 +13,38 @@
 //! device must answer with IOERR; and checks that the free frame count is
 //! the same at the end. It panics on the first violation. Without a scratch
 //! disk (`make DISK=0`) it says so and passes.
+//!
+//! ## Interrupt Mode
+//!
+//! The boot thread runs with interrupts off; the test turns them on while it
+//! runs, as `Tests::Timer` does, so a completion interrupt is taken when it
+//! comes and not later.
+//!
+//! On q35 the scratch disk must be in interrupt mode. Around the write and
+//! read the test checks that the disk's interrupt count moved by exactly
+//! the 16 requests: one is in flight at a time and the handler reads the ISR
+//! on every interrupt, so each completion raises its own (no coalescing is
+//! possible) and sets ISR bit 0 once. More means the line stayed asserted
+//! (a handler that does not read the ISR storms: about 160000 for 16
+//! requests, slow but not hung). It also checks that at least one interrupt found the waiting thread parked
+//! (`Virtio::Block::parkedWakeCount`), so the waits slept instead of
+//! spinning. QEMU may complete a request before the waiter first checks
+//! `used.idx`, and then that wait does not park: when none of the 16 parked,
+//! the test reads sector 0 again, at most 64 times, until one does, so the
+//! number of parked wakes varies and the line prints it. Last, it checks
+//! that the 16 requests took less than `Virtio::Block::TIMEOUT_TICKS` in all: a
+//! waiter the interrupt did not wake would sleep to its deadline on every
+//! request.
+//!
+//! ```text
+//!   virtio: block interrupt self-test ok, N interrupts for 16 requests, M woke a parked waiter, E extra reads
+//! ```
 
+import Arch from "@arch";
 import Boot from "@boot";
 import Drivers from "@drivers";
 import Mm from "@mm";
+import Time from "@time";
 import Virtio from "@virtio";
 
 namespace Tests::VirtioBlock {
@@ -29,7 +57,11 @@ namespace Tests::VirtioBlock {
   /// Sectors the test writes and reads.
   const TEST_SECTORS: u64 = 64;
 
-  /// Runs the checks. Panics on the first violation.
+  /// Most one-sector reads `readUntilParked` tries.
+  const MAX_EXTRA_READS: u64 = 64;
+
+  /// Runs the checks with interrupts on, and turns them off again (the boot
+  /// thread runs with them off). Panics on the first violation.
   function run(): void {
     let disk: u64 = findScratch();
 
@@ -38,13 +70,41 @@ namespace Tests::VirtioBlock {
       return;
     }
 
+    Arch::Cpu::enableInterrupts();
+
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
 
     if (Virtio::Block::capacity(disk) != SCRATCH_SECTORS) {
       @panic("virtio self-test: the scratch disk is not 2048 sectors");
     }
 
+    if (!Virtio::Block::usesInterrupt(disk)) {
+      @panic("virtio self-test: the scratch disk is not in interrupt mode");
+    }
+
+    let interruptsBefore: u64 = Virtio::Block::interruptCount(disk);
+    let parkedBefore: u64 = Virtio::Block::parkedWakeCount(disk);
+    let ticksBefore: u64 = Time::Timer::ticks();
+
     checkWriteRead(disk);
+
+    if (Time::Timer::ticks() - ticksBefore >= Virtio::Block::TIMEOUT_TICKS) {
+      @panic("virtio self-test: the requests took a timeout's time, the interrupt did not wake the waiter");
+    }
+
+    let interrupts: u64 = Virtio::Block::interruptCount(disk) - interruptsBefore;
+    let requests: u64 = 2 * TEST_SECTORS / Virtio::Block::MAX_SECTORS;
+
+    if (interrupts < requests) {
+      @panic("virtio self-test: fewer interrupts than requests");
+    }
+
+    if (interrupts > requests) {
+      @panic("virtio self-test: more interrupts than requests, the line was not lowered");
+    }
+
+    let parked: u64 = Virtio::Block::parkedWakeCount(disk) - parkedBefore;
+    let extra: u64 = parked == 0 ? readUntilParked(disk, parkedBefore) : 0;
 
     if (Virtio::Block::hasFlush(disk) && Virtio::Block::flush(disk) != Virtio::Block::OK) {
       @panic("virtio self-test: flush failed");
@@ -56,7 +116,53 @@ namespace Tests::VirtioBlock {
       @panic("virtio self-test: frames leaked");
     }
 
+    Arch::Cpu::disableInterrupts();
+
     Drivers::Console::writeLine("virtio: block self-test ok, 64 sectors written and read back");
+
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("virtio: block interrupt self-test ok, ");
+    Drivers::Console::putDecimal(interrupts);
+    Drivers::Console::putText(" interrupts for ");
+    Drivers::Console::putDecimal(requests);
+    Drivers::Console::putText(" requests, ");
+    Drivers::Console::putDecimal(parked);
+    Drivers::Console::putText(" woke a parked waiter, ");
+    Drivers::Console::putDecimal(extra);
+    Drivers::Console::putText(" extra reads");
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
+  }
+
+  /// Reads sector 0 until an interrupt finds the waiter parked, at most
+  /// `MAX_EXTRA_READS` times, and returns how many reads it took. A device
+  /// that completes before the waiter checks never lets it park, so the
+  /// 16 requests alone may not show a sleep.
+  function readUntilParked(disk: u64, parkedBefore: u64): u64 {
+    let buffer: u64 = Mm::Pmm::allocateFrame();
+
+    if (buffer == Mm::Pmm::NO_FRAME) {
+      @panic("virtio self-test: no frames");
+    }
+
+    let mut reads: u64 = 0;
+
+    while (Virtio::Block::parkedWakeCount(disk) == parkedBefore) {
+      if (reads == MAX_EXTRA_READS) {
+        @panic("virtio self-test: no interrupt found the waiting thread asleep");
+      }
+
+      if (Virtio::Block::read(disk, 0, 1, buffer) != Virtio::Block::OK) {
+        @panic("virtio self-test: read failed");
+      }
+
+      reads += 1;
+    }
+
+    Mm::Pmm::freeFrame(buffer);
+
+    return reads;
   }
 
   /// The index of the scratch disk, or `Virtio::Block::count()`.

@@ -20,6 +20,8 @@
 //!   ├─ vector 0x32  reschedule IPI .............. Apic EOI, Sched::Scheduler::onReschedule
 //!   ├─ vector 0x33  shootdown IPI ............... Sched::Shootdown::onInterrupt (CR3 reload,
 //!   │                                             no lock), Apic EOI
+//!   ├─ vector 0x34  virtio-blk (IOAPIC, level) .. Virtio::Block::handleInterrupt (reads every
+//!   │                                             ISR, wakes waiters), Apic EOI
 //!   ├─ vectors 0x20-0x2F (the rest)  8259 ....... acknowledge or absorb a spurious one
 //!   ├─ page fault from ring 3 ................... Proc::User::resolveFault with interrupts
 //!   │                                             on: a missing page or copy on write, retry
@@ -54,6 +56,7 @@ import Fs from "@fs";
 import Proc from "@proc";
 import Sched from "@sched";
 import Time from "@time";
+import Virtio from "@virtio";
 import _ from "./exception";
 
 /// What `Trap::dispatch` saw of RFLAGS.AC and of timer ticks, for
@@ -124,6 +127,14 @@ namespace Trap {
       Drivers::Ps2::handleInterrupt();
       Apic::Lapic::endOfInterrupt();
       Fs::Tty::keysArrived();
+      return;
+    }
+
+    // The ISR reads lower the level-triggered line, so they come before the
+    // end of interrupt; otherwise the interrupt would be raised again at once.
+    if (vector == Virtio::Block::VECTOR) {
+      Virtio::Block::handleInterrupt();
+      Apic::Lapic::endOfInterrupt();
       return;
     }
 

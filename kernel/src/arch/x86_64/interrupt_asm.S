@@ -34,7 +34,7 @@
  *
  * Vectors that get a thunk: 0-31 (exceptions), 32-47 (8259 range, also the
  * IOAPIC keyboard at 33), 48 (APIC timer), 49, 50 and 51 (the stop,
- * reschedule and shootdown IPIs) and 255 (APIC spurious). Intel SDM
+ * reschedule and shootdown IPIs), 52 (virtio-blk, IOAPIC) and 255 (APIC spurious). Intel SDM
  * Vol. 3A, "Interrupt and Exception Handling". */
 
 .intel_syntax noprefix
@@ -75,6 +75,9 @@ ignis_interrupt_thunk_\vector:
     THUNK 49
     THUNK 50
     THUNK 51
+
+/* 52: the virtio-blk completion interrupt (IOAPIC, level-triggered INTx). */
+    THUNK 52
 
 /* The local APIC spurious interrupt vector. */
     THUNK 255
@@ -144,8 +147,8 @@ ignis_interrupt_common:
 2:
     iretq
 
-/* u64 ignis_interrupt_thunk(u64 vector): the entry address of a vector 0-51
- * (48 is the APIC timer, 49 to 51 the IPIs) or of vector 255, the local APIC spurious vector.
+/* u64 ignis_interrupt_thunk(u64 vector): the entry address of a vector 0-52
+ * (48 is the APIC timer, 49 to 51 the IPIs, 52 virtio-blk) or of vector 255, the local APIC spurious vector.
  * The vector comes in rdi and the address goes out in rax. Any other value
  * indexes past the table, so the caller (Arch::Idt::initialize) only passes valid
  * ones. */
@@ -162,7 +165,7 @@ ignis_interrupt_thunk:
 
 .section .rodata
 
-/* One 8-byte entry address per vector 0-51, indexed by vector. */
+/* One 8-byte entry address per vector 0-52, indexed by vector. */
 .balign 8
 ignis_interrupt_thunk_table:
 .irp vector, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
@@ -175,5 +178,6 @@ ignis_interrupt_thunk_table:
     .quad ignis_interrupt_thunk_49
     .quad ignis_interrupt_thunk_50
     .quad ignis_interrupt_thunk_51
+    .quad ignis_interrupt_thunk_52
 
 .section .note.GNU-stack,"",@progbits

@@ -1,29 +1,33 @@
 //!
 //! # Virtio
 //!
-//! The modern virtio 1.1 PCI transport and the virtio-blk driver, by polling.
+//! The modern virtio 1.1 PCI transport and the virtio-blk driver, completed
+//! by interrupt (polling when the disk has no interrupt line).
 //!
 //! ## Public API
 //!
 //! | Name              | File         | Purpose                                                   |
 //! |-------------------|--------------|-----------------------------------------------------------|
 //! | `Virtio::Device`  | `device.ign` | capabilities, common configuration, initialization, queue 0 |
-//! | `Virtio::Block`   | `block.ign`  | `start`, `capacity`, `read`, `write`, `flush`, `identify`, `report` |
+//! | `Virtio::Block`   | `block.ign`  | `start`, `capacity`, `read`, `write`, `flush`, `identify`, `report`, `handleInterrupt` |
 //!
 //! `main` calls `Virtio::Block::start` once, with the timer running and the
-//! boot thread able to take a mutex. A disk is a small index, 0 up to
+//! boot thread able to take a mutex, on CPU 0 (the disk interrupts are routed
+//! to the calling processor). `Trap::dispatch` calls
+//! `Virtio::Block::handleInterrupt` for vector 0x34. A disk is a small index, 0 up to
 //! `Virtio::Block::count()`.
 //!
 //! ## Dependencies
 //!
 //! | Imports   | Why                                                  |
 //! |-----------|------------------------------------------------------|
-//! | `Pci`     | the function, its capabilities, `mapBar`, `enable`    |
+//! | `Pci`     | the function, its capabilities, `mapBar`, `enable`, the Interrupt Line |
+//! | `Apic`    | `Ioapic::route` of the disk's GSI                    |
 //! | `Mm`      | the queue and request frames                         |
 //! | `Boot`    | direct-map pointers to those frames                  |
-//! | `Sched`   | the per-disk mutex                                   |
+//! | `Sched`   | the per-disk mutex, `parkUntil` and `wake`           |
 //! | `Time`    | the tick count for timeouts                          |
-//! | `Arch`    | fences and `pause`                                   |
+//! | `Arch`    | fences, `pause`, the completion spinlock             |
 //! | `Drivers` | the boot log                                         |
 //! | `Lib`     | the mutex rank, `Lib::Mem::fill`                     |
 

@@ -62,7 +62,8 @@
 //! ## Concurrency
 //!
 //! `start` runs once per device on the boot thread. After it the queue is
-//! used only by `Virtio::Block` under the device's mutex.
+//! used only by `Virtio::Block` under the device's mutex, and the ISR is
+//! read only by `Virtio::Block::handleInterrupt`.
 
 import Arch from "@arch";
 import Boot from "@boot";
@@ -237,6 +238,12 @@ namespace Virtio::Device {
     @writeVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 2), index + 1);
     Arch::Cpu::fence();
     @writeVolatile<u16>(@pointerFromInteger<*mut u16>(VirtioDeviceState::notifyAddresses[device]), 0);
+  }
+
+  /// Reads the ISR status byte, which clears it and deasserts the device's
+  /// INTx line. Bit 0 is a queue interrupt, bit 1 a configuration change.
+  function readIsr(device: u64): u8 {
+    return read8(VirtioDeviceState::isrs[device], 0);
   }
 
   /// The used ring's index, read volatile.

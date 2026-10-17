@@ -26,7 +26,7 @@ shift 3
 
 # The session runs in /bin/sh, which the kernel starts after the boot: a
 # word without a slash is a program in /bin, `cd` and `exit` are built in.
-# The last entries end the shell with Ctrl+D, run `pwd` and `lspci` in the
+# The last entries end the shell with Ctrl+D, run `pwd`, `lspci` and `disks` in the
 # kernel terminal that takes over, start a second shell from it and end that one
 # with `exit 3`. An entry with `;` types more lines after the command,
 # for a program that reads the keyboard: each part is typed and followed by
@@ -87,6 +87,7 @@ commands=(
   "^D"
   "pwd"
   "lspci"
+  "disks"
   "sh"
   "mkdir /m"
   "touch /m/x /m/y"
@@ -101,7 +102,9 @@ commands=(
 # exactly, line for line, as regular expressions, after the ELF loader's
 # report (`elf: ...`) is dropped. `S` stands for the line the kernel prints
 # when a program ends. `PCI` stands for the PCI lines of the boot log
-# (`lspci` prints the same ones). Directories list in creation order: `/dev`
+# (`lspci` prints the same ones). `DISKS` stands for the virtio-blk lines of
+# the boot log, each followed by `, interrupts N` (`disks` prints them with the
+# interrupt count, which varies). Directories list in creation order: `/dev`
 # comes after the initramfs, whose members tar wrote sorted by name.
 expected='> cat /etc/motd
 Welcome to IgniOS\.
@@ -283,6 +286,8 @@ shell: /bin/sh ended, the kernel terminal takes over
 S0
 > lspci
 PCI
+> disks
+DISKS
 > sh
 > mkdir /m
 S0
@@ -404,6 +409,7 @@ if start < 0:
 
 lines = [line.rstrip("\r") for line in raw[start:].split("\n")[1:]]
 boot_pci = [line.rstrip("\r") for line in raw[:start].split("\n")]
+boot_disks = [line for line in boot_pci if line.startswith("virtio: blk ") or line == "virtio: no virtio-blk device found"]
 boot_pci = [line for line in boot_pci if line.startswith("pci: ") and not line.startswith("pci: self-test")]
 lines = [line for line in lines if not line.startswith("elf: ")]
 
@@ -436,6 +442,8 @@ expected_lines = []
 for entry in os.environ["EXPECTED"].split("\n"):
     if entry == "PCI":
         expected_lines.extend(re.escape(line) for line in boot_pci)
+    elif entry == "DISKS":
+        expected_lines.extend(re.escape(line) + (r", interrupts \d+" if line.startswith("virtio: blk ") else "") for line in boot_disks)
     else:
         expected_lines.append(entry)
 

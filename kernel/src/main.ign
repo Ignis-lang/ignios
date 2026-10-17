@@ -221,9 +221,10 @@ function kmain(): void {
   Tests::Scheduler::runPreemptive();
   Tests::Locks::run();
 
-  // The virtio-blk driver polls with a tick timeout and takes a mutex per
-  // request, so it starts once the timer runs and threads can block, and
-  // before the other processors join (the self-test assumes no contention).
+  // The virtio-blk driver sleeps on its interrupt with a tick timeout and
+  // takes a mutex per request, so it starts once the timer runs and threads
+  // can block, on CPU 0, which its interrupt is routed to, and before the
+  // other processors join (the self-test assumes no contention).
   Virtio::Block::start();
   Tests::VirtioBlock::run();
 
