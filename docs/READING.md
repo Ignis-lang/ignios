@@ -33,7 +33,7 @@ The concept documents explain the x86_64 and kernel background, and this guide r
 | 24 | Locks: spinlocks, ranks, wait queues and mutexes | 25 | Locking the kernel: from interrupts off to explicit locks |
 | 26 | Demand paging: frame references, reservations and a growing stack | 27 | Several processors: Limine MP, per-CPU state and IPIs |
 | 28 | The page cache: file mappings and shared program text | 29 | User threads: clone, futex and TLB shootdown |
-| 30 | Pipes, descriptor duplication and shell pipelines | | |
+| 30 | Pipes, descriptor duplication and shell pipelines | 31 | PCI and a virtio-blk driver |
 
 ## The subsystems
 
@@ -168,6 +168,8 @@ Docs 05 and 12.
 **`apic/lapic.ign`.** The local APIC. Look at the register table and the LVT entry layout. `initialize` maps the page uncached, enables the APIC through the spurious vector register and sets LINT0 masked and LINT1 to NMI. Every processor sees its own APIC at the same address, so `initializeProcessor` only enables it. `sendIpi` and `sendIpiToOthers` write the interrupt command register: vector 49 stops a processor (`stopOthers`, before a panic, a reboot or a shutdown), vector 50 wakes an idle one. Doc 27.
 
 **`apic/ioapic.ign`.** The IOAPIC and its redirection entries. The header shows the 64-bit entry bit by bit. `route` writes the high half before the low half, because the low write is the one that unmasks the pin.
+
+**`pci/` and `virtio/`.** The first device found on a bus. `Pci::Devices::scan` reads each function's configuration through the ports 0xCF8/0xCFC, sizes its BARs with decoding off and walks its capability list; `mapBar` maps a BAR uncached from 0xFFFFA00000100000, since BARs can sit above 4 GiB where the direct map does not reach. `virtio/device.ign` finds the virtio structures through those capabilities and runs the start sequence of the virtio 1.1 specification (reset, features, one queue, DRIVER_OK); `virtio/block.ign` turns a read or a write into three descriptors (header, data, status byte), publishes them and sleeps until the device's interrupt wakes it, with a deadline on the TSC so a stuck device fails even while interrupts are off. The self-tests write only the disk whose serial reads `scratch`. Doc 31.
 
 **`arch/x86_64/pit.ign`.** The 8254 timer as a stopwatch: channel 2, mode 0, polled through port `0x61`. Used once.
 
