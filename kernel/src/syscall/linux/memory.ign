@@ -41,6 +41,8 @@
 //! `MAP_SHARED` with `PROT_WRITE` of a file that a running program's image
 //! maps, or that is being loaded, is `-EBUSY`: Linux says `ETXTBSY` (26),
 //! which IgniOS does not have, and `write` to such a file is `-EBUSY` too.
+//! `MAP_SHARED` with `PROT_WRITE` of a file of the read-only `/disk` mount
+//! is `-EROFS`, before the descriptor's access is checked.
 //!
 //! `munmap(addr, length)` removes the pages of `[addr, addr + length)` that
 //! belong to `mmap` regions. `addr` must be page aligned and `length` not 0

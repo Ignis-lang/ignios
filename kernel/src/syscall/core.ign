@@ -320,6 +320,12 @@ namespace Syscall::Core {
         return ACCESS;
       }
 
+      // A file of a read-only mount never opens for writing; its stores
+      // could never reach the disk.
+      if (shared && (protection & Proc::Memory::WRITE) != 0 && Fs::Vfs::isReadOnly((*file).node)) {
+        return Fs::Vfs::READ_ONLY;
+      }
+
       if (shared && (protection & Proc::Memory::WRITE) != 0 && ((*file).flags & Fs::Files::WRITE) == 0) {
         return ACCESS;
       }

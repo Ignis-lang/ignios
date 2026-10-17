@@ -14,6 +14,7 @@
 //! | `Fs::Files`     | `files.ign`     | descriptor tables and open files, the console   |
 //! | `Fs::Tty`       | `tty.ign`       | line editing of the console: echo, Ctrl+D, wait |
 //! | `Fs::Pipes`     | `pipe.ign`      | pipes: the ring buffer, waits on both ends      |
+//! | `Fs::Mount`     | `mount.ign`     | the ext2 data disk mounted read-only at `/disk` |
 //!
 //! ## Dependencies
 //!
@@ -24,12 +25,15 @@
 //! | `Drivers` | the boot report, the console and keyboard        |
 //! | `Sched`   | the VFS mutex, keyboard readers' wait queue, pipe waits |
 //! | `Arch`    | the spinlocks of the line input and of each pipe |
+//! | `Ext2`    | the nodes and pages of the disk mounted at `/disk` |
+//! | `Virtio`  | the data disk, found by its serial               |
 //!
 //! `Fs` sits above `Mm` and below `Proc`: a process opens files, and the
 //! files need memory.
 
 import _ from "./files";
 import _ from "./initramfs";
+import _ from "./mount";
 import _ from "./pipe";
 import _ from "./tar";
 import _ from "./tty";

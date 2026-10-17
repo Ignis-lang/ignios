@@ -1,0 +1,217 @@
+//!
+//! # Mount Self-Test
+//!
+//! Checks the ext2 data disk mounted at `/disk` through the `Fs::Vfs` and
+//! `Fs::Files` API, right after the boot mounted it.
+//!
+//! ## Overview
+//!
+//! With the VFS lock held, the test:
+//!
+//! - looks up `/disk/dir/sub/note.txt` (three lazy directories), checks its
+//!   kind, size and inode number (15), reads it whole and reads 0 bytes at
+//!   its end;
+//! - reads `/disk/hello.txt`, and checks that `pageFrame` gives the cache
+//!   frame `read` filled;
+//! - checks `READ_ONLY` for `create` in `/disk` and in `/disk/dir/sub`,
+//!   `remove`, `write` and `truncate` of `hello.txt`, and an open of it for
+//!   writing, with `TRUNCATE`, and with `CREATE` of a new name; `BUSY` for
+//!   removing `/disk` itself; `NOT_FOUND` for a missing name;
+//! - checks that afterwards `hello.txt` still reads the same.
+//!
+//! Then no block cache entry of the data disk is still referenced
+//! (`Dev::Blocks::forget` keeps none), the heap did not grow (a spare block
+//! taken and freed first makes room for the new nodes), and the free frame
+//! count is its start less the page cache pages the reads filled, which the
+//! cache keeps. It panics on the first violation. Without a mount it says so
+//! and passes.
+//!
+//! ```text
+//!   mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held
+//! ```
+
+import Arch from "@arch";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Fs from "@fs";
+import Lib from "@lib";
+import Mm from "@mm";
+
+/// The test's read buffer.
+record MountTestState {
+  static mut buffer: u8[64];
+}
+
+namespace Tests::Mount {
+  const HELLO: str = "Hello from the disk.\n";
+  const NOTE: str = "A note two directories down.\n";
+
+  /// The inode number of `/dir/sub/note.txt` in the seeded image.
+  const NOTE_INODE: u64 = 15;
+
+  /// The descriptor table the writable opens use: the last process slot,
+  /// which no process holds during the boot. Its table is freed after.
+  const TABLE: u64 = 63;
+
+  /// The heap block taken and freed before the checks, so the nodes and
+  /// cache tables they make fit without growing the heap.
+  const SPARE_BYTES: u64 = 65536;
+
+  /// Runs the checks with interrupts on (the driver sleeps on its
+  /// interrupt), and turns them off again. Panics on the first violation.
+  function run(): void {
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("mount: self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    let disk: u64 = Fs::Mount::findDisk();
+
+    Arch::Cpu::enableInterrupts();
+
+    let spare: *mut u8 = Mm::Heap::allocate(SPARE_BYTES, 16);
+
+    if (spare == null) {
+      @panic("mount self-test: no heap for the spare block");
+    }
+
+    Mm::Heap::free(spare);
+
+    if (Dev::Blocks::forget(disk) != 0) {
+      @panic("mount self-test: a block of the data disk was referenced before the test");
+    }
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let mappedBefore: u64 = Mm::Heap::mappedBytes();
+
+    Fs::Vfs::lock();
+
+    let note: *mut Fs::Node = find("/disk/dir/sub/note.txt");
+    let hello: *mut Fs::Node = find("/disk/hello.txt");
+
+    if ((*note).kind != Fs::Vfs::FILE || (*note).size != 29 || Fs::Vfs::inodeNumber(note) != NOTE_INODE) {
+      @panic("mount self-test: note.txt has the wrong kind, size or inode number");
+    }
+
+    expectText(note, NOTE, 29);
+    expectText(hello, HELLO, 21);
+
+    let frame: u64 = Fs::Vfs::cachedFrame(hello, 0);
+
+    if (frame == 0 || Fs::Vfs::pageFrame(hello, 0) != frame) {
+      @panic("mount self-test: read did not fill the page cache of a disk file");
+    }
+
+    checkRefusals(hello);
+    expectText(hello, HELLO, 21);
+
+    let cached: u64 = cachedPages(note) + cachedPages(hello);
+
+    Fs::Vfs::unlock();
+
+    if (Dev::Blocks::forget(disk) != 0) {
+      @panic("mount self-test: a block cache entry is still referenced");
+    }
+
+    if (Mm::Heap::mappedBytes() != mappedBefore) {
+      @panic("mount self-test: the heap grew; raise SPARE_BYTES");
+    }
+
+    if (cached != 2 || Mm::Pmm::freeFrameCount() + cached != freeBefore) {
+      @panic("mount self-test: frames leaked");
+    }
+
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held");
+  }
+
+  /// Every change of `hello` (`/disk/hello.txt`) and in `/disk` is
+  /// `READ_ONLY`; removing `/disk` is `BUSY`.
+  function checkRefusals(hello: *mut Fs::Node): void {
+    let diskRoot: *mut Fs::Node = Fs::Mount::node();
+    let sub: *mut Fs::Node = find("/disk/dir/sub");
+    let mut created: *mut Fs::Node = null;
+    let mut descriptor: u64 = 0;
+
+    expect(Fs::Vfs::create(diskRoot, "x" as *u8, 1, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut created as *mut *mut Fs::Node), Fs::Vfs::READ_ONLY, "create in /disk");
+    expect(Fs::Vfs::create(sub, "d" as *u8, 1, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut created as *mut *mut Fs::Node), Fs::Vfs::READ_ONLY, "create in /disk/dir/sub");
+    expect(Fs::Vfs::remove(hello), Fs::Vfs::READ_ONLY, "remove");
+    expect(Fs::Vfs::remove(diskRoot), Fs::Vfs::BUSY, "remove of /disk");
+    expect(Fs::Vfs::write(hello, 0, "x" as *u8, 1), Fs::Vfs::READ_ONLY, "write");
+    expect(Fs::Vfs::truncate(hello, 0), Fs::Vfs::READ_ONLY, "truncate");
+
+    let path: str = "/disk/hello.txt";
+    let fresh: str = "/disk/fresh";
+
+    expect(Fs::Files::openLocked(TABLE, Fs::Vfs::root(), path as *u8, 15, Fs::Files::READ | Fs::Files::WRITE, 0, &mut descriptor as *mut u64), Fs::Vfs::READ_ONLY, "open for writing");
+    expect(Fs::Files::openLocked(TABLE, Fs::Vfs::root(), path as *u8, 15, Fs::Files::READ | Fs::Files::TRUNCATE, 0, &mut descriptor as *mut u64), Fs::Vfs::READ_ONLY, "open with TRUNCATE");
+    expect(Fs::Files::openLocked(TABLE, Fs::Vfs::root(), fresh as *u8, 11, Fs::Files::READ | Fs::Files::CREATE, Fs::Vfs::FILE_MODE, &mut descriptor as *mut u64), Fs::Vfs::READ_ONLY, "open with CREATE");
+    Fs::Files::closeAllLocked(TABLE);
+
+    let missing: str = "/disk/missing";
+    let mut node: *mut Fs::Node = null;
+
+    expect(Fs::Vfs::lookup(Fs::Vfs::root(), missing as *u8, 13, &mut node as *mut *mut Fs::Node), Fs::Vfs::NOT_FOUND, "lookup of a missing name");
+  }
+
+  /// Panics with `what` unless `status` is `wanted`.
+  function expect(status: u64, wanted: u64, what: str): void {
+    if (status != wanted) {
+      Drivers::Console::write("mount self-test: ");
+      Drivers::Console::write(what);
+      Drivers::Console::write(" gave ");
+      Drivers::Console::writeLine(Fs::Vfs::describe(status));
+      @panic("mount self-test: a change under /disk was not refused as expected");
+    }
+  }
+
+  /// The node at the absolute `path`; panics when it is missing.
+  function find(path: str): *mut Fs::Node {
+    let mut length: u64 = 0;
+    let mut node: *mut Fs::Node = null;
+
+    while (*(path as *u8 + length) != 0) {
+      length += 1;
+    }
+
+    if (Fs::Vfs::lookup(Fs::Vfs::root(), path as *u8, length, &mut node as *mut *mut Fs::Node) != Fs::Vfs::OK) {
+      @panic("mount self-test: a seeded path did not look up");
+    }
+
+    return node;
+  }
+
+  /// Reads all of `node`: `length` bytes equal to `text`, then 0 bytes.
+  function expectText(node: *mut Fs::Node, text: str, length: u64): void {
+    let buffer: *mut u8 = &mut MountTestState::buffer as *mut u8;
+    let mut copied: u64 = 0;
+
+    Lib::Mem::fill(buffer, 0, 64);
+
+    if (Fs::Vfs::read(node, 0, buffer, 64, &mut copied as *mut u64) != Fs::Vfs::OK || copied != length
+      || Lib::Mem::compare(buffer as *u8, text as *u8, length) != 0) {
+      @panic("mount self-test: a disk file read wrong");
+    }
+
+    if (Fs::Vfs::read(node, length, buffer, 64, &mut copied as *mut u64) != Fs::Vfs::OK || copied != 0) {
+      @panic("mount self-test: a read at the end of a disk file was not empty");
+    }
+  }
+
+  /// The cached pages of `node`.
+  function cachedPages(node: *mut Fs::Node): u64 {
+    let mut count: u64 = 0;
+    let mut page: u64 = 0;
+
+    while (page < (*node).cachePages) {
+      if (Fs::Vfs::cachedFrame(node, page) != 0) {
+        count += 1;
+      }
+
+      page += 1;
+    }
+
+    return count;
+  }
+}

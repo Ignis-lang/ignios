@@ -1,0 +1,153 @@
+//!
+//! # Mount
+//!
+//! The ext2 data disk mounted read-only at `/disk` (storage phase S4).
+//!
+//! ## Overview
+//!
+//! `mountData` runs once at boot, after the ext2 self-test. It looks for the
+//! virtio-blk disk whose serial is `data`, mounts its ext2 file system
+//! (`Ext2::Reader::mount`, always read-only) and makes `/disk` its root
+//! (`Fs::Vfs::mountExt2`): the directory is created in the initramfs tree,
+//! or an empty one the initramfs already has is used. The initramfs tree
+//! stays the root, so `/bin` works with or without a disk.
+//!
+//! ```text
+//!   vfs: mounted ext2 at /disk, N blocks, read-only
+//!   vfs: no data disk, nothing mounted at /disk
+//!   vfs: nothing mounted at /disk, the data disk REASON
+//! ```
+//!
+//! `REASON` is `Ext2::Reader::describe` of the refusal, or why `/disk`
+//! could not be used. Without a mount, `/disk` does not exist unless the
+//! initramfs has it. The mount point cannot be removed (`BUSY`), and every
+//! change under it is `READ_ONLY` (see `Fs::Vfs`).
+
+import Arch from "@arch";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Virtio from "@virtio";
+import _ from "./vfs";
+
+/// The mounted file system.
+record MountState {
+  /// The file system of the data disk, valid while `mounted`.
+  static mut fs: Ext2::FileSystem;
+
+  /// True once `/disk` is the root of `fs`.
+  static mut mounted: boolean = false;
+
+  /// The `/disk` node, null before the mount.
+  static mut node: *mut Fs::Node = null;
+}
+
+namespace Fs::Mount {
+  /// The serial of the disk mounted at `/disk`.
+  const DATA_SERIAL: str = "data";
+
+  /// The mount point, in the root directory.
+  const NAME: str = "disk";
+
+  /// Length of `NAME`.
+  const NAME_LENGTH: u64 = 4;
+
+  /// Mounts the data disk at `/disk` and logs the result. Runs once, on the
+  /// boot thread, with interrupts off: they are on while it reads the disk,
+  /// since the driver sleeps on its interrupt.
+  function mountData(): void {
+    let disk: u64 = findDisk();
+
+    if (disk == Virtio::Block::count()) {
+      Drivers::Console::writeLine("vfs: no data disk, nothing mounted at /disk");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    let fs: *mut Ext2::FileSystem = &mut MountState::fs as *mut Ext2::FileSystem;
+    let mounted: u64 = Ext2::Reader::mount(disk, fs);
+
+    if (mounted != Ext2::Reader::OK) {
+      Arch::Cpu::disableInterrupts();
+      Drivers::Console::write("vfs: nothing mounted at /disk, the data disk ");
+      Drivers::Console::writeLine(Ext2::Reader::describe((*fs).reason));
+      return;
+    }
+
+    Fs::Vfs::lock();
+
+    let status: u64 = attach(fs);
+
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    if (status != Fs::Vfs::OK) {
+      Drivers::Console::write("vfs: nothing mounted at /disk, the data disk ");
+      Drivers::Console::writeLine(Fs::Vfs::describe(status));
+      return;
+    }
+
+    Drivers::Console::write("vfs: mounted ext2 at /disk, ");
+    Drivers::Console::writeDecimal((*fs).blocksCount);
+    Drivers::Console::writeLine(" blocks, read-only");
+  }
+
+  /// Makes `/disk` the root of `fs`: an empty directory the initramfs has,
+  /// or a new one, which is removed again when the mount fails. The VFS lock
+  /// is held.
+  function attach(fs: *mut Ext2::FileSystem): u64 {
+    let root: *mut Fs::Node = Fs::Vfs::root();
+    let mut node: *mut Fs::Node = Fs::Vfs::findChild(root, NAME as *u8, NAME_LENGTH);
+    let created: boolean = node == null;
+
+    if (created) {
+      let made: u64 = Fs::Vfs::create(root, NAME as *u8, NAME_LENGTH, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE,
+        &mut node as *mut *mut Fs::Node);
+
+      if (made != Fs::Vfs::OK) {
+        return made;
+      }
+    }
+
+    let status: u64 = Fs::Vfs::mountExt2(node, fs);
+
+    if (status != Fs::Vfs::OK) {
+      if (created) {
+        Fs::Vfs::remove(node);
+      }
+
+      return status;
+    }
+
+    MountState::node = node;
+    MountState::mounted = true;
+
+    return Fs::Vfs::OK;
+  }
+
+  /// True once the data disk is mounted at `/disk`.
+  function isMounted(): boolean {
+    return MountState::mounted;
+  }
+
+  /// The `/disk` node, null when nothing is mounted.
+  function node(): *mut Fs::Node {
+    return MountState::node;
+  }
+
+  /// The virtio-blk index of the disk whose serial is `data`, or
+  /// `Virtio::Block::count()` when there is none.
+  function findDisk(): u64 {
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Block::count()) {
+      if (Virtio::Block::serialIs(disk, DATA_SERIAL)) {
+        return disk;
+      }
+
+      disk += 1;
+    }
+
+    return disk;
+  }
+}

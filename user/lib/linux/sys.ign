@@ -296,6 +296,12 @@ export namespace Sys {
   /// File name too long.
   const ENAMETOOLONG: i64 = 36;
 
+  /// Read-only file system: a change under a read-only mount.
+  const EROFS: i64 = 30;
+
+  /// Input/output error: a disk read failed.
+  const EIO: i64 = 5;
+
   /// Bad file descriptor (9).
   const EBADF: i64 = 9;
 
@@ -705,6 +711,8 @@ export namespace Sys {
       EMFILE -> "Too many open files",
       ESPIPE -> "Illegal seek",
       ENAMETOOLONG -> "File name too long",
+      EROFS -> "Read-only file system",
+      EIO -> "Input/output error",
       ENOSYS -> "Function not implemented",
       _ -> "Unknown error",
     };

@@ -2,7 +2,8 @@
 # Boots QEMU headless, waits for the console prompt on COM1, types a fixed
 # shell session through the QEMU monitor and checks that the serial log shows
 # what `cat`, `ls`, `touch`, `mkdir` and the shell's pipes and redirections
-# must print, their errors included.
+# must print, their errors included, and that the ext2 disk mounted at
+# `/disk` lists and reads its seeded files and refuses every change.
 #
 # Usage: scripts/shelltest.sh <serial-log> <timeout-seconds> -- <qemu command...>
 #
@@ -73,6 +74,12 @@ commands=(
   "cd / | cat"
   "rm /out /out2"
   "ls /"
+  "ls /disk"
+  "cat /disk/hello.txt"
+  "cat /disk/dir/sub/note.txt"
+  "touch /disk/x"
+  "rm /disk/hello.txt"
+  "ls /disk"
   "threadtest"
   "cat;hello from the keyboard;^D"
   "cat;^D"
@@ -105,7 +112,8 @@ commands=(
 # (`lspci` prints the same ones). `DISKS` stands for the virtio-blk lines of
 # the boot log, each followed by `, interrupts N` (`disks` prints them with the
 # interrupt count, which varies). Directories list in creation order: `/dev`
-# comes after the initramfs, whose members tar wrote sorted by name.
+# comes after the initramfs, whose members tar wrote sorted by name, and
+# `/disk` after `/dev`; `/disk` lists its records in the image's order.
 expected='> cat /etc/motd
 Welcome to IgniOS\.
 S0
@@ -113,9 +121,11 @@ S0
 bin
 etc
 dev
+disk
 S0
 > ls /bin
 cat
+disktest
 fstest
 hello
 ls
@@ -189,12 +199,14 @@ S0
 bin
 etc
 dev
+disk
 S0
 > pwd
 /
 S0
 > ls /bin | cat
 cat
+disktest
 fstest
 hello
 ls
@@ -251,6 +263,35 @@ S0
 bin
 etc
 dev
+disk
+S0
+> ls /disk
+lost\+found
+big
+dir
+empty
+hello\.txt
+huge
+S0
+> cat /disk/hello.txt
+Hello from the disk\.
+S0
+> cat /disk/dir/sub/note.txt
+A note two directories down\.
+S0
+> touch /disk/x
+touch: cannot touch '"'"'/disk/x'"'"': Read-only file system
+S1
+> rm /disk/hello.txt
+rm: cannot remove '"'"'/disk/hello.txt'"'"': Read-only file system
+S1
+> ls /disk
+lost\+found
+big
+dir
+empty
+hello\.txt
+huge
 S0
 > threadtest
 threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected

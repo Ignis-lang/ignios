@@ -96,6 +96,12 @@ namespace Syscall::Linux {
   /// Directory not empty (39).
   const ENOTEMPTY: i64 = 39;
 
+  /// Read-only file system (30): a change under the read-only `/disk`.
+  const EROFS: i64 = 30;
+
+  /// Input/output error (5): a disk read failed.
+  const EIO: i64 = 5;
+
   /// The value a failing call returns in RAX: the errno, negated.
   function failure(errno: i64): u64 {
     let value: i64 = 0 - errno;
@@ -115,6 +121,8 @@ namespace Syscall::Linux {
       Fs::Vfs::NOT_EMPTY -> ENOTEMPTY,
       Fs::Vfs::TOO_LARGE -> EFBIG,
       Fs::Vfs::BUSY -> EBUSY,
+      Fs::Vfs::READ_ONLY -> EROFS,
+      Fs::Vfs::IO -> EIO,
       Fs::Files::BAD_DESCRIPTOR -> EBADF,
       Fs::Files::TOO_MANY_OPEN -> EMFILE,
       Fs::Files::NOT_SEEKABLE -> ESPIPE,

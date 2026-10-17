@@ -65,6 +65,7 @@
 //!   ├─ Dev::Blocks::initialize + Tests::Blocks
 //!   │  .................................... block cache over the disks    dev/
 //!   ├─ Tests::Ext2 ........................ ext2 reader on the data disk  ext2/
+//!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-only fs/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
 //!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/
@@ -234,6 +235,11 @@ function kmain(): void {
   Dev::Blocks::initialize();
   Tests::Blocks::run();
   Tests::Ext2::run();
+
+  // The initramfs tree stays the root; the data disk, when there is one,
+  // becomes /disk. Reads sleep on the driver's interrupt, as above.
+  Fs::Mount::mountData();
+  Tests::Mount::run();
 
   // The 8042 is set up by polling with interrupts off, so that the IRQ1
   // handler does not take the controller's replies. That holds only while

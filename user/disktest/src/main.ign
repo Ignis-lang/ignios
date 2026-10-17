@@ -1,0 +1,469 @@
+//!
+//! # disktest
+//!
+//! Ring 3 checks of the ext2 data disk mounted read-only at `/disk`.
+//!
+//! ## Modes
+//!
+//! Without arguments the program runs every check below and exits with the
+//! number of the first one that failed, 0 when all passed. With the argument
+//! `absent` it only checks that `/disk` does not exist (a boot without the
+//! data disk mounts nothing) and exits 0, or 1 when it does exist.
+//!
+//! ## The seeded image
+//!
+//! `scripts/mkdiskroot.py` writes the tree and `mke2fs -d` copies it, so the
+//! inode numbers below are the ones `debugfs -R 'ls -l /' build/disk.img`
+//! reports for the image the Makefile builds:
+//!
+//! | Inode | Name         | Kind and size                          |
+//! |-------|--------------|----------------------------------------|
+//! | 2     | `/`          | directory (mounted at `/disk`)         |
+//! | 11    | `lost+found` | directory                              |
+//! | 12    | `big`        | file, 61440 bytes                      |
+//! | 13    | `dir`        | directory, holds `sub/note.txt`        |
+//! | 16    | `empty`      | file, 0 bytes                          |
+//! | 17    | `hello.txt`  | file, 21 bytes                         |
+//! | 18    | `huge`       | file, 5242880 bytes                    |
+//!
+//! Byte i of `big` and `huge` is (i * 7 + 3) & 255.
+//!
+//! ## Checks
+//!
+//! | Status | Check                                                                 |
+//! |--------|-----------------------------------------------------------------------|
+//! | 10-12  | `/disk/hello.txt` opens read-only, reads "Hello from the disk.\n", then 0 bytes |
+//! | 13     | `/disk/dir/sub/note.txt` reads "A note two directories down.\n"       |
+//! | 20-23  | `getdents64` of `/disk` lists exactly `.`, `..`, `lost+found`, `big`, `dir`, `empty`, `hello.txt` and `huge`, each once, `d_ino` of `hello.txt` is 17, `d_type` of `dir` is `DT_DIR` |
+//! | 30-33  | `big` and `huge` read in chunks of 1000 and 3000 bytes follow the pattern and end at their size |
+//! | 40-46  | `fstat`: `st_ino`, `st_size` and `st_mode` (type and permission bits) of `/disk`, `hello.txt`, `big`, `huge`, `dir` and `empty` |
+//! | 50-52  | a `PROT_READ` `MAP_PRIVATE` mapping of all of `huge` reads the pattern, and one at file page 1036 (the first double indirect block) too |
+//! | 53-55  | a store into a `PROT_READ \| PROT_WRITE` `MAP_PRIVATE` mapping of `hello.txt` changes the mapping, not what `read` returns; a read-only `MAP_SHARED` mapping maps |
+//! | 60-71  | every change is `-EROFS`: `open` with `O_WRONLY`, `O_RDWR`, `O_TRUNC`, `O_CREAT` of a new name (63 in `/disk`, 64 in `/disk/dir`), `mkdir` of a new name (65), `unlink` of a file, `rmdir` of an empty directory, `MAP_SHARED` with `PROT_WRITE`; `write` to a read-only descriptor is `-EBADF`; `rmdir /disk` is `-EBUSY` |
+//! | 76-78  | an existing name is answered before the read-only mount, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
+//! | 72-75  | after all of that `/disk` lists the same 8 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
+//!
+//! `lseek` rewinds `hello.txt` in check 54.
+
+import Args from "std::args";
+import Io from "std::io";
+import Sys from "std::sys";
+import _ from "std::panic";
+
+/// 4 KiB.
+const PAGE: u64 = 4096;
+
+/// The contents of `/disk/hello.txt`.
+const HELLO: str = "Hello from the disk.\n";
+
+/// Length of `HELLO`.
+const HELLO_LENGTH: u64 = 21;
+
+/// The contents of `/disk/dir/sub/note.txt`.
+const NOTE: str = "A note two directories down.\n";
+
+/// Length of `NOTE`.
+const NOTE_LENGTH: u64 = 29;
+
+/// Sizes of the pattern files.
+const BIG_SIZE: u64 = 61440;
+const HUGE_SIZE: u64 = 5242880;
+
+/// Inode numbers of the seeded image (see the module header).
+const ROOT_INODE: u64 = 2;
+const BIG_INODE: u64 = 12;
+const DIR_INODE: u64 = 13;
+const EMPTY_INODE: u64 = 16;
+const HELLO_INODE: u64 = 17;
+const HUGE_INODE: u64 = 18;
+
+/// `st_mode` of the seeded files and directories.
+const FILE_MODE: u64 = 0x81A4;
+const DIRECTORY_MODE: u64 = 0x41ED;
+
+/// Linux read-only file system (30).
+const EROFS: i64 = 30;
+
+/// `d_type` of a directory.
+const DT_DIR: u8 = 4;
+
+/// The names `/disk` must list, `.` and `..` included.
+const NAME_COUNT: u64 = 8;
+
+/// What the checks share.
+record State {
+  /// Read buffer.
+  static mut buffer: u8[4096];
+
+  /// `getdents64` buffer.
+  static mut entries: u8[4096];
+
+  /// `struct stat`.
+  static mut stat: u8[144];
+
+  /// How many times each expected name was listed.
+  static mut seen: u64[8];
+}
+
+/// Exits with `status` unless `got` equals `wanted`, after printing both.
+function expect(got: i64, wanted: i64, status: u64): void {
+  if (got != wanted) {
+    Io::print("disktest: check ");
+    Io::printNumber(status as i64);
+    Io::print(" got ");
+    Io::printNumber(got);
+    Io::print(", expected ");
+    Io::printNumber(wanted);
+    Io::print("\n");
+    Sys::exit(status);
+  }
+}
+
+/// Exits with `status` unless `condition` holds.
+function require(condition: boolean, status: u64): void {
+  if (!condition) {
+    Io::print("disktest: check ");
+    Io::printNumber(status as i64);
+    Io::print(" failed\n");
+    Sys::exit(status);
+  }
+}
+
+/// Byte `offset` of `big` and `huge`.
+function patternAt(offset: u64): u8 {
+  return ((offset * 7 + 3) & 255) as u8;
+}
+
+/// The byte at `bytes + offset`.
+function byteAt(bytes: *u8, offset: u64): u8 {
+  return *(bytes + offset);
+}
+
+/// The little-endian 64-bit word at `bytes + offset`.
+function wordAt(bytes: *u8, offset: u64): u64 {
+  return *@pointerFromInteger<*u64>(@integerFromPointer(bytes) + offset);
+}
+
+/// True when the `length` bytes at `left` and `right` match.
+function same(left: *u8, right: *u8, length: u64): boolean {
+  let mut index: u64 = 0;
+
+  while (index < length) {
+    if (*(left + index) != *(right + index)) {
+      return false;
+    }
+
+    index += 1;
+  }
+
+  return true;
+}
+
+/// True when the NUL-terminated `name` is `text`.
+function named(name: *u8, text: str): boolean {
+  let length: u64 = Args::length(text as *u8);
+
+  return Args::length(name) == length && same(name, text as *u8, length);
+}
+
+/// The read buffer.
+function buffer(): *mut u8 {
+  return &mut State::buffer as *mut u8;
+}
+
+/// Opens `path` read-only, exits with `status` when it fails.
+function openRead(path: str, status: u64): u64 {
+  let descriptor: i64 = Sys::open(path as *u8, Sys::O_RDONLY, 0);
+
+  require(descriptor >= 0, status);
+
+  return descriptor as u64;
+}
+
+/// Reads the small file `path`: its `length` bytes are `text`, then the end.
+function checkText(path: str, text: str, length: u64, status: u64): void {
+  let descriptor: u64 = openRead(path, status);
+
+  expect(Sys::read(descriptor, buffer(), 64), length as i64, status);
+  require(same(buffer() as *u8, text as *u8, length), status);
+  expect(Sys::read(descriptor, buffer(), 64), 0, status);
+  Sys::close(descriptor);
+}
+
+/// Checks 10-13.
+function checkSmallFiles(): void {
+  let descriptor: u64 = openRead("/disk/hello.txt", 10);
+
+  expect(Sys::read(descriptor, buffer(), 64), HELLO_LENGTH as i64, 11);
+  require(same(buffer() as *u8, HELLO as *u8, HELLO_LENGTH), 11);
+  expect(Sys::read(descriptor, buffer(), 64), 0, 12);
+  Sys::close(descriptor);
+
+  checkText("/disk/dir/sub/note.txt", NOTE, NOTE_LENGTH, 13);
+}
+
+/// Lists `/disk` with `getdents64`: exactly the 8 expected names, each once.
+/// Fails with `status`.
+function checkListing(status: u64): void {
+  let directory: u64 = openRead("/disk", status);
+  let entries: *mut u8 = &mut State::entries as *mut u8;
+  let mut index: u64 = 0;
+
+  while (index < NAME_COUNT) {
+    State::seen[index] = 0;
+    index += 1;
+  }
+
+  let mut listed: u64 = 0;
+
+  while (true) {
+    let total: i64 = Sys::readDirectory(directory, entries, 4096);
+
+    require(total >= 0, status);
+
+    if (total == 0) {
+      break;
+    }
+
+    let mut offset: u64 = 0;
+
+    while (offset < total as u64) {
+      let entry: *u8 = (entries + offset) as *u8;
+      let length: u64 = (byteAt(entry, 16) as u64) | ((byteAt(entry, 17) as u64) << 8);
+      let name: *u8 = entry + 19;
+      let inode: u64 = wordAt(entry, 0);
+
+      require(length >= 24, status);
+
+      if (named(name, ".")) {
+        State::seen[0] += 1;
+        expect(inode as i64, ROOT_INODE as i64, status + 2);
+      } else if (named(name, "..")) {
+        State::seen[1] += 1;
+      } else if (named(name, "lost+found")) {
+        State::seen[2] += 1;
+      } else if (named(name, "big")) {
+        State::seen[3] += 1;
+      } else if (named(name, "dir")) {
+        State::seen[4] += 1;
+        require(byteAt(entry, 18) == DT_DIR, status + 3);
+      } else if (named(name, "empty")) {
+        State::seen[5] += 1;
+      } else if (named(name, "hello.txt")) {
+        State::seen[6] += 1;
+        expect(inode as i64, HELLO_INODE as i64, status + 2);
+      } else if (named(name, "huge")) {
+        State::seen[7] += 1;
+      } else {
+        Io::print("disktest: unexpected name ");
+        Io::printString(name);
+        Io::print("\n");
+        Sys::exit(status + 1);
+      }
+
+      listed += 1;
+      offset += length;
+    }
+  }
+
+  Sys::close(directory);
+
+  index = 0;
+
+  while (index < NAME_COUNT) {
+    expect(State::seen[index] as i64, 1, status + 1);
+    index += 1;
+  }
+
+  expect(listed as i64, NAME_COUNT as i64, status + 1);
+}
+
+/// Reads the pattern file `path` in chunks of `chunk` bytes: every byte
+/// follows the pattern and the total is `size`.
+function checkPatternFile(path: str, size: u64, chunk: u64, status: u64): void {
+  let descriptor: u64 = openRead(path, status);
+  let mut total: u64 = 0;
+
+  while (true) {
+    let got: i64 = Sys::read(descriptor, buffer(), chunk);
+
+    require(got >= 0, status);
+
+    if (got == 0) {
+      break;
+    }
+
+    let mut index: u64 = 0;
+
+    while (index < got as u64) {
+      if (byteAt(buffer() as *u8, index) != patternAt(total + index)) {
+        Io::print("disktest: pattern differs at byte ");
+        Io::printNumber((total + index) as i64);
+        Io::print("\n");
+        Sys::exit(status + 1);
+      }
+
+      index += 1;
+    }
+
+    total += got as u64;
+  }
+
+  expect(total as i64, size as i64, status + 1);
+  Sys::close(descriptor);
+}
+
+/// Checks 30-33.
+function checkPatterns(): void {
+  checkPatternFile("/disk/big", BIG_SIZE, 1000, 30);
+  checkPatternFile("/disk/huge", HUGE_SIZE, 3000, 32);
+}
+
+/// `fstat` of `path`: `st_ino`, `st_mode` and `st_size`.
+function checkStat(path: str, inode: u64, mode: u64, size: u64, status: u64): void {
+  let descriptor: u64 = openRead(path, status);
+  let stat: *mut u8 = &mut State::stat as *mut u8;
+
+  expect(Sys::fstat(descriptor, stat), 0, status);
+  expect(wordAt(stat as *u8, 8) as i64, inode as i64, status);
+  expect((*@pointerFromInteger<*u32>(@integerFromPointer(stat) + 24) as u64) as i64, mode as i64, status);
+  expect(wordAt(stat as *u8, 48) as i64, size as i64, status);
+  Sys::close(descriptor);
+}
+
+/// Checks 40-46.
+function checkStats(): void {
+  checkStat("/disk", ROOT_INODE, DIRECTORY_MODE, PAGE, 40);
+  checkStat("/disk/hello.txt", HELLO_INODE, FILE_MODE, HELLO_LENGTH, 41);
+  checkStat("/disk/big", BIG_INODE, FILE_MODE, BIG_SIZE, 42);
+  checkStat("/disk/huge", HUGE_INODE, FILE_MODE, HUGE_SIZE, 43);
+  checkStat("/disk/dir", DIR_INODE, DIRECTORY_MODE, PAGE, 44);
+  checkStat("/disk/empty", EMPTY_INODE, FILE_MODE, 0, 45);
+
+  let descriptor: u64 = openRead("/disk/empty", 46);
+
+  expect(Sys::read(descriptor, buffer(), 64), 0, 46);
+  Sys::close(descriptor);
+}
+
+/// Checks 50-55.
+function checkMappings(): void {
+  let huge: u64 = openRead("/disk/huge", 50);
+  let mapped: i64 = Sys::mmap(HUGE_SIZE, Sys::PROT_READ, Sys::MAP_PRIVATE, huge, 0);
+
+  require(mapped > 0, 50);
+
+  let mut offset: u64 = 0;
+
+  while (offset < HUGE_SIZE) {
+    if (@readVolatile<u8>(@pointerFromInteger<*mut u8>(mapped as u64 + offset)) != patternAt(offset)) {
+      Io::print("disktest: mapped pattern differs at byte ");
+      Io::printNumber(offset as i64);
+      Io::print("\n");
+      Sys::exit(51);
+    }
+
+    offset += 1;
+  }
+
+  expect(Sys::munmap(mapped as u64, HUGE_SIZE), 0, 51);
+
+  let middle: i64 = Sys::mmap(2 * PAGE, Sys::PROT_READ, Sys::MAP_PRIVATE, huge, 1036 * PAGE);
+
+  require(middle > 0, 52);
+  require(byteAt(@pointerFromInteger<*u8>(middle as u64), 0) == patternAt(1036 * PAGE), 52);
+  require(byteAt(@pointerFromInteger<*u8>(middle as u64), 2 * PAGE - 1) == patternAt(1038 * PAGE - 1), 52);
+  expect(Sys::munmap(middle as u64, 2 * PAGE), 0, 52);
+  Sys::close(huge);
+
+  let hello: u64 = openRead("/disk/hello.txt", 53);
+  let copy: i64 = Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_PRIVATE, hello, 0);
+
+  require(copy > 0, 53);
+
+  let copied: *mut u8 = @pointerFromInteger<*mut u8>(copy as u64);
+
+  require(same(copied as *u8, HELLO as *u8, HELLO_LENGTH), 53);
+  @writeVolatile<u8>(copied, 0x58);
+  require(@readVolatile<u8>(copied) == 0x58, 54);
+  expect(Sys::seek(hello, 0, Sys::SEEK_SET), 0, 54);
+  expect(Sys::read(hello, buffer(), 64), HELLO_LENGTH as i64, 54);
+  require(same(buffer() as *u8, HELLO as *u8, HELLO_LENGTH), 54);
+  expect(Sys::munmap(copy as u64, PAGE), 0, 54);
+
+  let shared: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_SHARED, hello, 0);
+
+  require(shared > 0, 55);
+  require(same(@pointerFromInteger<*u8>(shared as u64), HELLO as *u8, HELLO_LENGTH), 55);
+  expect(Sys::munmap(shared as u64, PAGE), 0, 55);
+  Sys::close(hello);
+}
+
+/// Checks 60-71.
+function checkRefusals(): void {
+  let refused: i64 = 0 - EROFS;
+
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_WRONLY, 0), refused, 60);
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_RDWR, 0), refused, 61);
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), refused, 62);
+  expect(Sys::open("/disk/new.txt" as *u8, Sys::O_CREAT | Sys::O_WRONLY, 0x1A4), refused, 63);
+  expect(Sys::open("/disk/dir/hello.txt" as *u8, Sys::O_CREAT | Sys::O_RDONLY, 0x1A4), refused, 64);
+  expect(Sys::makeDirectory("/disk/newdir" as *u8, 0x1ED), refused, 65);
+  expect(Sys::makeDirectory("/disk/dir" as *u8, 0x1ED), 0 - Sys::EEXIST, 76);
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDONLY, 0x1A4), 0 - Sys::EEXIST, 77);
+
+  let existing: i64 = Sys::open("/disk/hello.txt" as *u8, Sys::O_CREAT | Sys::O_RDONLY, 0x1A4);
+
+  require(existing >= 0, 78);
+  expect(Sys::close(existing as u64), 0, 78);
+  expect(Sys::unlink("/disk/hello.txt" as *u8), refused, 67);
+  expect(Sys::removeDirectory("/disk/lost+found" as *u8), refused, 68);
+
+  let hello: u64 = openRead("/disk/hello.txt", 69);
+
+  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, hello, 0), refused, 69);
+  expect(Sys::write(hello, HELLO as *u8, 1), 0 - Sys::EBADF, 70);
+  Sys::close(hello);
+
+  expect(Sys::removeDirectory("/disk" as *u8), 0 - Sys::EBUSY, 71);
+}
+
+/// Exits 0 when `/disk` does not exist, 1 when it does.
+function checkAbsent(): u64 {
+  let descriptor: i64 = Sys::open("/disk" as *u8, Sys::O_RDONLY, 0);
+
+  if (descriptor != 0 - Sys::ENOENT) {
+    Io::print("disktest: /disk exists without a data disk\n");
+    return 1;
+  }
+
+  Io::print("disktest: no /disk without a data disk\n");
+
+  return 0;
+}
+
+/// Called by `_start` with argc and argv.
+@externName("ignis_main")
+function main(count: u64, values: *u64): u64 {
+  if (count > 1) {
+    if (named(Args::get(values, 1), "absent")) {
+      return checkAbsent();
+    }
+
+    Io::print("disktest: unknown mode\n");
+    return 2;
+  }
+
+  checkSmallFiles();
+  checkListing(20);
+  checkPatterns();
+  checkStats();
+  checkMappings();
+  checkRefusals();
+  checkListing(72);
+  checkText("/disk/hello.txt", HELLO, HELLO_LENGTH, 72);
+
+  Io::print("disktest: reads, listings, fstat, private mappings and the refusal of every change under /disk behave as expected\n");
+
+  return 0;
+}

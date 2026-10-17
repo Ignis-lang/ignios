@@ -34,6 +34,7 @@
 //! | 7    | `NOT_EMPTY`      | | 16   | `ACCESS`         |
 //! | 8    | `INVALID`        | | 17   | `BUSY`           |
 //! | 18   | `NO_CHILD`       | | 19   | `WOULD_BLOCK`    |
+//! | 20   | `READ_ONLY`      | | 21   | `IO`             |
 //!
 //! The table is `kernel/src/syscall/native/status.ign`; numbers never change.
 
@@ -325,6 +326,12 @@ export namespace Sys {
   /// A non-blocking pipe end has no data or no room.
   const WOULD_BLOCK: u64 = 19;
 
+  /// A change under a read-only mount.
+  const READ_ONLY: u64 = 20;
+
+  /// A disk read failed.
+  const IO: u64 = 21;
+
   /// The portable error names, as in the Linux flavour, with native values.
   const ENOENT: i64 = 1;
 
@@ -378,6 +385,12 @@ export namespace Sys {
 
   /// Directory not empty.
   const ENOTEMPTY: i64 = 7;
+
+  /// Read-only file system.
+  const EROFS: i64 = 20;
+
+  /// Input/output error.
+  const EIO: i64 = 21;
 
   /// A call with no arguments.
   function call0(number: u64): Sys::Result {
@@ -681,6 +694,8 @@ export namespace Sys {
       BUSY -> "Device or resource busy",
       NO_CHILD -> "No child processes",
       WOULD_BLOCK -> "Resource temporarily unavailable",
+      READ_ONLY -> "Read-only file system",
+      IO -> "Input/output error",
       _ -> "Unknown error",
     };
   }

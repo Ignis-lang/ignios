@@ -49,12 +49,12 @@
 //! | Offset | Field        | Value here                                            |
 //! |--------|--------------|-------------------------------------------------------|
 //! | 0      | `st_dev`     | 1, the only file system                               |
-//! | 8      | `st_ino`     | the node id                                           |
+//! | 8      | `st_ino`     | the node id; the ext2 inode number for a node of `/disk` |
 //! | 16     | `st_nlink`   | 2 for a directory, 1 otherwise                        |
 //! | 24     | `st_mode`    | `S_IFREG` `0x8000`, `S_IFDIR` `0x4000`, `S_IFCHR` `0x2000` or, for a pipe end, `S_IFIFO` `0x1000`, with the permission bits (0600 for a pipe) |
 //! | 28, 32 | `st_uid`, `st_gid` | 0                                               |
 //! | 40     | `st_rdev`    | `0x501` (major 5, minor 1) for the console, else 0    |
-//! | 48     | `st_size`    | the file size; the bytes buffered in a pipe; 0 otherwise |
+//! | 48     | `st_size`    | the file size; the bytes buffered in a pipe; the inode size of a `/disk` directory; 0 otherwise |
 //! | 56     | `st_blksize` | 4096                                                  |
 //! | 64     | `st_blocks`  | 512-byte blocks: size rounded up                      |
 //! | 72-119 | the three times | 0, there is no clock date yet                      |
@@ -63,7 +63,7 @@
 //!
 //! | Offset | Field      | Size | Value                                        |
 //! |--------|------------|------|----------------------------------------------|
-//! | 0      | `d_ino`    | 8    | the node id                                  |
+//! | 0      | `d_ino`    | 8    | `st_ino` of the entry                        |
 //! | 8      | `d_off`    | 8    | the offset of the next entry (its index)     |
 //! | 16     | `d_reclen` | 2    | this record's length, a multiple of 8        |
 //! | 18     | `d_type`   | 1    | `DT_DIR` 4, `DT_REG` 8, `DT_CHR` 2           |
@@ -335,6 +335,12 @@ namespace Syscall::Linux {
     }
 
     let directory: *mut Fs::Node = (*file).node;
+    let loaded: u64 = Fs::Vfs::loadChildren(directory);
+
+    if (loaded != Fs::Vfs::OK) {
+      return Linux::failureFor(loaded);
+    }
+
     let recordBytes: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::DIRENT);
     let mut written: u64 = 0;
 
@@ -545,7 +551,7 @@ namespace Syscall::Linux {
   /// Fills the STAT part of the scratch area for `node` and copies it to
   /// the user address `buffer`.
   function writeStat(node: *mut Fs::Node, buffer: u64): u64 {
-    return writeStatOf((*node).kind, (*node).id, (*node).mode, (*node).size, buffer);
+    return writeStatOf((*node).kind, Fs::Vfs::inodeNumber(node), (*node).mode, (*node).size, buffer);
   }
 
   /// `writeStat` for the console open file of the standard descriptors,
@@ -598,7 +604,7 @@ namespace Syscall::Linux {
     let typeByte: u8 = kind == Fs::Vfs::DIRECTORY ? DT_DIR : (kind == Fs::Vfs::DEVICE ? DT_CHR : DT_REG);
 
     Lib::Mem::fill(recordBytes, 0, length);
-    putWord(recordBytes, 0, (*node).id);
+    putWord(recordBytes, 0, Fs::Vfs::inodeNumber(node));
     putWord(recordBytes, 8, next);
     *(recordBytes + 16) = (length & 0xFF) as u8;
     *(recordBytes + 17) = (length >> 8) as u8;

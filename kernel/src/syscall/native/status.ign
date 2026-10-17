@@ -33,6 +33,8 @@
 //! | 17   | `BUSY`           | the file or directory is in use                      |
 //! | 18   | `NO_CHILD`       | the process is not a child of the caller, or there is none |
 //! | 19   | `WOULD_BLOCK`    | a non-blocking pipe end has no data or no room       |
+//! | 20   | `READ_ONLY`      | a change under a read-only mount (`/disk`)           |
+//! | 21   | `IO`             | a disk read failed or found a corrupt structure      |
 //!
 //! A write to a pipe with no read end returns no code: it ends the process
 //! with status 141, as on Linux. A pipe wait cut by the end of the process
@@ -107,6 +109,12 @@ namespace Syscall::Native {
   /// A non-blocking pipe end has no data or no room.
   const WOULD_BLOCK: u64 = 19;
 
+  /// A change under a read-only mount.
+  const READ_ONLY: u64 = 20;
+
+  /// A disk read failed or found a corrupt structure.
+  const IO: u64 = 21;
+
   /// The native code of a kernel status code. Anything the table does not
   /// name is `INVALID`.
   function statusFor(status: u64): u64 {
@@ -129,6 +137,8 @@ namespace Syscall::Native {
       Syscall::Core::ACCESS -> ACCESS,
       Syscall::Core::NO_CHILD -> NO_CHILD,
       Fs::Files::WOULD_BLOCK -> WOULD_BLOCK,
+      Fs::Vfs::READ_ONLY -> READ_ONLY,
+      Fs::Vfs::IO -> IO,
       _ -> INVALID,
     };
   }

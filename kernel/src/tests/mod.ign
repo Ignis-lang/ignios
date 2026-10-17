@@ -24,6 +24,7 @@
 //! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end |
 //! | `Tests::Blocks`       | `blocks.ign`        | the block cache: scratch blocks read back, hits, FULL, errors cache nothing, LRU eviction, ext2 magic on the data disk |
 //! | `Tests::Ext2`         | `ext2.ign`          | the ext2 reader on the data disk: mount, root listing, lookups, direct/single/double indirect blocks, refused superblocks |
+//! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache, every change `READ_ONLY`, no block reference or frame leaked |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
 //! | `Tests::Context`      | `context.ign`       | the stack switch, the argument, alignment, registers       |
@@ -56,6 +57,7 @@ import _ from "./heap";
 import _ from "./initramfs";
 import _ from "./locks";
 import _ from "./memory";
+import _ from "./mount";
 import _ from "./open_files";
 import _ from "./page_cache";
 import _ from "./pci";

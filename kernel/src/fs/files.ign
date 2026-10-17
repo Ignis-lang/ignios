@@ -83,6 +83,12 @@
 //! | `DIRECTORY` | fail with `NOT_DIRECTORY` unless the path is a directory     |
 //! | `NONBLOCK`  | a pipe end that would wait returns `WOULD_BLOCK` instead     |
 //!
+//! A node of a read-only mounted disk (`Fs::Vfs::isReadOnly`) opens for
+//! reading only: `WRITE` or `TRUNCATE` on it, and `CREATE` of a new name in
+//! a disk directory, is `READ_ONLY` (Linux `EROFS`). As on Linux, `CREATE`
+//! of an existing name is answered first: `EXCLUSIVE` gives `EXISTS`, and
+//! without it the file opens when nothing else asks for writing.
+//!
 //! ## Status codes
 //!
 //! The `Fs::Vfs` codes, plus these of this module:
@@ -493,8 +499,9 @@ namespace Fs::Files {
   /// lookup or the creation, `TOO_MANY_OPEN` before anything is created,
   /// `NOT_DIRECTORY` for `DIRECTORY` on something else, `IS_DIRECTORY` for
   /// `WRITE` on a directory, `CREATE` on a directory or on a path that ends
-  /// with `/`, `NO_MEMORY`, and `BAD_DESCRIPTOR` for a `table` that is not a
-  /// process slot.
+  /// with `/`, `READ_ONLY` for `WRITE`, `TRUNCATE` or `CREATE` under a
+  /// read-only mount, `NO_MEMORY`, and `BAD_DESCRIPTOR` for a `table` that
+  /// is not a process slot.
   function open(
     table: u64,
     base: *mut Fs::Node,
@@ -564,6 +571,10 @@ namespace Fs::Files {
 
     if ((flags & WRITE) != 0 && (*node).kind == Fs::Vfs::DIRECTORY) {
       return Fs::Vfs::IS_DIRECTORY;
+    }
+
+    if ((flags & (WRITE | TRUNCATE)) != 0 && Fs::Vfs::isReadOnly(node)) {
+      return Fs::Vfs::READ_ONLY;
     }
 
     let kind: u64 = (*node).kind == Fs::Vfs::DEVICE ? CONSOLE : NODE;
@@ -1041,6 +1052,8 @@ namespace Fs::Files {
   /// Finds the last component of `path` under its parent, or creates it as a
   /// regular file. `EXCLUSIVE` turns an existing name into `EXISTS`, and an
   /// existing directory is `IS_DIRECTORY`, as Linux's `open` with `O_CREAT`.
+  /// A new name in a directory of a read-only mount is `READ_ONLY`
+  /// (`Fs::Vfs::create`); an existing one is handled as above.
   function findOrCreate(
     base: *mut Fs::Node,
     path: *u8,
