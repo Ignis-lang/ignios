@@ -16,7 +16,8 @@
 # `make keytest` (types keys and checks the echo), `make shelltest` (types a
 # session of cat, ls, touch and mkdir and checks the output), `make powertest`
 # (reboots, then shuts down), `make clean`. Every boot target attaches the
-# 1 MiB scratch disk build/scratch.img; `DISK=0` boots without it.
+# 1 MiB scratch disk build/scratch.img; `DISK=0` boots without it, `DISK=2`
+# adds a second disk that must not change.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
 IGNIS ?= ignis
@@ -92,10 +93,17 @@ SMP ?= 4
 # a modern virtio-blk device (no legacy interface) whose virtio serial reads
 # `scratch`. Only a disk with that serial is ever written by a self-test.
 # `make DISK=0 ...` boots without it, so the path without a disk stays tested.
+# `make DISK=2 ...` adds a second disk, build/other.img: 1 MiB of random
+# bytes, recreated before every boot, with serial `other`. No test may write
+# it; `run-headless` checks that its sha256 is the same after the boot.
 DISK ?= 1
 SCRATCH_IMAGE := $(BUILD)/scratch.img
+OTHER_IMAGE := $(BUILD)/other.img
+OTHER_SUM := $(BUILD)/other.sha256
+OTHER_DISK := -drive if=none,id=other,file=$(OTHER_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=other,disable-legacy=on,serial=other
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
-	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch)
+	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
 
 QEMU_MACHINE := -machine q35,accel=kvm:tcg -cpu max -m 256M -smp $(SMP) \
 	-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
@@ -192,11 +200,13 @@ $(OVMF_VARS_COPY):
 	@mkdir -p $(BUILD)
 	install -m 644 $(OVMF_VARS) $@
 
-# Writes a fresh scratch disk image. Phony, so every boot starts from zeros.
+# Writes a fresh scratch disk image, and with DISK=2 a fresh other disk and
+# its sha256. Phony, so every boot starts from zeros.
 scratch:
 	@mkdir -p $(BUILD)
 	rm -f $(SCRATCH_IMAGE)
 	truncate -s 1M $(SCRATCH_IMAGE)
+	$(if $(filter 2,$(DISK)),head -c 1048576 /dev/urandom > $(OTHER_IMAGE) && sha256sum $(OTHER_IMAGE) > $(OTHER_SUM))
 
 # Opens a QEMU window. The serial port is connected to the terminal.
 run: $(IMAGE) $(OVMF_VARS_COPY) scratch
@@ -211,6 +221,10 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_FLAGS) -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
 	cat $(SERIAL_LOG)
+	if [ "$(DISK)" = 2 ]; then \
+		sha256sum -c --quiet $(OTHER_SUM) \
+			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "other", features version_1 flush, ' $(SERIAL_LOG); \
+	fi
 	grep -q 'IgniOS booting' $(SERIAL_LOG)
 	grep -q '^ IgniOS ' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
@@ -253,7 +267,9 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch
 		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 2048 sectors, serial "scratch", features version_1 flush, interrupt gsi [0-9]* vector 0x34' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block self-test ok, 64 sectors written and read back' $(SERIAL_LOG) \
-			&& grep -q '^virtio: block interrupt self-test ok, [0-9]* interrupts for 16 requests, [0-9]* woke a parked waiter, [0-9]* extra reads' $(SERIAL_LOG); \
+			&& grep -q '^virtio: block interrupt self-test ok, [0-9]* interrupts for 16 requests, [0-9]* woke a parked waiter, [0-9]* extra reads' $(SERIAL_LOG) \
+			&& grep -q '^virtio: block polling self-test ok' $(SERIAL_LOG) \
+			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 

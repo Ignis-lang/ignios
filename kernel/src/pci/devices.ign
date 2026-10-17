@@ -90,6 +90,10 @@ record PciDevicesState {
 
   /// Capabilities per function: `MAX_CAPABILITIES` entries each.
   static mut capabilityCounts: u8[32];
+
+  /// The command register as read back while the function's BARs were
+  /// sized, for `Tests::Pci` to check that decoding was off.
+  static mut sizingCommands: u16[32];
   static mut capabilityIds: u8[512];
   static mut capabilityOffsets: u8[512];
 }
@@ -146,6 +150,9 @@ namespace Pci::Devices {
 
   /// Command bit 2: the function may master the bus (DMA).
   const COMMAND_BUS_MASTER: u16 = 0x4;
+
+  /// Command bit 10: the function may not assert its INTx line.
+  const COMMAND_INTX_DISABLE: u16 = 0x400;
 
   /// Status bit 4: the function has a capability list.
   const STATUS_CAPABILITIES: u16 = 0x10;
@@ -336,17 +343,43 @@ namespace Pci::Devices {
   }
 
   /// Turns on memory decoding and bus mastering in the command register of
-  /// function `index`, for a driver that is about to use its BARs and DMA.
+  /// function `index`, for a driver that is about to use its BARs and DMA,
+  /// and clears the INTx-disable bit the firmware may have left set.
   function enable(index: u64): void {
     let command: u16 = readConfigWord(index, COMMAND_OFFSET);
 
-    setCommand(index, command | COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER);
+    setCommand(index, (command | COMMAND_MEMORY_SPACE | COMMAND_BUS_MASTER) & ~COMMAND_INTX_DISABLE);
+  }
+
+  /// Sets or clears the INTx-disable bit of function `index`.
+  function setInterruptDisabled(index: u64, disabled: boolean): void {
+    let command: u16 = readConfigWord(index, COMMAND_OFFSET);
+
+    if (disabled) {
+      setCommand(index, command | COMMAND_INTX_DISABLE);
+    } else {
+      setCommand(index, command & ~COMMAND_INTX_DISABLE);
+    }
+  }
+
+  /// The command register of function `index` as read back while its BARs
+  /// were sized (0 for a function without BARs). Writing all ones to a BAR
+  /// with decoding on would move its window over other addresses, which
+  /// QEMU does not show, so this is what makes the sizing order checkable.
+  function sizingCommand(index: u64): u16 {
+    return PciDevicesState::sizingCommands[index];
+  }
+
+  /// The command register of function `index`.
+  function commandRegister(index: u64): u16 {
+    return readConfigWord(index, COMMAND_OFFSET);
   }
 
   /// Maps memory BAR `bar` of function `index` uncached and returns the
   /// virtual address of its first byte. A second call returns the same
-  /// address. Returns `NO_MAPPING` for a BAR that is not memory, that does not
-  /// fit in the region, or whose pages cannot be mapped.
+  /// address. Returns `NO_MAPPING` for a BAR that is not memory, that the
+  /// firmware left unassigned (base 0) or that has size 0, or that does not
+  /// fit in the region.
   function mapBar(index: u64, bar: u64): u64 {
     if (index >= PciDevicesState::count || bar >= MAX_BARS || !barIsMemory(index, bar)) {
       return NO_MAPPING;
@@ -362,7 +395,7 @@ namespace Pci::Devices {
     let pages: u64 = (PciDevicesState::barSizes[slot] + PAGE_SIZE - 1) / PAGE_SIZE;
     let start: u64 = PciDevicesState::nextMapping;
 
-    if (base % PAGE_SIZE != 0 || pages == 0 || start + pages * PAGE_SIZE > MAPPING_BASE + MAPPING_LIMIT) {
+    if (base == 0 || base % PAGE_SIZE != 0 || pages == 0 || start + pages * PAGE_SIZE > MAPPING_BASE + MAPPING_LIMIT) {
       return NO_MAPPING;
     }
 
@@ -595,6 +628,8 @@ namespace Pci::Devices {
   function sizeBars(index: u64): void {
     let bars: u64 = barCount(index);
 
+    PciDevicesState::sizingCommands[index] = 0;
+
     if (bars == 0) {
       return;
     }
@@ -602,6 +637,7 @@ namespace Pci::Devices {
     let command: u16 = readConfigWord(index, COMMAND_OFFSET);
 
     setCommand(index, command & ~(COMMAND_IO_SPACE | COMMAND_MEMORY_SPACE));
+    PciDevicesState::sizingCommands[index] = readConfigWord(index, COMMAND_OFFSET);
 
     let mut bar: u64 = 0;
 

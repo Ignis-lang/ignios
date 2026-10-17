@@ -6,9 +6,12 @@
 //! ## Overview
 //!
 //! The scan must have found the host bridge (class 06.00). Every BAR must
-//! read back the value it had before `Pci::Devices::scan` sized it. When a
-//! modern virtio-blk function (1af4:1042) is present there must be exactly
-//! one, with revision 1 or above, a memory BAR and a capability list that
+//! read back the value it had before `Pci::Devices::scan` sized it, and the
+//! command register read back during the sizing must have had I/O and
+//! memory decoding off (`Pci::Devices::sizingCommand`: with decoding on the
+//! all-ones write would move the BAR over other addresses for a moment,
+//! which QEMU does not make visible). Every modern virtio-blk function
+//! (1af4:1042, one per attached disk) must have revision 1 or above, a memory BAR and a capability list that
 //! holds vendor-specific capabilities (id 0x09) of every configuration type
 //! the driver needs: common 1, notify 2, ISR 3 and device 4. The BAR of the
 //! common configuration is mapped and its first dword read. Without the
@@ -44,19 +47,19 @@ namespace Tests::Pci {
   function run(): void {
     checkHostBridge();
     checkBarsRestored();
+    checkSizingDecodeOff();
 
-    let first: u64 = Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, 0);
+    let mut index: u64 = Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, 0);
 
-    if (first == Pci::Devices::NOT_FOUND) {
+    if (index == Pci::Devices::NOT_FOUND) {
       Drivers::Console::writeLine("pci: self-test ok, no virtio-blk device present");
       return;
     }
 
-    if (Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, first + 1) != Pci::Devices::NOT_FOUND) {
-      @panic("pci self-test: more than one virtio-blk function");
+    while (index != Pci::Devices::NOT_FOUND) {
+      checkVirtioBlock(index);
+      index = Pci::Devices::find(VIRTIO_VENDOR, VIRTIO_BLOCK_DEVICE, index + 1);
     }
-
-    checkVirtioBlock(first);
 
     Drivers::Console::writeLine("pci: self-test ok, virtio-blk checked");
   }
@@ -92,6 +95,22 @@ namespace Tests::Pci {
         }
 
         bar += 1;
+      }
+
+      index += 1;
+    }
+  }
+
+  /// Panics when a function with BARs had I/O or memory decoding on while
+  /// they were sized.
+  function checkSizingDecodeOff(): void {
+    let mut index: u64 = 0;
+
+    while (index < Pci::Devices::count()) {
+      let decode: u16 = Pci::Devices::COMMAND_IO_SPACE | Pci::Devices::COMMAND_MEMORY_SPACE;
+
+      if (Pci::Devices::barCount(index) != 0 && (Pci::Devices::sizingCommand(index) & decode) != 0) {
+        @panic("pci self-test: BARs were sized with decoding on");
       }
 
       index += 1;

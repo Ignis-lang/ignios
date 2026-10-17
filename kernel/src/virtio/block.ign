@@ -28,7 +28,22 @@
 //! `avail.idx`, fence, notify). `wait` waits until `used.idx` moves past the
 //! last seen value, at most `TIMEOUT_TICKS` ticks, and then reads the status
 //! byte. `request` is the two under the disk's mutex
-//! (`Lib::MutexRank::VIRTIO_BLOCK`).
+//! (`Lib::MutexRank::VIRTIO_BLOCK`); it checks that the disk is usable again
+//! once it holds the mutex, so a request queued behind one that timed out
+//! returns `NOT_READY` instead of reaching the device.
+//!
+//! ## Deadlines
+//!
+//! Every deadline is a `Time::Timer::cycleDeadline`: a time stamp counter
+//! value `TIMEOUT_TICKS` ticks ahead, at the rate the timer calibration
+//! measured. The tick counter moves only while CPU 0 takes interrupts, and
+//! the boot thread runs with them off, so a tick deadline would never
+//! expire there and a stuck device would hang the boot; the TSC advances
+//! either way. The polling wait and the interrupt-mode wait both test the
+//! cycle deadline. A parked waiter still sleeps until a tick deadline
+//! (`parkUntil` counts ticks), which is reached because a parked thread's
+//! processor runs other threads or the idle loop with interrupts on; the
+//! cycle deadline then decides the timeout when it wakes.
 //!
 //! ## Interrupts
 //!
@@ -40,7 +55,9 @@
 //! and onto the PIRQ's own pin: by experiment, GSI 11 and GSI 23 (PIRQH)
 //! deliver, GSI 16-22 do not. The PIRQ pin is what ACPI's `_PRT` would name;
 //! the kernel has no AML interpreter, so it uses the Interrupt Line (D5),
-//! which relies on the chipset mirroring PIRQ levels onto ISA pins.
+//! which relies on the chipset mirroring PIRQ levels onto ISA pins. A line
+//! below 16 is translated through the MADT interrupt source overrides into
+//! a GSI (`gsiOfLine`); on q35 none moves line 11.
 //! A line of 0 or 0xFF, or a GSI no IOAPIC serves, leaves the disk polling
 //! (D5); the boot line says which.
 //!
@@ -51,10 +68,10 @@
 //!   loop:                                      for every started disk:
 //!     lockIrq(completion)                        isr := read ISR (lowers INTx)
 //!     used.idx moved? -> unlock, done            if isr bit 0:
-//!     waiter := this thread                        lockIrq(completion)
-//!     unlockIrq(completion)                        interrupts += 1
-//!     parkUntil(deadline)                          waiter parked? parkedWakes += 1
-//!     past the deadline? -> TIMEOUT                wake(waiter)
+//!     past the cycle deadline? -> TIMEOUT        lockIrq(completion)
+//!     waiter := this thread                        interrupts += 1
+//!     unlockIrq(completion)                        waiter parked? parkedWakes += 1
+//!     parkUntil(tick deadline)                     wake(waiter)
 //!                                                  unlockIrq(completion)
 //! ```
 //!
@@ -92,6 +109,7 @@
 //! `capacity` is the le64 at device configuration offset 0, in 512-byte
 //! sectors. The serial is the GET_ID answer up to its first zero byte.
 
+import Acpi from "@acpi";
 import Apic from "@apic";
 import Arch from "@arch";
 import Boot from "@boot";
@@ -133,6 +151,12 @@ record VirtioBlockState {
 
   /// 1 once a request timed out: the disk takes no more requests.
   static mut broken: u8[4];
+
+  /// 1 while a routed disk is forced to poll (`setPolling`).
+  static mut polling: u8[4];
+
+  /// Entries to `handleInterrupt`, shared or not.
+  static mut vectorEntries: u64 = 0;
 }
 
 /// The block API.
@@ -167,7 +191,8 @@ namespace Virtio::Block {
   /// Value the status byte holds until the device writes it.
   const STATUS_PENDING: u8 = 0xFF;
 
-  /// Ticks `wait` waits before it gives up (1 s at 100 Hz).
+  /// Ticks `wait` waits before it gives up (1 s at 100 Hz), measured on the
+  /// time stamp counter (see "Deadlines").
   const TIMEOUT_TICKS: u64 = 100;
 
   /// The interrupt vector of every disk in interrupt mode, the first free
@@ -279,7 +304,9 @@ namespace Virtio::Block {
     return request(disk, T_GET_ID, 0, buffer, ID_LENGTH);
   }
 
-  /// One request under the disk's mutex: `submit` then `wait`.
+  /// One request under the disk's mutex: `submit` then `wait`. The disk is
+  /// checked again under the mutex: the thread that held it may have marked
+  /// it unusable.
   function request(disk: u64, kind: u32, sector: u64, buffer: u64, length: u64): u64 {
     if (!isReady(disk)) {
       return NOT_READY;
@@ -288,6 +315,12 @@ namespace Virtio::Block {
     let lock: *mut Sched::Mutex = lockOf(disk);
 
     Sched::Mutex::lock(lock);
+
+    if (!isReady(disk)) {
+      Sched::Mutex::unlock(lock);
+      return NOT_READY;
+    }
+
     submit(disk, kind, sector, buffer, length);
     let result: u64 = wait(disk);
     Sched::Mutex::unlock(lock);
@@ -333,11 +366,11 @@ namespace Virtio::Block {
   /// next `wait` would take it for its own, so the disk is marked unusable.
   function wait(disk: u64): u64 {
     let expected: u16 = VirtioBlockState::lastUsed[disk] + 1;
-    let deadline: u64 = Time::Timer::ticks() + TIMEOUT_TICKS;
+    let deadline: u64 = Time::Timer::cycleDeadline(TIMEOUT_TICKS);
     let mut done: boolean = false;
 
     if (usesInterrupt(disk)) {
-      done = sleepUntilUsed(disk, expected, deadline);
+      done = sleepUntilUsed(disk, expected, Time::Timer::ticks() + TIMEOUT_TICKS, deadline);
     } else {
       done = pollUntilUsed(disk, expected, deadline);
     }
@@ -364,10 +397,11 @@ namespace Virtio::Block {
     return IOERR;
   }
 
-  /// Spins on `used.idx` until it reads `expected`. False past `deadline`.
+  /// Spins on `used.idx` until it reads `expected`. False past the cycle
+  /// `deadline`.
   function pollUntilUsed(disk: u64, expected: u16, deadline: u64): boolean {
     while (Virtio::Device::usedIndex(disk) != expected) {
-      if (Time::Timer::ticks() > deadline) {
+      if (Time::Timer::cycleDeadlinePassed(deadline)) {
         return false;
       }
 
@@ -378,8 +412,9 @@ namespace Virtio::Block {
   }
 
   /// Parks until `used.idx` reads `expected`; `handleInterrupt` wakes the
-  /// thread. False past `deadline`. See "Interrupts" in the module header.
-  function sleepUntilUsed(disk: u64, expected: u16, deadline: u64): boolean {
+  /// thread, or the tick deadline `wakeTick` ends the park. False past the
+  /// cycle `deadline`. See "Interrupts" and "Deadlines" in the module header.
+  function sleepUntilUsed(disk: u64, expected: u16, wakeTick: u64, deadline: u64): boolean {
     let completion: *mut Arch::SpinLock = completionOf(disk);
 
     while (true) {
@@ -391,7 +426,7 @@ namespace Virtio::Block {
         return true;
       }
 
-      if (Time::Timer::ticks() > deadline) {
+      if (Time::Timer::cycleDeadlinePassed(deadline)) {
         VirtioBlockState::waiterIds[disk] = Sched::Thread::NO_THREAD;
         Arch::Spin::unlockIrq(completion);
         return false;
@@ -401,7 +436,7 @@ namespace Virtio::Block {
       VirtioBlockState::waiterSlots[disk] = Sched::Scheduler::currentSlot();
       Arch::Spin::unlockIrq(completion);
 
-      Sched::Scheduler::parkUntil(deadline + 1);
+      Sched::Scheduler::parkUntil(wakeTick + 1);
     }
 
     return false;
@@ -412,10 +447,12 @@ namespace Virtio::Block {
   /// line, and wakes the waiter of each disk whose queue bit was set. A
   /// shared interrupt that was not a disk's sets no bit and does nothing.
   function handleInterrupt(): void {
+    Arch::Cpu::atomicAdd(@integerFromPointer(&mut VirtioBlockState::vectorEntries as *mut u64), 1);
+
     let mut disk: u64 = 0;
 
     while (disk < Virtio::Device::count()) {
-      if (usesInterrupt(disk) && (Virtio::Device::readIsr(disk) & ISR_QUEUE) != 0) {
+      if (isRouted(disk) && (Virtio::Device::readIsr(disk) & ISR_QUEUE) != 0) {
         completed(disk);
       }
 
@@ -445,7 +482,58 @@ namespace Virtio::Block {
 
   /// True when `disk` completes by interrupt.
   function usesInterrupt(disk: u64): boolean {
+    return isRouted(disk) && VirtioBlockState::polling[disk] == 0;
+  }
+
+  /// True when the interrupt of `disk` is routed, polling forced or not.
+  function isRouted(disk: u64): boolean {
     return disk < Virtio::Device::count() && VirtioBlockState::routed[disk] != 0;
+  }
+
+  /// Entries to the handler of `VECTOR` so far, for every device on the
+  /// line, including entries that found no ISR bit set.
+  function vectorEntryCount(): u64 {
+    return @readVolatile<u64>(&mut VirtioBlockState::vectorEntries as *mut u64);
+  }
+
+  /// Test hook: forces a routed `disk` to poll (`on`) or back to interrupt
+  /// mode. While it polls, the function's INTx-disable bit is set, so the
+  /// device raises no interrupt; going back reads the ISR first, so the
+  /// completions it set meanwhile do not raise a stale interrupt. Call it
+  /// with no request in flight.
+  function setPolling(disk: u64, on: boolean): void {
+    let pci: u64 = Virtio::Device::pciIndex(disk);
+
+    if (on) {
+      Pci::Devices::setInterruptDisabled(pci, true);
+      VirtioBlockState::polling[disk] = 1;
+      return;
+    }
+
+    let _stale: u8 = Virtio::Device::readIsr(disk);
+
+    VirtioBlockState::polling[disk] = 0;
+    Pci::Devices::setInterruptDisabled(pci, false);
+  }
+
+  /// Test hook: waits under the disk's mutex for a completion that was
+  /// never submitted, which must end in `TIMEOUT`, and returns the result.
+  /// Nothing can complete late, so the disk is usable again afterwards.
+  function waitWithoutRequest(disk: u64): u64 {
+    let lock: *mut Sched::Mutex = lockOf(disk);
+
+    Sched::Mutex::lock(lock);
+    let result: u64 = wait(disk);
+    VirtioBlockState::broken[disk] = 0;
+    Sched::Mutex::unlock(lock);
+
+    return result;
+  }
+
+  /// Test hook: marks `disk` unusable (`on`), as a timeout does, or usable
+  /// again. Call it with no request in flight.
+  function markBroken(disk: u64, on: boolean): void {
+    VirtioBlockState::broken[disk] = on ? 1 : 0;
   }
 
   /// The GSI of a disk in interrupt mode.
@@ -486,10 +574,25 @@ namespace Virtio::Block {
       return;
     }
 
-    if (Apic::Ioapic::route(line as u32, VECTOR as u8, true, true)) {
-      VirtioBlockState::gsis[disk] = line as u32;
+    let gsi: u32 = gsiOfLine(line);
+
+    if (Apic::Ioapic::route(gsi, VECTOR as u8, true, true)) {
+      VirtioBlockState::gsis[disk] = gsi;
       VirtioBlockState::routed[disk] = 1;
     }
+  }
+
+  /// The GSI of PCI Interrupt Line `line`. A line below 16 is an ISA IRQ
+  /// number, which a MADT interrupt source override may move to another GSI
+  /// (as `Apic::Ioapic::routeIsa` does); a larger one is taken as a GSI. The
+  /// override's polarity and trigger mode are not used: a PCI line is
+  /// level-triggered and active low whatever the ISA override says.
+  function gsiOfLine(line: u8): u32 {
+    if (line < 16) {
+      return Acpi::Madt::isaIrqGsi(line);
+    }
+
+    return line as u32;
   }
 
   /// Gives `disk` its request frame, mutex and interrupt, reads its serial
@@ -502,6 +605,7 @@ namespace Virtio::Block {
     VirtioBlockState::parkedWakes[disk] = 0;
     VirtioBlockState::broken[disk] = 0;
     VirtioBlockState::routed[disk] = 0;
+    VirtioBlockState::polling[disk] = 0;
     Sched::Mutex::initialize(lockOf(disk), Lib::MutexRank::VIRTIO_BLOCK);
     Arch::Spin::initialize(completionOf(disk), Lib::Rank::VIRTIO_COMPLETION);
 

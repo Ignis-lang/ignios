@@ -36,6 +36,18 @@
 //! The measured rate depends on the machine and on how QEMU is accelerated, so
 //! the initial count differs between runs.
 //!
+//! ## Cycle Deadlines
+//!
+//! The tick counter only moves while the boot processor takes interrupts,
+//! so a wait that runs with them off (the boot thread does) never reaches a
+//! tick deadline. The same 50 ms measurement also reads the time stamp
+//! counter at its start and end, which gives `cyclesPerTick`, the TSC counts
+//! of one tick. `cycleDeadline(ticks)` and `cycleDeadlinePassed` measure a
+//! wait in TSC counts instead, which advance with interrupts off. QEMU and
+//! current processors keep the TSC at a constant rate and synchronized
+//! across processors, so a deadline taken on one processor holds on
+//! another; the kernel does not check CPUID for an invariant TSC.
+//!
 //! See concept doc 12.
 
 import Apic from "@apic";
@@ -56,6 +68,9 @@ record TimerState {
 
   /// The interrupt vector the timer raises.
   static mut vector: u64 = 0;
+
+  /// Time stamp counter counts per tick.
+  static mut cyclesPerTick: u64 = 0;
 }
 
 /// The timer API.
@@ -82,6 +97,7 @@ namespace Time::Timer {
     Apic::Lapic::startTimerOneShotMasked(CALIBRATION_START);
     Arch::Pit::startCountdown(CALIBRATION_COUNT as u16);
 
+    let cyclesBefore: u64 = Arch::Cpu::readTimestamp();
     let mut polls: u64 = 0;
 
     while (!Arch::Pit::hasExpired()) {
@@ -93,6 +109,7 @@ namespace Time::Timer {
     }
 
     let elapsed: u64 = (CALIBRATION_START - Apic::Lapic::timerCurrentCount()) as u64;
+    let cycles: u64 = Arch::Cpu::readTimestamp() - cyclesBefore;
 
     Apic::Lapic::stopTimer();
     Arch::Pit::stop();
@@ -107,6 +124,11 @@ namespace Time::Timer {
     TimerState::countRate = countRate;
     TimerState::initialCount = initialCount;
     TimerState::vector = vector as u64;
+    TimerState::cyclesPerTick = cycles * Arch::Pit::FREQUENCY / CALIBRATION_COUNT / FREQUENCY;
+
+    if (TimerState::cyclesPerTick == 0) {
+      @panic("timer: the time stamp counter did not advance during the calibration");
+    }
 
     Apic::Lapic::startTimerPeriodic(vector, initialCount as u32);
   }
@@ -140,6 +162,22 @@ namespace Time::Timer {
     let current: u64 = @readVolatile<u64>(&mut TimerState::ticks as *mut u64);
 
     @writeVolatile<u64>(&mut TimerState::ticks as *mut u64, current + 1);
+  }
+
+  /// Time stamp counter counts per tick.
+  function cyclesPerTick(): u64 {
+    return TimerState::cyclesPerTick;
+  }
+
+  /// The time stamp counter value `ticks` ticks from now. A wait compares it
+  /// with `cycleDeadlinePassed`, which works with interrupts off.
+  function cycleDeadline(ticks: u64): u64 {
+    return Arch::Cpu::readTimestamp() + ticks * TimerState::cyclesPerTick;
+  }
+
+  /// True once the time stamp counter is past `deadline`.
+  function cycleDeadlinePassed(deadline: u64): boolean {
+    return Arch::Cpu::readTimestamp() > deadline;
   }
 
   /// Ticks since the timer started.

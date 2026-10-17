@@ -30,22 +30,66 @@
 //! (`Virtio::Block::parkedWakeCount`), so the waits slept instead of
 //! spinning. QEMU may complete a request before the waiter first checks
 //! `used.idx`, and then that wait does not park: when none of the 16 parked,
-//! the test reads sector 0 again, at most 64 times, until one does, so the
+//! the test reads sector 0 again, at most 256 times, until one does, so the
 //! number of parked wakes varies and the line prints it. Last, it checks
 //! that the 16 requests took less than `Virtio::Block::TIMEOUT_TICKS` in all: a
 //! waiter the interrupt did not wake would sleep to its deadline on every
 //! request.
 //!
+//! The queue must have at most 16 entries (D4), and the handler of vector
+//! 0x34 must have been entered exactly as often as the disk interrupted
+//! during the 16 requests: an end of interrupt sent before the ISR read
+//! leaves the level line asserted and the IOAPIC delivers it again, an
+//! entry that finds no ISR bit.
+//!
 //! ```text
 //!   virtio: block interrupt self-test ok, N interrupts for 16 requests, M woke a parked waiter, E extra reads
+//! ```
+//!
+//! ## Polling and Timeouts
+//!
+//! With interrupts off, the test forces the disk to poll
+//! (`Virtio::Block::setPolling`) and repeats the write and read, the flush
+//! and the read past the end; the disk must raise no interrupt meanwhile.
+//! Then `Virtio::Block::waitWithoutRequest` waits for a completion nobody
+//! submitted, once polling and once in interrupt mode, still with
+//! interrupts off: each must return TIMEOUT after `TIMEOUT_TICKS` worth of
+//! time stamp counts and before three times that. A tick deadline never
+//! expires here, because the tick counter does not move with interrupts
+//! off; the driver's deadlines are on the time stamp counter.
+//!
+//! ```text
+//!   virtio: block polling self-test ok
+//! ```
+//!
+//! ## Broken Disk
+//!
+//! The test holds the disk's mutex, starts a thread that reads a sector and
+//! so blocks on it, marks the disk broken (`Virtio::Block::markBroken`) and
+//! releases the mutex: the reader must get NOT_READY, not reach the device.
+//! Then the disk is marked usable again and must read.
+//!
+//! ```text
+//!   virtio: block broken disk self-test ok
 //! ```
 
 import Arch from "@arch";
 import Boot from "@boot";
 import Drivers from "@drivers";
 import Mm from "@mm";
+import Sched from "@sched";
 import Time from "@time";
 import Virtio from "@virtio";
+
+/// What the reader thread of `checkBrokenQueue` uses and reports.
+record VirtioBlockTestState {
+  static mut disk: u64 = 0;
+  static mut buffer: u64 = 0;
+  static mut result: u64 = 0;
+
+  /// The frame `scratchFrame` keeps; never freed.
+  static mut frame: u64 = 0;
+}
 
 namespace Tests::VirtioBlock {
   /// Serial of the scratch disk.
@@ -58,7 +102,7 @@ namespace Tests::VirtioBlock {
   const TEST_SECTORS: u64 = 64;
 
   /// Most one-sector reads `readUntilParked` tries.
-  const MAX_EXTRA_READS: u64 = 64;
+  const MAX_EXTRA_READS: u64 = 256;
 
   /// Runs the checks with interrupts on, and turns them off again (the boot
   /// thread runs with them off). Panics on the first violation.
@@ -82,6 +126,11 @@ namespace Tests::VirtioBlock {
       @panic("virtio self-test: the scratch disk is not in interrupt mode");
     }
 
+    if (Virtio::Device::queueSize(disk) == 0 || Virtio::Device::queueSize(disk) > Virtio::Device::MAX_QUEUE_SIZE) {
+      @panic("virtio self-test: the queue is not capped at 16 entries");
+    }
+
+    let entriesBefore: u64 = Virtio::Block::vectorEntryCount();
     let interruptsBefore: u64 = Virtio::Block::interruptCount(disk);
     let parkedBefore: u64 = Virtio::Block::parkedWakeCount(disk);
     let ticksBefore: u64 = Time::Timer::ticks();
@@ -101,6 +150,10 @@ namespace Tests::VirtioBlock {
 
     if (interrupts > requests) {
       @panic("virtio self-test: more interrupts than requests, the line was not lowered");
+    }
+
+    if (Virtio::Block::vectorEntryCount() - entriesBefore != interrupts) {
+      @panic("virtio self-test: the vector was entered more often than the disk interrupted, the line was re-delivered");
     }
 
     let parked: u64 = Virtio::Block::parkedWakeCount(disk) - parkedBefore;
@@ -133,6 +186,140 @@ namespace Tests::VirtioBlock {
     Drivers::Console::putText(" extra reads");
     Drivers::Console::put(Drivers::Console::NEWLINE);
     Drivers::Console::release(held);
+
+    checkPolling(disk);
+    checkBrokenQueue(disk);
+  }
+
+  /// The write and read, the flush and the read past the end again with
+  /// the disk forced to poll and interrupts off, then a wait for a request
+  /// never submitted, which must end in TIMEOUT. The disk must raise no
+  /// interrupt meanwhile.
+  function checkPolling(disk: u64): void {
+    if (Arch::Cpu::interruptsEnabled()) {
+      @panic("virtio self-test: the polling test must run with interrupts off");
+    }
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let interruptsBefore: u64 = Virtio::Block::interruptCount(disk);
+
+    Virtio::Block::setPolling(disk, true);
+
+    if (Virtio::Block::usesInterrupt(disk)) {
+      @panic("virtio self-test: setPolling did not leave interrupt mode");
+    }
+
+    checkWriteRead(disk);
+
+    if (Virtio::Block::hasFlush(disk) && Virtio::Block::flush(disk) != Virtio::Block::OK) {
+      @panic("virtio self-test: flush failed while polling");
+    }
+
+    checkPastEnd(disk);
+    checkTimeout(disk, false);
+
+    Virtio::Block::setPolling(disk, false);
+
+    if (Virtio::Block::interruptCount(disk) != interruptsBefore) {
+      @panic("virtio self-test: the disk interrupted while it was polling");
+    }
+
+    if (Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("virtio self-test: frames leaked while polling");
+    }
+
+    if (!Virtio::Block::usesInterrupt(disk) || Virtio::Block::read(disk, 0, 1, scratchFrame()) != Virtio::Block::OK) {
+      @panic("virtio self-test: the disk did not go back to interrupt mode");
+    }
+
+    checkTimeout(disk, true);
+
+    Drivers::Console::writeLine("virtio: block polling self-test ok");
+  }
+
+  /// A wait for a completion nobody submitted must return TIMEOUT, with
+  /// interrupts off, after its deadline and before three times it, measured
+  /// on the time stamp counter. `interruptMode` says which wait the disk
+  /// uses, only to check it.
+  function checkTimeout(disk: u64, interruptMode: boolean): void {
+    if (Virtio::Block::usesInterrupt(disk) != interruptMode || Arch::Cpu::interruptsEnabled()) {
+      @panic("virtio self-test: the timeout check runs in the wrong mode");
+    }
+
+    let limit: u64 = Virtio::Block::TIMEOUT_TICKS * Time::Timer::cyclesPerTick();
+    let start: u64 = Arch::Cpu::readTimestamp();
+
+    if (Virtio::Block::waitWithoutRequest(disk) != Virtio::Block::TIMEOUT) {
+      @panic("virtio self-test: a wait with nothing submitted did not time out");
+    }
+
+    let elapsed: u64 = Arch::Cpu::readTimestamp() - start;
+
+    if (elapsed < limit || elapsed > 3 * limit) {
+      @panic("virtio self-test: a wait with nothing submitted did not end at its deadline");
+    }
+
+    if (!Virtio::Block::isReady(disk)) {
+      @panic("virtio self-test: the disk stayed unusable after the timeout hook");
+    }
+  }
+
+  /// A reader queued on the disk's mutex while another thread marks the
+  /// disk broken must get NOT_READY once it has the mutex. The disk is
+  /// usable again afterwards.
+  function checkBrokenQueue(disk: u64): void {
+    let lock: *mut Sched::Mutex = Virtio::Block::lockOf(disk);
+
+    VirtioBlockTestState::disk = disk;
+    VirtioBlockTestState::result = Virtio::Block::OK;
+    VirtioBlockTestState::buffer = scratchFrame();
+
+    Sched::Mutex::lock(lock);
+
+    let reader: u64 = Sched::Scheduler::spawn(Arch::ContextAsm::ignis_function_address(brokenReader), 0);
+    let mut waited: u64 = 0;
+
+    while (Sched::Wait::isEmpty(&mut (*lock).waiters as *mut Sched::WaitQueue)) {
+      if (waited == 100) {
+        @panic("virtio self-test: the reader never queued on the disk mutex");
+      }
+
+      Sched::Scheduler::sleep(1);
+      waited += 1;
+    }
+
+    Virtio::Block::markBroken(disk, true);
+    Sched::Mutex::unlock(lock);
+    Sched::Scheduler::join(reader);
+    Virtio::Block::markBroken(disk, false);
+
+    if (VirtioBlockTestState::result != Virtio::Block::NOT_READY) {
+      @panic("virtio self-test: a request queued behind a broken disk was submitted");
+    }
+
+    if (Virtio::Block::read(disk, 0, 1, scratchFrame()) != Virtio::Block::OK) {
+      @panic("virtio self-test: the disk did not recover from markBroken");
+    }
+
+    Drivers::Console::writeLine("virtio: block broken disk self-test ok");
+  }
+
+  /// Reads one sector of the test disk and records the result.
+  function brokenReader(argument: u64): void {
+    VirtioBlockTestState::result = Virtio::Block::read(VirtioBlockTestState::disk, 0, 1, VirtioBlockTestState::buffer);
+  }
+
+  /// A frame kept for the one-sector reads of the tests.
+  function scratchFrame(): u64 {
+    if (VirtioBlockTestState::frame == Mm::Pmm::NO_FRAME) {
+      VirtioBlockTestState::frame = Mm::Pmm::allocateFrame();
+
+      if (VirtioBlockTestState::frame == Mm::Pmm::NO_FRAME) {
+        @panic("virtio self-test: no frames");
+      }
+    }
+
+    return VirtioBlockTestState::frame;
   }
 
   /// Reads sector 0 until an interrupt finds the waiter parked, at most

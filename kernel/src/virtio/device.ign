@@ -45,7 +45,9 @@
 //! and DRIVER, accepts `VIRTIO_F_VERSION_1` (bit 32, required) and
 //! `VIRTIO_BLK_F_FLUSH` (bit 9, when offered) and nothing else, sets
 //! FEATURES_OK and reads it back, sets up queue 0, routes the configuration
-//! and queue 0 to `NO_VECTOR` and sets DRIVER_OK. On a failure it sets
+//! and queue 0 to `NO_VECTOR` and sets DRIVER_OK. The reset wait is a
+//! `Time::Timer::cycleDeadline` of `RESET_TICKS`, so it expires with
+//! interrupts off. On a failure it sets
 //! FAILED, logs `virtio: blk BB:DD.F failed: REASON` and leaves the device.
 //!
 //! ## Queue Layout
@@ -156,14 +158,15 @@ namespace Virtio::Device {
   const DESC_F_NEXT: u16 = 1;
   const DESC_F_WRITE: u16 = 2;
 
-  /// Ticks `start` waits for a reset to read back 0.
+  /// Ticks `start` waits for a reset to read back 0, measured on the time
+  /// stamp counter (`Time::Timer::cycleDeadline`).
   const RESET_TICKS: u64 = 100;
 
   /// Size of a page and a frame.
   const PAGE_SIZE: u64 = 4096;
 
   /// Finds and starts every modern virtio-blk function, logging each one.
-  /// Returns how many started. Needs the timer running (the reset wait).
+  /// Returns how many started. Needs the timer calibrated (the reset wait).
   function startAll(): u64 {
     let mut index: u64 = Pci::Devices::find(VENDOR, BLOCK_DEVICE, 0);
     let mut started: u64 = 0;
@@ -323,10 +326,12 @@ namespace Virtio::Device {
 
     write8(common, DEVICE_STATUS, 0);
 
-    let deadline: u64 = Time::Timer::ticks() + RESET_TICKS;
+    // A cycle deadline: the boot thread runs with interrupts off, so ticks
+    // do not move here.
+    let deadline: u64 = Time::Timer::cycleDeadline(RESET_TICKS);
 
     while (read8(common, DEVICE_STATUS) != 0) {
-      if (Time::Timer::ticks() > deadline) {
+      if (Time::Timer::cycleDeadlinePassed(deadline)) {
         return fail(device, "reset did not complete");
       }
 

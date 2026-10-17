@@ -112,6 +112,17 @@ namespace Arch::Cpu {
     asm () { pause }
   }
 
+  /// Reads the time stamp counter with `rdtsc` (EDX:EAX). It counts at a
+  /// fixed rate whether interrupts are on or off; `Time::Timer` measures
+  /// that rate.
+  function readTimestamp(): u64 {
+    asm () -> (low: u32 in eax, high: u32 in edx) {
+      rdtsc
+    }
+
+    return ((high as u64) << 32) | (low as u64);
+  }
+
   /// Reads the model specific register `msr` with `rdmsr`: the number goes in
   /// ECX and the 64-bit result comes back split in EDX (high half) and EAX (low
   /// half). Faults with `#GP` for a register the processor does not have.

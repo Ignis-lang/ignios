@@ -117,6 +117,8 @@
 //!   0xFFFFA00000000000  ├──────────────────────────────────────────┤ PML4 320
 //!                       │ local APIC page (uncached)               │
 //!   0xFFFFA00000010000  │ IOAPIC pages, one per chip (uncached)    │
+//!   0xFFFFA00000100000  │ PCI memory BARs, 256 MiB (uncached,      │
+//!                       │ Pci::Devices::mapBar)                    │
 //!   0xFFFFB00000000000  ├──────────────────────────────────────────┤ PML4 352
 //!                       │ thread kernel stacks, 20 KiB per slot    │
 //!   0xFFFFC00000000000  ├──────────────────────────────────────────┤ PML4 384
