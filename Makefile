@@ -15,7 +15,10 @@
 # Common targets: `make run` (window), `make run-headless` (serial log check),
 # `make keytest` (types keys and checks the echo), `make shelltest` (types a
 # session of cat, ls, touch and mkdir and checks the output), `make powertest`
-# (reboots, then shuts down), `make clean`. Every boot target attaches the
+# (reboots, then shuts down; the second boot finds the tree the first wrote on
+# the data disk), `make twobootest` (boots twice on one data disk image),
+# `make journaltest` (a data disk with a journal mounts read-only and stays
+# unchanged), `make clean`. Every boot target attaches the
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
 # build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
 # that must not change. After a boot with the data disk, the disk gate checks
@@ -128,8 +131,11 @@ DATA_HASH_SEED := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a61
 DATA_DISK := -drive if=none,id=data,file=$(DATA_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
-# The disk gate, a no-op with DISK=0 (no data disk attached).
+# The disk gate, a no-op with DISK=0 (no data disk attached). DISK_CLEAN is
+# the check that the superblock is marked clean, which only the sync of
+# `reboot` and `shutdown` does.
 DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMAGE))
+DISK_CLEAN := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh clean $(DATA_IMAGE))
 
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch $(DATA_DISK)) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
@@ -152,6 +158,17 @@ SCRATCH_ONLY := -drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 BAD_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(BAD_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
+# `journaltest` (storage S5, D10): the same tree on an image with a journal
+# (`has_journal`), which the kernel must mount read-only: the old refusals of
+# every change under /disk, and a disk that is byte for byte unchanged. The
+# image has a file dir/read-only (added after mke2fs, so no seeded inode number
+# moves), which `disktest` takes as the mark of the read-only suite.
+JOURNAL_IMAGE := $(BUILD)/journal.img
+JOURNAL_ROOT := $(BUILD)/diskroot-journal
+JOURNAL_SUM := $(BUILD)/journal.sha256
+JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
 # triple fault ends the run instead of rebooting in a loop.
 QEMU_FLAGS := $(QEMU_MACHINE) -no-reboot
@@ -162,7 +179,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -408,11 +425,59 @@ shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	$(DISK_CHECK)
 
 # Boots without a display and without -no-reboot, types `reboot`, waits for
-# the second boot, types `shutdown` and checks that QEMU exits by itself.
+# the second boot, types `shutdown` and checks that QEMU exits by itself. With
+# the data disk the first boot also writes a tree on it (`disktest persist`),
+# which `reboot` syncs, and the second boot finds it, checks every byte and
+# removes it; the disk is consistent and marked clean at the end.
 powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
-	scripts/powertest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+	POWERTEST_DISK=$(DISK) scripts/powertest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
 	$(DISK_CHECK)
+	$(DISK_CLEAN)
+
+# Boots QEMU twice on the same data disk image (storage S5, D9): the first
+# boot writes a tree and shuts down through the `shutdown` call, the second
+# finds it from the disk, checks every byte, removes it and shuts down.
+# `e2fsck -fn` returns 0 and the superblock is clean after each boot. The data
+# disk is not rebuilt between them; it needs the data disk, so there is no
+# DISK=0 form.
+twobootest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
+	@test "$(DISK)" != 0 || { echo "twobootest needs the data disk" >&2; exit 1; }
+	scripts/twoboottest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) $(DATA_IMAGE) -- \
+		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
+	cat $(SERIAL_LOG).first $(SERIAL_LOG) | grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write'
+	grep -q '^writer: self-test ok' $(SERIAL_LOG).first
+	grep -q '^writer: self-test ok' $(SERIAL_LOG)
+	grep -q '^user: disktest passed' $(SERIAL_LOG)
+
+# Boots an image with a journal (D10): the kernel mounts it read-only, the
+# self-tests that need a writable disk skip, disktest's read-only suite gets
+# `-EROFS` for every change (checks 60-85), and the disk is byte for byte what
+# `mke2fs` made and still passes `e2fsck -fn`.
+journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -rf $(JOURNAL_ROOT) $(JOURNAL_IMAGE) $(SERIAL_LOG)
+	cp -R $(DISKROOT) $(JOURNAL_ROOT)
+	E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,has_journal,filetype,sparse_super -U $(DATA_UUID) \
+		-E root_owner=0:0,hash_seed=$(DATA_HASH_SEED) -d $(JOURNAL_ROOT) -F $(JOURNAL_IMAGE) 64M
+	printf 'read-only\n' > $(JOURNAL_ROOT)/read-only.txt
+	printf 'cd /dir\nwrite $(JOURNAL_ROOT)/read-only.txt read-only\n' > $(JOURNAL_ROOT)/debugfs.cmd
+	E2FSPROGS_FAKE_TIME=0 debugfs -w -f $(JOURNAL_ROOT)/debugfs.cmd $(JOURNAL_IMAGE) > /dev/null 2>&1
+	debugfs -R 'stat /dir/read-only' $(JOURNAL_IMAGE) 2> /dev/null | grep -q 'Size: 10'
+	block=$$(debugfs -R 'blocks /hello.txt' $(JOURNAL_IMAGE) 2> /dev/null | tr -d ' ') && test -n "$$block" \
+		&& head -c 4075 /dev/zero | tr '\000' '\252' \
+			| dd of=$(JOURNAL_IMAGE) bs=1 seek=$$((block * 4096 + 21)) conv=notrunc status=none
+	dumpe2fs -h $(JOURNAL_IMAGE) 2> /dev/null | grep -q '^Filesystem features:.*has_journal'
+	scripts/diskgate.sh record $(JOURNAL_IMAGE) $(JOURNAL_SUM)
+	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(JOURNAL_DISK) -no-reboot -display none \
+		-serial file:$(SERIAL_LOG) || test $$? -eq 124
+	cat $(SERIAL_LOG)
+	scripts/diskgate.sh check $(JOURNAL_IMAGE) $(JOURNAL_SUM)
+	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG)
+	grep -q '^writer: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
+	grep -q '^mount: self-test ok, .*create, remove, write, truncate and writable opens refused' $(SERIAL_LOG)
+	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
+	! grep -q 'read-write' $(SERIAL_LOG)
+	grep -q '^> ' $(SERIAL_LOG)
 
 # Regenerates the committed console font from the Spleen BDF in the devShell.
 font:
