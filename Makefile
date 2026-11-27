@@ -45,10 +45,12 @@ SCREEN_PNG := $(BUILD)/screen.png
 # allows HEADLESS_SECONDS for it (`run-headless` always runs the whole time:
 # the kernel halts instead of exiting). Measured on this host (12 cores, load
 # 2 to 6), from QEMU's start to the prompt: 13.3 to 13.5 s with SMP=4 and
-# 14.4 to 15.1 s with SMP=1, the slowest configuration. 35 s is 2.3 times the
-# slowest. (With SMP=1 the boot took 35 s until `threadtest unmap-read` stopped
+# 14.4 to 15.1 s with SMP=1, the slowest configuration; at load 5 to 9 (other
+# jobs on the host) 13.4 to 16.8 s and 17.2 to 19.0 s. 40 s is twice the
+# slowest of those 19.0 s and 2.6 times the 15.1 s of the quieter host.
+# (With SMP=1 the boot took 35 s until `threadtest unmap-read` stopped
 # waiting for a second processor.)
-HEADLESS_SECONDS ?= 35
+HEADLESS_SECONDS ?= 40
 
 # Every kernel source file. Listing them makes `make` rebuild when any changes.
 IGNIS_SOURCES := $(sort $(shell find kernel/src -name '*.ign'))
