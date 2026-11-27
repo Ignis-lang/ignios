@@ -21,7 +21,7 @@
 //!
 //! `disk-touch read|write|copy FILE` maps page 16384 of FILE (`/disk/vast`:
 //! its first 100 bytes there are `(i * 5 + 1) & 255`) privately, read-only
-//! (`read`) or read-write, touches it and exits with 0 when the bytes are
+//! (`read`) or read-write, from a descriptor open for reading, touches it and exits with 0 when the bytes are
 //! the file's (after a store to byte 1 for `write`), 3 when they are not, 4
 //! when the mapping failed. When the disk fails to give the page the kernel
 //! kills it with SIGBUS (status 135), not SIGSEGV. `copy` does not touch the
@@ -656,7 +656,9 @@ const DISK_PAGE: u64 = 16384;
 /// touches it and checks the bytes. Returns the exit status (see the module
 /// header). `copy` is the `copy` mode.
 function diskTouch(path: *u8, writable: boolean, copy: boolean): u64 {
-  let fd: i64 = Sys::open(path, writable ? Sys::O_RDWR : Sys::O_RDONLY, 0);
+  // A private mapping needs a descriptor open for reading only, even to
+  // write to it: the file is not changed (and a read-only mount allows it).
+  let fd: i64 = Sys::open(path, Sys::O_RDONLY, 0);
 
   if (fd < 0) {
     return 4;
