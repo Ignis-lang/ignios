@@ -40,16 +40,23 @@
 //! the frame of the least recently used entry that is clean and has no
 //! reference (LRU: every `get` stamps the entry with a counter that rises
 //! by one per `get`; the miss scans the 256 entries for the lowest stamp).
-//! When every entry is referenced or dirty, `get` returns `FULL`. A frame is
-//! freed only by `forget`, so the cache holds at most `CAPACITY` frames.
+//! When every entry is referenced or dirty, the miss first writes the dirty
+//! entries that have no reference back to their disks in ascending block
+//! order (clearing their marks) and then reuses the least recently used one
+//! of them. `get` returns `FULL` only when every entry is referenced, and
+//! the failure of a write-back when one fails: that block stays dirty and
+//! nothing is cached. A frame is freed only by `forget` and `discard`, so
+//! the cache holds at most `CAPACITY` frames.
 //!
 //! ## Dirty Blocks
 //!
-//! `markDirty` marks an entry: a dirty block is never evicted or forgotten.
-//! `sync(disk)` writes the dirty blocks of `disk` in ascending block order,
-//! clearing each mark, and then sends a FLUSH when it wrote one and the disk
-//! offers it. With no dirty block it sends nothing and returns `OK`. In S4
-//! nothing marks a block dirty, so the cache never writes.
+//! `markDirty` marks an entry: a dirty block is never evicted or forgotten
+//! before it is written. `sync(disk)` writes the dirty blocks of `disk` in
+//! ascending block order, clearing each mark, and then sends a FLUSH when
+//! the disk has blocks written since its last FLUSH (by `sync` or by the
+//! write-back of a full cache) and offers it. With no dirty block and
+//! nothing unflushed it sends nothing and returns `OK`. `discard` drops a
+//! block without writing it, for a block the file system has freed.
 //!
 //! ## Locking
 //!
@@ -84,6 +91,9 @@ record BlocksState {
   static mut references: u64[256];
   static mut dirty: u8[256];
 
+  /// Per disk: 1 when a block was written and no FLUSH has followed.
+  static mut unflushed: u8[4];
+
   /// The `clock` value of the entry's last `get`.
   static mut lastUse: u64[256];
 
@@ -96,6 +106,11 @@ record BlocksState {
   /// `get`s that found the block cached, and that read it.
   static mut hits: u64 = 0;
   static mut misses: u64 = 0;
+
+  /// Blocks written to a disk (by `sync` and by the write-back of a full
+  /// cache), and the number of the last one.
+  static mut writes: u64 = 0;
+  static mut lastWritten: u64 = 0;
 
   static mut lock: Sched::Mutex;
 }
@@ -141,6 +156,15 @@ namespace Dev::Blocks {
     BlocksState::cached = 0;
     BlocksState::hits = 0;
     BlocksState::misses = 0;
+    BlocksState::writes = 0;
+    BlocksState::lastWritten = 0;
+
+    let mut disk: u64 = 0;
+
+    while (disk < 4) {
+      BlocksState::unflushed[disk] = 0;
+      disk += 1;
+    }
   }
 
   /// Puts the entry of `block` of `disk` in `*entry`, with one more
@@ -173,6 +197,19 @@ namespace Dev::Blocks {
 
     if (found == NO_ENTRY) {
       found = victim();
+
+      if (found == NO_ENTRY) {
+        // Every entry is referenced or dirty: write the dirty ones that
+        // nobody references back, then one of them is clean.
+        let written: u64 = writeBackUnreferenced();
+
+        if (written != OK) {
+          Sched::Mutex::unlock(lockOf());
+          return written;
+        }
+
+        found = victim();
+      }
 
       if (found == NO_ENTRY) {
         Sched::Mutex::unlock(lockOf());
@@ -248,7 +285,7 @@ namespace Dev::Blocks {
   }
 
   /// Marks a referenced entry dirty: `sync` writes it, and it is not
-  /// evicted or forgotten until then. Nothing calls it in S4.
+  /// evicted or forgotten until then.
   function markDirty(entry: u64): void {
     Sched::Mutex::lock(lockOf());
 
@@ -261,13 +298,13 @@ namespace Dev::Blocks {
   }
 
   /// Writes every dirty block of `disk` in ascending block order, then sends
-  /// a FLUSH when it wrote one and the disk offers it. Nothing dirty: sends
-  /// nothing and returns `OK`. Stops at the first failure and returns it;
-  /// the blocks not yet written stay dirty.
+  /// a FLUSH when the disk has written blocks no FLUSH has covered and
+  /// offers one. Nothing dirty and nothing unflushed: sends nothing and
+  /// returns `OK`. Stops at the first failure and returns it; the blocks not
+  /// yet written stay dirty.
   function sync(disk: u64): u64 {
     Sched::Mutex::lock(lockOf());
 
-    let mut wrote: boolean = false;
     let mut result: u64 = OK;
 
     while (result == OK) {
@@ -277,22 +314,43 @@ namespace Dev::Blocks {
         break;
       }
 
-      result = Virtio::Block::write(disk, BlocksState::blocks[next] * SECTORS_PER_BLOCK, SECTORS_PER_BLOCK,
-        BlocksState::frames[next]);
-
-      if (result == OK) {
-        BlocksState::dirty[next] = 0;
-        wrote = true;
-      }
+      result = writeEntry(next);
     }
 
-    if (result == OK && wrote && Virtio::Block::hasFlush(disk)) {
+    if (result == OK && BlocksState::unflushed[disk] != 0) {
       result = Virtio::Block::flush(disk);
+
+      if (result == OK) {
+        BlocksState::unflushed[disk] = 0;
+      }
     }
 
     Sched::Mutex::unlock(lockOf());
 
     return result;
+  }
+
+  /// Drops the block `block` of `disk` from the cache without writing it,
+  /// dirty or not, and frees its frame: the block no longer holds anything
+  /// the file system wants. Nothing happens when it is not cached. Panics
+  /// when the entry is referenced.
+  function discard(disk: u64, block: u64): void {
+    Sched::Mutex::lock(lockOf());
+
+    let found: u64 = findEntry(disk, block);
+
+    if (found != NO_ENTRY) {
+      if (BlocksState::references[found] != 0) {
+        @panic("blocks: discard of a referenced entry");
+      }
+
+      Mm::Pmm::freeFrame(BlocksState::frames[found]);
+      BlocksState::used[found] = 0;
+      BlocksState::dirty[found] = 0;
+      BlocksState::cached -= 1;
+    }
+
+    Sched::Mutex::unlock(lockOf());
   }
 
   /// Drops every clean, unreferenced block of `disk` and frees its frame.
@@ -347,6 +405,24 @@ namespace Dev::Blocks {
     Sched::Mutex::unlock(lockOf());
 
     return count;
+  }
+
+  /// Blocks written to a disk since `initialize`.
+  function writeCount(): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = BlocksState::writes;
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// The number of the block the last write wrote.
+  function lastWrittenBlock(): u64 {
+    Sched::Mutex::lock(lockOf());
+    let block: u64 = BlocksState::lastWritten;
+    Sched::Mutex::unlock(lockOf());
+
+    return block;
   }
 
   /// Adds a reference to `entry` and stamps its use. Under the mutex.
@@ -422,6 +498,59 @@ namespace Dev::Blocks {
     }
 
     return best;
+  }
+
+  /// Writes entry `entry` to its disk and clears its mark; a failure keeps
+  /// the block dirty. A disk with FLUSH is then owed one. Under the mutex.
+  function writeEntry(entry: u64): u64 {
+    let disk: u64 = BlocksState::disks[entry];
+    let result: u64 = Virtio::Block::write(disk, BlocksState::blocks[entry] * SECTORS_PER_BLOCK, SECTORS_PER_BLOCK,
+      BlocksState::frames[entry]);
+
+    if (result == OK) {
+      BlocksState::dirty[entry] = 0;
+      BlocksState::writes += 1;
+      BlocksState::lastWritten = BlocksState::blocks[entry];
+
+      if (Virtio::Block::hasFlush(disk)) {
+        BlocksState::unflushed[disk] = 1;
+      }
+    }
+
+    return result;
+  }
+
+  /// Writes every dirty entry without a reference, in ascending block order
+  /// (lowest disk first among equal blocks). Returns `OK` or the first
+  /// failure, which leaves that entry dirty. Under the mutex.
+  function writeBackUnreferenced(): u64 {
+    while (true) {
+      let mut best: u64 = NO_ENTRY;
+      let mut entry: u64 = 0;
+
+      while (entry < CAPACITY) {
+        if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::references[entry] == 0) {
+          if (best == NO_ENTRY || BlocksState::blocks[entry] < BlocksState::blocks[best]
+            || (BlocksState::blocks[entry] == BlocksState::blocks[best] && BlocksState::disks[entry] < BlocksState::disks[best])) {
+            best = entry;
+          }
+        }
+
+        entry += 1;
+      }
+
+      if (best == NO_ENTRY) {
+        return OK;
+      }
+
+      let result: u64 = writeEntry(best);
+
+      if (result != OK) {
+        return result;
+      }
+    }
+
+    return OK;
   }
 
   /// The cache mutex.

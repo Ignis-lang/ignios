@@ -5,9 +5,8 @@
 //!
 //! ## Overview
 //!
-//! Only the scratch disk is written, and only through `Virtio::Block`
-//! directly: the cache itself never writes in S4. The data disk is only read
-//! (the disk gate checks after the boot that it did not change). The test:
+//! Only the scratch disk is written, through `Virtio::Block` directly and by
+//! the cache's own write-back. The data disk is only read. The test:
 //!
 //! - writes a pattern to scratch blocks 0-15, distinct per block and per word,
 //!   then reads them through the cache and compares, and checks that a second
@@ -22,6 +21,14 @@
 //!   least recently used blocks: block 0 must be a miss again;
 //! - reads data block 0 and checks the ext2 magic at byte 1080 (superblock
 //!   at 1024, `s_magic` at 56): 0x53 0xEF;
+//! - dirties all 256 entries of the cache with scratch blocks and releases
+//!   them, then asks for a data block: the cache writes the 256 blocks back
+//!   in ascending order (the last one written is block 255, `writeCount`
+//!   rises by 256, the scratch disk holds the new bytes) and the get succeeds;
+//!   with every entry referenced and dirty the get is `FULL` and writes
+//!   nothing; with the scratch disk failing, the get returns the failure,
+//!   writes nothing, caches nothing and the blocks are still dirty (a later
+//!   `sync` writes all 256);
 //! - checks that `sync` with nothing dirty succeeds, and that after `forget`
 //!   of both disks the cache is empty and the free frame count is the one
 //!   the test started with.
@@ -100,6 +107,7 @@ namespace Tests::Blocks {
     checkErrors(scratch);
     checkEviction(data, freeBefore);
     checkMagic(data);
+    checkWriteBack(scratch, data);
 
     if (Dev::Blocks::sync(scratch) != Dev::Blocks::OK || Dev::Blocks::sync(data) != Dev::Blocks::OK) {
       @panic("blocks self-test: sync with nothing dirty failed");
@@ -356,6 +364,150 @@ namespace Tests::Blocks {
     if (low != 0x53 || high != 0xEF) {
       @panic("blocks self-test: data block 0 has no ext2 magic at byte 1080");
     }
+  }
+
+  /// The pattern word `word` of block `block` after the test dirtied it.
+  function dirtyOf(block: u64, word: u64): u32 {
+    return (((block << 16) | word) ^ 0x5A5A0000) as u32;
+  }
+
+  /// Fills the entry's bytes with `dirtyOf` and marks it dirty.
+  function dirty(entry: u64, block: u64): void {
+    let words: *mut u32 = Dev::Blocks::data(entry) as *mut u32;
+    let mut index: u64 = 0;
+
+    while (index < Dev::Blocks::BLOCK_SIZE / 4) {
+      *(words + index) = dirtyOf(block, index);
+      index += 1;
+    }
+
+    Dev::Blocks::markDirty(entry);
+  }
+
+  /// The write-back of a cache full of dirty blocks, with every entry
+  /// referenced, and with a failing disk.
+  function checkWriteBack(scratch: u64, data: u64): void {
+    if (Dev::Blocks::sync(data) != Dev::Blocks::OK || Dev::Blocks::forget(data) != 0 || Dev::Blocks::sync(scratch) != Dev::Blocks::OK
+      || Dev::Blocks::forget(scratch) != 0) {
+      @panic("blocks self-test: the cache did not empty before the write-back check");
+    }
+
+    // Referenced and dirty everywhere: nothing can go.
+    let mut block: u64 = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      let mut entry: u64 = 0;
+
+      if (Dev::Blocks::get(scratch, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("blocks self-test: get of a scratch block failed");
+      }
+
+      dirty(entry, block);
+      BlocksTestState::entries[block] = entry;
+      block += 1;
+    }
+
+    let mut extra: u64 = 0;
+    let writes: u64 = Dev::Blocks::writeCount();
+
+    if (Dev::Blocks::get(data, 0, &mut extra as *mut u64) != Dev::Blocks::FULL || Dev::Blocks::writeCount() != writes) {
+      @panic("blocks self-test: a get with every entry referenced and dirty was not FULL or wrote");
+    }
+
+    block = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      Dev::Blocks::release(BlocksTestState::entries[block]);
+      block += 1;
+    }
+
+    // A failing disk: the write-back fails, the get returns that, nothing is
+    // cached and nothing is written; the blocks stay dirty.
+    Virtio::Block::markBroken(scratch, true);
+    let failed: u64 = Dev::Blocks::get(data, 0, &mut extra as *mut u64);
+    Virtio::Block::markBroken(scratch, false);
+
+    if (failed != Dev::Blocks::NOT_READY || Dev::Blocks::writeCount() != writes
+      || Dev::Blocks::cachedCount() != Dev::Blocks::CAPACITY) {
+      @panic("blocks self-test: a failed write-back did not return its failure or changed the cache");
+    }
+
+    // Dirty and unreferenced: the get writes them back, ascending.
+    if (Dev::Blocks::get(data, 0, &mut extra as *mut u64) != Dev::Blocks::OK) {
+      @panic("blocks self-test: a get with every entry dirty did not write back");
+    }
+
+    Dev::Blocks::release(extra);
+
+    if (Dev::Blocks::writeCount() != writes + Dev::Blocks::CAPACITY || Dev::Blocks::lastWrittenBlock() != Dev::Blocks::CAPACITY - 1) {
+      @panic("blocks self-test: the write-back did not write the 256 blocks in ascending order");
+    }
+
+    // The blocks the failed write-back left dirty reached the disk.
+    checkOnDisk(scratch);
+
+    // Nothing is dirty any more.
+    if (Dev::Blocks::sync(scratch) != Dev::Blocks::OK || Dev::Blocks::writeCount() != writes + Dev::Blocks::CAPACITY) {
+      @panic("blocks self-test: a block was written twice");
+    }
+
+    // `sync` still writes every dirty block, now through the cache's own mark.
+    block = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      let mut entry: u64 = 0;
+
+      if (Dev::Blocks::get(scratch, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("blocks self-test: get of a scratch block failed");
+      }
+
+      dirty(entry, block);
+      Dev::Blocks::release(entry);
+      block += 1;
+    }
+
+    let before: u64 = Dev::Blocks::writeCount();
+
+    if (Dev::Blocks::sync(scratch) != Dev::Blocks::OK || Dev::Blocks::writeCount() != before + Dev::Blocks::CAPACITY) {
+      @panic("blocks self-test: sync did not write the 256 dirty blocks");
+    }
+
+    if (Dev::Blocks::forget(scratch) != 0 || Dev::Blocks::forget(data) != 0) {
+      @panic("blocks self-test: forget kept a block nobody references");
+    }
+  }
+
+  /// Scratch blocks 0, 17, 34, ... and 255 hold `dirtyOf`, read straight from
+  /// the disk.
+  function checkOnDisk(disk: u64): void {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("blocks self-test: no frame");
+    }
+
+    let words: *u32 = Boot::Hhdm::toVirtual(frame) as *u32;
+    let mut block: u64 = 0;
+
+    while (block < Dev::Blocks::CAPACITY) {
+      if (Virtio::Block::read(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+        @panic("blocks self-test: a scratch block did not read");
+      }
+
+      let mut index: u64 = 0;
+
+      while (index < Dev::Blocks::BLOCK_SIZE / 4) {
+        if (*(words + index) != dirtyOf(block, index)) {
+          @panic("blocks self-test: a written-back block is not on the disk");
+        }
+
+        index += 1;
+      }
+
+      block = block == 255 ? 256 : (block + 17 > 255 ? 255 : block + 17);
+    }
+
+    Mm::Pmm::freeFrame(frame);
   }
 
   /// The disk whose serial is `serial`, or `Virtio::Block::count()`.
