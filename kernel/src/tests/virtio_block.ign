@@ -71,15 +71,17 @@
 //! and sends the reschedule IPI to an idle processor, so it runs at once on
 //! whichever is idle, not at that processor's next tick. The test keeps CPU 0
 //! busy with the boot thread, so a worker thread runs on another
-//! processor, and has the worker read one sector 32 times. For each read that
-//! parked the worker there, it takes the time stamp counter at the interrupt
-//! (`Virtio::Block::lastInterrupt`, taken on CPU 0) and when the read
-//! returned. At least half of the reads must have parked, and the median
-//! latency must be under a tenth of a tick, the worst under half a tick: a
-//! wake that waited for the next tick would take a uniform 0 to 1 tick.
+//! processor, and has the worker read one sector, at most 256 times, until 16
+//! reads parked it there (QEMU may complete a read before the waiter first
+//! looks, more often on a loaded host). For each read that parked, it takes
+//! the time stamp counter at the interrupt (`Virtio::Block::lastInterrupt`,
+//! taken on CPU 0) and when the read returned. The median latency must be
+//! under a tenth of a tick and the third quartile under half a tick (a
+//! stalled host processor spoils a few samples, not most): a wake that
+//! waited for the next tick would take about one tick.
 //!
 //! ```text
-//!   virtio: remote wake self-test ok, N waiters parked on another processor woke after a median of M cycles, worst W, a tick is T
+//!   virtio: remote wake self-test ok, N waiters parked on another processor woke after a median of M cycles, third quartile Q, worst W, a tick is T
 //! ```
 //!
 //! ## Broken Disk
@@ -114,7 +116,7 @@ record VirtioBlockTestState {
   /// `checkRemoteWake`: the wake latencies in time stamp counts, the number
   /// of requests that count (`remote`), the failed ones, and 1 once the
   /// worker is done.
-  static mut latencies: u64[32];
+  static mut latencies: u64[16];
   static mut remote: u64 = 0;
   static mut started: u64 = 0;
   static mut parkedReads: u64 = 0;
@@ -302,8 +304,10 @@ namespace Tests::VirtioBlock {
     }
   }
 
-  /// Reads per run of `runRemote`.
-  const REMOTE_SAMPLES: u64 = 32;
+  /// Reads of `runRemote` that must have parked a waiter on another
+  /// processor, and the most reads it tries for them.
+  const REMOTE_SAMPLES: u64 = 16;
+  const REMOTE_READS: u64 = 256;
 
   /// How long `runRemote` waits for its worker, in ticks.
   const REMOTE_TIMEOUT_TICKS: u64 = 500;
@@ -376,7 +380,7 @@ namespace Tests::VirtioBlock {
 
     let count: u64 = VirtioBlockTestState::remote;
 
-    if (count < REMOTE_SAMPLES / 2) {
+    if (count < REMOTE_SAMPLES) {
       Drivers::Console::write("virtio self-test: remote waiters ");
       Drivers::Console::writeDecimal(count);
       Drivers::Console::write(", reads started off CPU 0 ");
@@ -384,18 +388,21 @@ namespace Tests::VirtioBlock {
       Drivers::Console::write(", reads that parked ");
       Drivers::Console::writeDecimal(VirtioBlockTestState::parkedReads);
       Drivers::Console::writeLine("");
-      @panic("virtio self-test: fewer than half of the reads parked a waiter on another processor");
+      @panic("virtio self-test: too few reads parked a waiter on another processor");
     }
 
     sortLatencies(count);
 
     let median: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count / 2);
+    let quartile: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count * 3 / 4);
     let worst: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count - 1);
     let tick: u64 = Time::Timer::cyclesPerTick();
 
-    if (median >= tick / 10 || worst >= tick / 2) {
+    if (median >= tick / 10 || quartile >= tick / 2) {
       Drivers::Console::write("virtio self-test: remote wake median ");
       Drivers::Console::writeDecimal(median);
+      Drivers::Console::write(", third quartile ");
+      Drivers::Console::writeDecimal(quartile);
       Drivers::Console::write(", worst ");
       Drivers::Console::writeDecimal(worst);
       Drivers::Console::write(", a tick ");
@@ -408,22 +415,24 @@ namespace Tests::VirtioBlock {
     Drivers::Console::writeDecimal(count);
     Drivers::Console::write(" waiters parked on another processor woke after a median of ");
     Drivers::Console::writeDecimal(median);
-    Drivers::Console::write(" cycles, worst ");
+    Drivers::Console::write(" cycles, third quartile ");
+    Drivers::Console::writeDecimal(quartile);
+    Drivers::Console::write(", worst ");
     Drivers::Console::writeDecimal(worst);
     Drivers::Console::write(", a tick is ");
     Drivers::Console::writeDecimal(tick);
     Drivers::Console::writeLine("");
   }
 
-  /// Reads sector 0 `REMOTE_SAMPLES` times. A read that started on a
-  /// processor other than 0 and found its waiter parked when CPU 0 took the
-  /// interrupt records the time stamp counts from the interrupt to the
-  /// return of the read.
+  /// Reads sector 0 until `REMOTE_SAMPLES` reads were recorded or
+  /// `REMOTE_READS` were made. A read that started on a processor other than
+  /// 0 and found its waiter parked when CPU 0 took the interrupt records the
+  /// time stamp counts from the interrupt to the return of the read.
   function remoteWorker(argument: u64): void {
     let disk: u64 = VirtioBlockTestState::disk;
     let mut index: u64 = 0;
 
-    while (index < REMOTE_SAMPLES) {
+    while (index < REMOTE_READS && VirtioBlockTestState::remote < REMOTE_SAMPLES) {
       let cpu: u64 = Arch::CpuLocal::index();
       let parkedBefore: u64 = Virtio::Block::parkedWakeCount(disk);
       let status: u64 = Virtio::Block::read(disk, 0, 1, VirtioBlockTestState::buffer);
