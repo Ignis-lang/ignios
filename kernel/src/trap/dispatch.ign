@@ -24,7 +24,8 @@
 //!   │                                             ISR, wakes waiters), Apic EOI
 //!   ├─ vectors 0x20-0x2F (the rest)  8259 ....... acknowledge or absorb a spurious one
 //!   ├─ page fault from ring 3 ................... Proc::User::resolveFault with interrupts
-//!   │                                             on: a missing page or copy on write, retry
+//!   │                                             on: a missing page or copy on write, retry;
+//!   │                                             a disk that failed to give the page: SIGBUS
 //!   ├─ exception from ring 3 (cs & 3 == 3) ..... report, kill the process
 //!   └─ any other exception ...................... report on COM1 and the
 //!                                                 console, halt the machine
@@ -185,12 +186,17 @@ namespace Trap {
 
         Arch::Cpu::enableInterrupts();
 
-        let resolved: boolean = Proc::User::resolveFault(address, (*frame).errorCode);
+        let resolved: u64 = Proc::User::resolveFault(address, (*frame).errorCode);
 
         Arch::Cpu::disableInterrupts();
 
-        if (resolved) {
+        if (resolved == Proc::User::FAULT_RESOLVED) {
           return;
+        }
+
+        // The disk failed to give a page the process may access.
+        if (resolved == Proc::User::FAULT_IO) {
+          Exception::killUserProcessWith(frame, Exception::SIGBUS);
         }
       }
 

@@ -21,6 +21,7 @@
 //! | files             | `/bin/fstest` checks every file system call and error from ring 3, pipes and duplicates included; nothing leaks, no pipe or open file stays alive |
 //! | memory            | `/bin/mmtest` checks `mmap`, `munmap` and `std::alloc`; four forbidden accesses to mappings are killed; a double free panics; nothing leaks; no TLB shootdown is sent (one thread) |
 //! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk`, and on a read-write mount creates, writes, appends, truncates, syncs and removes files and directories there (a read-only mount gets `-EROFS` for every change); a second, shorter run takes no frame and no heap byte; nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it |
+//! | disk fault        | a page fault on a page of a disk file that the disk fails to give ends the process with SIGBUS (135), read-only and as a private copy; a `read` into such a page is `-EFAULT`; an access outside every region is still SIGSEGV; the same touch works with the disk back |
 //! | native            | `/bin/nativetest` checks every native call and status code; the loader refuses an IgniOS note of another version and one that runs past the file |
 //! | stress            | `/bin/stress` runs four processes on the file tree and memory at once; a timer tick lands inside a system call; nothing leaks |
 //! | threads           | `/bin/threadtest`: an exact counter under a futex mutex, threads on two processors at once (skipped with one), join through the cleared tid, per-thread FS base, `munmap` between siblings; a sibling reading an unmapped page, `exit_group(42)` and a fault in one thread end the whole process; pipe readers wake for a write and for the last close; `exit_group` ends threads blocked on pipes; a write with no reader ends the process with 141 (SIGPIPE), also from a blocked writer; nothing leaks |
@@ -155,6 +156,9 @@ namespace Tests::User {
 
   /// 128 + 4 (SIGILL).
   const KILLED_BY_ILL: u64 = 132;
+
+  /// 128 + 7 (SIGBUS): a page the disk failed to give.
+  const KILLED_BY_BUS: u64 = 135;
 
   /// 128 + 8 (SIGFPE).
   const KILLED_BY_FPE: u64 = 136;
@@ -441,6 +445,94 @@ namespace Tests::User {
       Drivers::Console::writeLine("user: disktest passed, -EROFS for every change under /disk, a second run took no frame or heap byte");
     } else {
       Drivers::Console::write("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, 100 MiB of a sparse file read past the 64 MiB limit, a second run took no frame or heap byte");
+    }
+
+    runDiskFault(disk);
+  }
+
+  /// A user page fault on a page of a disk file that the disk fails to give
+  /// ends the process with SIGBUS (135), while an access outside every
+  /// region is still SIGSEGV (139). `mmtest disk-touch` maps a page of
+  /// `/disk/vast` that nothing has cached (the cache is emptied first),
+  /// read-only and read-write (a private copy of the page), once on a
+  /// working disk (it reads the file's bytes, status 0) and once with the
+  /// disk marked broken (`Virtio::Block::markBroken`): the fault finds no
+  /// page, so status 135 for both. A `read` into such a page (`copy`) is
+  /// `-EFAULT` and does not kill the process. A touch outside every region
+  /// with the disk broken is 139. With the disk back the same touch works again. No
+  /// frame, reservation or open file stays behind.
+  function runDiskFault(disk: u64): void {
+    let filesBefore: u64 = Fs::Files::liveCount();
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
+
+    dropDiskPages();
+    expectStatus("mmtest disk-touch read /disk/vast", 0);
+    dropDiskPages();
+    expectStatus("mmtest disk-touch write /disk/vast", 0);
+    dropDiskPages();
+    expectStatus("mmtest disk-touch copy /disk/vast", 0);
+    dropDiskPages();
+
+    Virtio::Block::markBroken(disk, true);
+
+    let readStatus: u64 = Proc::Programs::runNamed("mmtest disk-touch read /disk/vast");
+    let writeStatus: u64 = Proc::Programs::runNamed("mmtest disk-touch write /disk/vast");
+    let copyStatus: u64 = Proc::Programs::runNamed("mmtest disk-touch copy /disk/vast");
+    let outsideStatus: u64 = Proc::Programs::runNamed("mmtest use-unmapped");
+
+    Virtio::Block::markBroken(disk, false);
+
+    if (copyStatus != 5) {
+      Drivers::Console::write("user test: a read into a page the disk could not give ended with ");
+      Drivers::Console::writeDecimal(copyStatus);
+      Drivers::Console::writeLine("");
+      @panic("user test: a copy into a page the disk could not give was not -EFAULT");
+    }
+
+    if (readStatus != KILLED_BY_BUS || writeStatus != KILLED_BY_BUS || outsideStatus != KILLED_BY_SEGV) {
+      Drivers::Console::write("user test: disk fault statuses, read ");
+      Drivers::Console::writeDecimal(readStatus);
+      Drivers::Console::write(", write ");
+      Drivers::Console::writeDecimal(writeStatus);
+      Drivers::Console::write(", outside any region ");
+      Drivers::Console::writeDecimal(outsideStatus);
+      Drivers::Console::writeLine("");
+      @panic("user test: a page fault that failed on the disk did not end with SIGBUS, or another one stopped ending with SIGSEGV");
+    }
+
+    expectStatus("mmtest disk-touch read /disk/vast", 0);
+    expectStatus("mmtest disk-touch write /disk/vast", 0);
+    expectStatus("mmtest disk-touch copy /disk/vast", 0);
+    dropDiskPages();
+
+    if (Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages() != freeBefore
+      || Mm::Pmm::reservedFrameCount() != reservedBefore || Fs::Files::liveCount() != filesBefore) {
+      @panic("user test: a page fault on a failed disk leaked frames, reservations or open files");
+    }
+
+    Drivers::Console::writeLine("user: a page fault that failed on the disk ended the process with SIGBUS (135), read-only and private-write, an access outside every region with SIGSEGV (139), a read into such a page was -EFAULT, the same touch worked with the disk back");
+  }
+
+  /// Drops every page of a disk file that no mapping holds from the page
+  /// cache, so the next touch has to read the disk.
+  function dropDiskPages(): void {
+    Fs::Vfs::lock();
+    Fs::Vfs::evictDiskPages(0);
+    Fs::Vfs::unlock();
+  }
+
+  /// Panics unless running `line` ends with `status`.
+  function expectStatus(line: str, status: u64): void {
+    let result: u64 = Proc::Programs::runNamed(line);
+
+    if (result != status) {
+      Drivers::Console::write("user test: ");
+      Drivers::Console::write(line);
+      Drivers::Console::write(" ended with ");
+      Drivers::Console::writeDecimal(result);
+      Drivers::Console::writeLine("");
+      @panic("user test: a program ended with another status");
     }
   }
 

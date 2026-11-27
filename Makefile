@@ -365,7 +365,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG) \
-			&& grep -q '^user: disktest passed' $(SERIAL_LOG); \
+			&& grep -q '^user: disktest passed' $(SERIAL_LOG) \
+			&& grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 

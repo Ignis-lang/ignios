@@ -37,7 +37,9 @@
 //! resolves it like a write fault: the page is copied first.
 //!
 //! `resolveFault` is the same decision for the page fault handler: a
-//! missing page, or a write to a present one (copy on write). A file page
+//! missing page, or a write to a present one (copy on write). It tells a
+//! refused access (SIGSEGV) from a disk that failed to give the page
+//! (SIGBUS); a copy reports both as a failed copy. A file page
 //! takes the VFS lock, so the handler runs it with interrupts enabled. The
 //! functions take `root` like their `Mm::AddressSpace` counterparts; it must
 //! be the running process's space.
@@ -64,18 +66,31 @@ namespace Proc::User {
   /// Page fault error code bit 4: the access was an instruction fetch.
   const FAULT_FETCH: u64 = 16;
 
+  /// `resolveFault`: the page is mapped and the instruction can run again.
+  const FAULT_RESOLVED: u64 = Proc::Memory::OK;
+
+  /// `resolveFault`: the access is not allowed, or no frame is left: the
+  /// process is killed with SIGSEGV.
+  const FAULT_REFUSED: u64 = Proc::Memory::REFUSED;
+
+  /// `resolveFault`: the access is allowed but the disk failed to give the
+  /// page of a disk file: the process is killed with SIGBUS.
+  const FAULT_IO: u64 = Proc::Memory::IO_FAILED;
+
   /// Resolves a page fault the running process took at `address` with the
-  /// error code `code`. Returns true when the page is now mapped and the
-  /// instruction can run again, false when the access is not allowed and
-  /// the process must be killed. A fault on a present page is resolved only
-  /// for a write, which a writable private file region copies (copy on
-  /// write); any other is a protection violation. May take the VFS lock:
-  /// the caller runs it with interrupts enabled and no spinlock held.
-  function resolveFault(address: u64, code: u64): boolean {
+  /// error code `code`. Returns `FAULT_RESOLVED` when the page is now
+  /// mapped and the instruction can run again, `FAULT_REFUSED` when the
+  /// access is not allowed (or no frame is left) and `FAULT_IO` when the
+  /// disk failed; the process must be killed for either. A fault on a
+  /// present page is resolved only for a write, which a writable private
+  /// file region copies (copy on write); any other is a protection
+  /// violation. May take the VFS lock: the caller runs it with interrupts
+  /// enabled and no spinlock held.
+  function resolveFault(address: u64, code: u64): u64 {
     let slot: u64 = Proc::Process::currentSlot();
 
     if (slot == Proc::Process::NO_PROCESS || ((code & FAULT_PRESENT) != 0 && (code & FAULT_WRITE) == 0)) {
-      return false;
+      return FAULT_REFUSED;
     }
 
     let mut access: u64 = Proc::Memory::READ;
@@ -86,7 +101,7 @@ namespace Proc::User {
       access = Proc::Memory::EXECUTE;
     }
 
-    return Proc::Memory::resolve(slot, Proc::Process::currentRoot(), address, access);
+    return Proc::Memory::resolveStatus(slot, Proc::Process::currentRoot(), address, access);
   }
 
   /// True when every page of the byte range is, or can now be made,

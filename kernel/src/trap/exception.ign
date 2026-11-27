@@ -115,7 +115,8 @@ namespace Trap::Exception {
   /// SIGTRAP (5): breakpoint or debug trap.
   const SIGTRAP: u64 = 5;
 
-  /// SIGBUS (7): misaligned access.
+  /// SIGBUS (7): misaligned access, or a page of a disk file the disk
+  /// failed to give (`Trap::dispatch`).
   const SIGBUS: u64 = 7;
 
   /// SIGFPE (8): arithmetic error.
@@ -143,6 +144,12 @@ namespace Trap::Exception {
   /// ends on its own kernel stack, which holds this frame, and the next
   /// thread frees the process's memory.
   function killUserProcess(frame: *mut Arch::InterruptFrame): never {
+    killUserProcessWith(frame, signalFor((*frame).vector));
+  }
+
+  /// `killUserProcess` with the signal given: the process ends with 128 plus
+  /// `signal`.
+  function killUserProcessWith(frame: *mut Arch::InterruptFrame, signal: u64): never {
     let vector: u64 = (*frame).vector;
 
     Drivers::Console::write("process ");
@@ -166,7 +173,7 @@ namespace Trap::Exception {
 
     Drivers::Console::writeLine("");
 
-    Proc::Process::killCurrent(EXIT_STATUS_SIGNAL_BASE + signalFor(vector));
+    Proc::Process::killCurrent(EXIT_STATUS_SIGNAL_BASE + signal);
   }
 
   /// The signal Linux sends for an exception, which a shell reports as

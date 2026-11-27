@@ -104,7 +104,9 @@
 //! A shared region reserves nothing: cache frames do not count against free
 //! frames, and a cache fill that finds no frame, after evicting pages of disk
 //! files (`Fs::Vfs`), refuses the access (SIGSEGV from a fault, `-EFAULT` from
-//! a system call copy). A page a region maps is not evicted: the region holds
+//! a system call copy). A page of a disk file that the disk fails to read
+//! is `IO_FAILED` instead (`resolveStatus`): SIGBUS from a fault, `-EFAULT`
+//! from a copy. A page a region maps is not evicted: the region holds
 //! a reference to its cache frame. A refused `map` takes
 //! nothing. The unused reservation of a region, returned by `unmap` and by
 //! `teardown` at the end of a process, is its reserved pages minus the
@@ -339,13 +341,20 @@ namespace Proc::Memory {
   /// The region table of the process is full.
   const TOO_MANY: u64 = 3;
 
-  /// `resolveHeld`: the access is not allowed or no frame is left.
+  /// `resolveHeld`, `resolveStatus`: the access is not allowed or no frame
+  /// is left. A process that faults on it is killed with SIGSEGV.
   const REFUSED: u64 = 4;
 
   /// `resolveHeld`: the page is in a file region and the VFS lock is not
   /// held. The caller lets the address space lock go, takes VFS, takes the
   /// address space lock again and resolves again.
   const NEEDS_VFS: u64 = 5;
+
+  /// `resolveHeld`, `resolveStatus`: the access is allowed but the disk
+  /// failed to give the page of a disk file. A process that faults on it
+  /// is killed with SIGBUS (the page fault handler), a copy fails like
+  /// `REFUSED`.
+  const IO_FAILED: u64 = 6;
 
   /// Sets up the address space mutex of every slot. Called once the
   /// scheduler runs; until then nothing is locked.
@@ -881,8 +890,16 @@ namespace Proc::Memory {
   /// the process that owns `slot`, with no spinlock held: it takes the
   /// address space lock, and a file region the VFS lock (see Locks).
   function resolve(slot: u64, root: u64, address: u64, access: u64): boolean {
+    return resolveStatus(slot, root, address, access) == OK;
+  }
+
+  /// `resolve` with the reason it failed: `OK`, `REFUSED` (no region, the
+  /// access is not allowed, no frame is left) or `IO_FAILED` (the disk
+  /// could not give the page of a disk file). The page fault handler kills
+  /// the process with SIGBUS for the second and SIGSEGV for the first.
+  function resolveStatus(slot: u64, root: u64, address: u64, access: u64): u64 {
     if (slot >= MAX_SLOTS) {
-      return false;
+      return REFUSED;
     }
 
     let mut vfsTaken: boolean = false;
@@ -900,19 +917,19 @@ namespace Proc::Memory {
       }
     }
 
-    let resolved: boolean = resolveLocked(slot, root, address, access);
+    let status: u64 = resolveLocked(slot, root, address, access);
 
     unlockSpace(slot, taken);
     Fs::Vfs::unlockIfTaken(vfsTaken);
 
-    return resolved;
+    return status;
   }
 
   /// `resolve` for a caller that holds the address space lock of `slot`
   /// (`Proc::User` copies, which keep it to the end of the copy). Returns
-  /// `OK`, `REFUSED`, or `NEEDS_VFS` without touching anything when the
-  /// page is in a file region and the VFS lock, which ranks below, is not
-  /// held.
+  /// `OK`, `REFUSED`, `IO_FAILED`, or `NEEDS_VFS` without touching anything
+  /// when the page is in a file region and the VFS lock, which ranks below,
+  /// is not held.
   function resolveHeld(slot: u64, root: u64, address: u64, access: u64): u64 {
     if (slot >= MAX_SLOTS) {
       return REFUSED;
@@ -926,14 +943,14 @@ namespace Proc::Memory {
       }
     }
 
-    return resolveLocked(slot, root, address, access) ? OK : REFUSED;
+    return resolveLocked(slot, root, address, access);
   }
 
-  /// `resolve` with the address space lock held, and the VFS lock for a
-  /// file region. A page found present is not mapped again.
-  function resolveLocked(slot: u64, root: u64, address: u64, access: u64): boolean {
+  /// `resolveStatus` with the address space lock held, and the VFS lock for
+  /// a file region. A page found present is not mapped again.
+  function resolveLocked(slot: u64, root: u64, address: u64, access: u64): u64 {
     if (address >= STACK_BOTTOM && address < STACK_TOP) {
-      return growStack(root, address, access);
+      return growStack(root, address, access) ? OK : REFUSED;
     }
 
     let region: *mut Proc::Region = regionContaining(slot, address);
@@ -942,7 +959,7 @@ namespace Proc::Memory {
     let needed: u64 = access & (WRITE | EXECUTE);
 
     if (region == null || (*region).protection == 0 || ((*region).protection & needed) != needed) {
-      return false;
+      return REFUSED;
     }
 
     let page: u64 = address / PAGE_SIZE * PAGE_SIZE;
@@ -950,12 +967,12 @@ namespace Proc::Memory {
     let present: boolean = (entry & Mm::Vmm::PRESENT) != 0;
 
     if (present && ((access & WRITE) == 0 || (entry & Mm::Vmm::WRITABLE) != 0)) {
-      return true;
+      return OK;
     }
 
     if ((*region).node == null) {
       if (present) {
-        return false;
+        return REFUSED;
       }
 
       // The reservation made at `map` holds this page's frame, and the
@@ -965,22 +982,24 @@ namespace Proc::Memory {
       Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, PAGE_SIZE);
       Mm::AddressSpace::mapPrepared(root, page, frame, pageFlags((*region).protection));
 
-      return true;
+      return OK;
     }
 
     return resolveFile(region, root, page, access, present);
   }
 
-  /// `resolve` for a page of a file region whose protection allows
+  /// `resolveLocked` for a page of a file region whose protection allows
   /// `access`. `present` is true for a write to a present read-only page:
-  /// a private region copies it, a shared one refuses.
-  function resolveFile(region: *mut Proc::Region, root: u64, page: u64, access: u64, present: boolean): boolean {
+  /// a private region copies it, a shared one refuses. Returns `IO_FAILED`
+  /// when the disk could not give the page of a disk file, `REFUSED` when
+  /// the cache has no frame or heap for it.
+  function resolveFile(region: *mut Proc::Region, root: u64, page: u64, access: u64, present: boolean): u64 {
     let within: u64 = page - (*region).start;
     let flags: u64 = pageFlags((*region).protection);
 
     if ((*region).shared != 0) {
       if (present) {
-        return false;
+        return REFUSED;
       }
 
       return mapCacheFrame(region, root, page, flags);
@@ -992,7 +1011,21 @@ namespace Proc::Memory {
 
     // A private page: the reservation holds its frame. Its bytes are the
     // file's, as the cache or `data` has them now, and zeros after the
-    // file bytes of the region.
+    // file bytes of the region. A disk page is fetched before the frame is
+    // taken, so a failed read leaves the reservation whole; the copy below
+    // then finds the page cached.
+    if ((*region).fileBytes > within && (*(*region).node).backing == Fs::Vfs::EXT2) {
+      let mut cached: u64 = 0;
+      let taken: boolean = Fs::Vfs::lockUnlessHeld();
+      let fetched: u64 = Fs::Vfs::cachePage((*region).node, ((*region).offset + within) / PAGE_SIZE, &mut cached as *mut u64);
+
+      Fs::Vfs::unlockIfTaken(taken);
+
+      if (fetched != Fs::Vfs::OK) {
+        return fetched == Fs::Vfs::IO ? IO_FAILED : REFUSED;
+      }
+    }
+
     let frame: u64 = Mm::Pmm::allocateReserved();
     let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
 
@@ -1018,29 +1051,31 @@ namespace Proc::Memory {
 
     Mm::AddressSpace::mapPrepared(root, page, frame, flags);
 
-    return true;
+    return OK;
   }
 
   /// Maps the cache frame of `page` of a file region with `flags`, taking a
-  /// reference for the mapping. Returns false when no frame or heap is left
-  /// for the cache.
-  function mapCacheFrame(region: *mut Proc::Region, root: u64, page: u64, flags: u64): boolean {
+  /// reference for the mapping. Returns `IO_FAILED` when the disk could not
+  /// give the page and `REFUSED` when no frame or heap is left for the
+  /// cache (or the page is past what the file can hold).
+  function mapCacheFrame(region: *mut Proc::Region, root: u64, page: u64, flags: u64): u64 {
     let taken: boolean = Fs::Vfs::lockUnlessHeld();
-    let frame: u64 = Fs::Vfs::pageFrame((*region).node, ((*region).offset + page - (*region).start) / PAGE_SIZE);
+    let mut frame: u64 = Mm::Pmm::NO_FRAME;
+    let status: u64 = Fs::Vfs::cachePage((*region).node, ((*region).offset + page - (*region).start) / PAGE_SIZE, &mut frame as *mut u64);
 
-    if (frame != Mm::Pmm::NO_FRAME) {
+    if (status == Fs::Vfs::OK) {
       Mm::Pmm::reference(frame);
     }
 
     Fs::Vfs::unlockIfTaken(taken);
 
-    if (frame == Mm::Pmm::NO_FRAME) {
-      return false;
+    if (status != Fs::Vfs::OK) {
+      return status == Fs::Vfs::IO ? IO_FAILED : REFUSED;
     }
 
     Mm::AddressSpace::mapPrepared(root, page, frame, flags);
 
-    return true;
+    return OK;
   }
 
   /// True when the page at `within` bytes into `region` lies wholly within

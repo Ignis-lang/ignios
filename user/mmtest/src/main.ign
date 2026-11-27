@@ -19,6 +19,17 @@
 //! | `overflow`    | recurses past the 8 MiB stack limit                    |
 //! | `double-free` | frees a block twice; `std::alloc` panics (status 101)  |
 //!
+//! `disk-touch read|write|copy FILE` maps page 16384 of FILE (`/disk/vast`:
+//! its first 100 bytes there are `(i * 5 + 1) & 255`) privately, read-only
+//! (`read`) or read-write, touches it and exits with 0 when the bytes are
+//! the file's (after a store to byte 1 for `write`), 3 when they are not, 4
+//! when the mapping failed. When the disk fails to give the page the kernel
+//! kills it with SIGBUS (status 135), not SIGSEGV. `copy` does not touch the
+//! page itself: it has `read` fill the first 16 bytes of the read-write
+//! mapping from `/etc/motd`, which the kernel must do (16, then the other
+//! bytes are the file's, status 0) or refuse with `-EFAULT` (status 5, the
+//! process is not killed) when the disk failed, as for any bad buffer.
+//!
 //! ## Checks
 //!
 //! | Status | Check                                                                |
@@ -638,6 +649,64 @@ function modeIs(text: *u8, word: str): boolean {
   return *(word as *u8 + length) == 0;
 }
 
+/// The page of `/disk/vast` that `diskTouch` maps: the first one past 64 MiB.
+const DISK_PAGE: u64 = 16384;
+
+/// Maps page `DISK_PAGE` of the file at `path` privately, `writable` or not,
+/// touches it and checks the bytes. Returns the exit status (see the module
+/// header). `copy` is the `copy` mode.
+function diskTouch(path: *u8, writable: boolean, copy: boolean): u64 {
+  let fd: i64 = Sys::open(path, writable ? Sys::O_RDWR : Sys::O_RDONLY, 0);
+
+  if (fd < 0) {
+    return 4;
+  }
+
+  let protection: u64 = writable ? Sys::PROT_READ | Sys::PROT_WRITE : Sys::PROT_READ;
+  let mapped: i64 = Sys::mmap(PAGE, protection, Sys::MAP_PRIVATE, fd as u64, DISK_PAGE * PAGE);
+
+  if (mapped <= 0) {
+    return 4;
+  }
+
+  let address: u64 = mapped as u64;
+  let mut stored: boolean = writable && !copy;
+
+  if (copy) {
+    let source: i64 = Sys::open("/etc/motd" as *u8, Sys::O_RDONLY, 0);
+
+    if (source < 0) {
+      return 4;
+    }
+
+    let copied: i64 = Sys::read(source as u64, @pointerFromInteger<*mut u8>(address), 16);
+
+    if (copied == 0 - Sys::EFAULT) {
+      return 5;
+    }
+
+    if (copied != 16) {
+      return 6;
+    }
+  } else if (writable) {
+    poke(address + 1, 0xEE);
+  }
+
+  let mut index: u64 = copy ? 16 : 0;
+
+  while (index < 100) {
+    let expected: u8 = index == 1 && stored ? 0xEE : ((index * 5 + 1) & 255) as u8;
+
+    if (peek(address + index) != expected) {
+      return 3;
+    }
+
+    index += 1;
+  }
+
+  return 0;
+}
+
 /// Does the forbidden thing `mode` names. Returns only when the kernel let
 /// it happen.
 function misbehave(mode: *u8): u64 {
@@ -681,6 +750,12 @@ function misbehave(mode: *u8): u64 {
 /// Called by `_start` with argc and argv.
 @externName("ignis_main")
 function main(count: u64, values: *u64): u64 {
+  if (count == 4 && modeIs(Args::get(values, 1), "disk-touch")) {
+    let access: *u8 = Args::get(values, 2);
+
+    return diskTouch(Args::get(values, 3), !modeIs(access, "read"), modeIs(access, "copy"));
+  }
+
   if (count > 1) {
     return misbehave(Args::get(values, 1));
   }
