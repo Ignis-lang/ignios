@@ -150,7 +150,17 @@
 //! that name the node) refuses removal, `images` (the regions of a running
 //! program) refuses `write`, `truncate` and a writable shared mapping, and
 //! `sharedWriters` (the writable `MAP_SHARED` regions) refuses loading a
-//! program from the file; the last two are Linux's `ETXTBSY`.
+//! program from the file; the last two are Linux's `ETXTBSY`. Each check and
+//! the change it protects happen in one hold of the VFS lock, so no other
+//! thread sees or changes a counter in between: `Syscall::Core::map` checks
+//! `images` and `pins` and `Proc::Memory::map` adds the region (and its
+//! `addMapping` and `addSharedWriter`) before the lock goes; the native
+//! `SPAWN` checks `sharedWriters` and pins in one hold; `Proc::Elf::load`
+//! checks `sharedWriters` and counts the image regions in one hold, with the
+//! pin of `Proc::Programs::start` and `SPAWN` keeping new writable mappings
+//! out from the pin to the end of the load. `addImage` and `addSharedWriter`
+//! panic when the other kind is there, so a path that skipped its check
+//! fails at once instead of leaving a program whose text a store can change.
 //!
 //! ## Paths
 //!
@@ -541,11 +551,14 @@ namespace Fs::Vfs {
   /// Keeps `node` from being removed while its holder reads it without the
   /// VFS lock. The lock is held.
   function pin(node: *mut Fs::Node): void {
+    requireLock();
     (*node).pins += 1;
   }
 
   /// Ends a `pin`. The lock is held.
   function unpin(node: *mut Fs::Node): void {
+    requireLock();
+
     if ((*node).pins == 0) {
       @panic("vfs: unpin of a node that is not pinned");
     }
@@ -571,9 +584,15 @@ namespace Fs::Vfs {
   }
 
   /// Counts one more program image region that names `node`. The lock is
-  /// held.
+  /// held, and the caller checked, in the same hold, that no writable shared
+  /// region names the node (`Proc::Elf::loadLocked`): the two never coexist.
   function addImage(node: *mut Fs::Node): void {
     requireLock();
+
+    if ((*node).sharedWriters > 0) {
+      @panic("vfs: a program image was added to a file with a writable shared mapping");
+    }
+
     (*node).images += 1;
   }
 
@@ -589,9 +608,18 @@ namespace Fs::Vfs {
   }
 
   /// Counts one more writable shared region that names `node`. The lock is
-  /// held.
+  /// held, and the caller checked, in the same hold, that no program image
+  /// or pin names the node (`Syscall::Core::map`): a writable shared region
+  /// and an image never coexist. (A pin and an existing writable region do,
+  /// for the moment between `Proc::Programs::start` pinning a file and
+  /// `Proc::Elf::loadLocked` refusing it.)
   function addSharedWriter(node: *mut Fs::Node): void {
     requireLock();
+
+    if ((*node).images > 0) {
+      @panic("vfs: a writable shared mapping was added to a file that a program runs");
+    }
+
     (*node).sharedWriters += 1;
   }
 

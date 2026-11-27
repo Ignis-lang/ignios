@@ -36,6 +36,7 @@
 //! | 100    | a path with a NUL byte in it (`/nt/x\0y`, length 7) is `INVALID`    |
 //! | 120-125 | `CURRENT_DIRECTORY` is `/`; `CHANGE_DIRECTORY` to `/nt`, then paths relative to `CURRENT` start there; the current directory is `BUSY`; a file is `NOT_DIRECTORY`; a buffer too small is `INVALID` |
 //! | 130-137 | `SPAWN` of `/bin/pwd` and `WAIT` for its status 0; a second `WAIT` is `NOT_FOUND`; waiting for itself is `INVALID`; a missing program `NOT_FOUND`, a directory `IS_DIRECTORY`, a text file `INVALID`; arguments that do not match their count `INVALID`; a bad argument pointer `BAD_ADDRESS`; the child starts in the parent's current directory (`rmdir sub` from `/nt` removes `/nt/sub`) |
+//! | 138    | `SPAWN` of `/bin/pwd` while the parent holds a writable `MAP_SHARED` mapping of it (opened for writing) is `BUSY` and starts nothing (`WAIT_ANY` is `NO_CHILD`); after `UNMAP` it starts and ends with status 0, and the reverse holds too: while the child runs, a writable shared mapping of `/bin/pwd` is `BUSY` |
 //! | 200-206 | `POWER` with an unknown action is `INVALID`; `WAIT` for an id that never existed is `NOT_FOUND`; an argument block with an empty string is accepted; a child's exit status 1 comes back; the 64-slot process table fills up (63 children at boot), the next start is refused, and after waiting starting works again; `CURRENT_DIRECTORY` into 1 byte; removing `.` or `/bin/..` is `INVALID` |
 //! | 176-177 | killing a keyboard reader and then a sleeper ends both; a child killed before it ever runs creates nothing |
 //! | 170-175 | `KILL` of an unknown id is `NOT_FOUND`; a child sleeping 10 000 s (a missing wake-up hangs the boot instead of passing late), a child spinning in ring 3, a child waiting for the keyboard and a child waiting for its own child (which sleeps 10 000 s, and is then killed as an orphan and freed) each end with status 137 right away; a process that kills itself ends with 137 |
@@ -383,6 +384,25 @@ function spawn(path: str, length: u64, arguments: str, bytes: u64, count: u64): 
   return Sys::call5(Sys::SPAWN, at(path), length, at(arguments), bytes, count);
 }
 
+/// A file with a writable shared mapping cannot become a program (Linux
+/// `ETXTBSY`): `SPAWN` is `BUSY` and starts nothing, and works once the
+/// mapping is gone. The other way round, a writable shared mapping of a
+/// running program is `BUSY`.
+function checkSpawnBusy(): void {
+  let file: u64 = succeed(open("/bin/pwd", 8, Sys::OPEN_READ | Sys::OPEN_WRITE), 138);
+  let writable: u64 = succeed(Sys::call5(Sys::MAP, PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, file, 0), 138);
+
+  expect(spawn("/bin/pwd", 8, "pwd", 4, 1), Sys::BUSY, 0, 138);
+  expect(Sys::call1(Sys::WAIT_ANY, buffer()), Sys::NO_CHILD, 0, 138);
+  expect(Sys::call2(Sys::UNMAP, writable, PAGE), Sys::OK, 0, 138);
+
+  let child: u64 = succeed(spawn("/bin/pwd", 8, "pwd", 4, 1), 138);
+
+  expect(Sys::call5(Sys::MAP, PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, file, 0), Sys::BUSY, 0, 138);
+  expect(Sys::call1(Sys::WAIT, child), Sys::OK, 0, 138);
+  succeed(Sys::call1(Sys::CLOSE, file), 138);
+}
+
 /// Process creation.
 function checkSpawn(): void {
   let child: u64 = succeed(spawn("/bin/pwd", 8, "pwd", 4, 1), 130);
@@ -399,6 +419,8 @@ function checkSpawn(): void {
   expect(spawn("/bin/pwd", 8, "pwd", 4, 2), Sys::INVALID, 0, 135);
   expect(spawn("/bin/pwd", 8, "pwdx", 3, 1), Sys::INVALID, 0, 135);
   expect(Sys::call5(Sys::SPAWN, at("/bin/pwd"), 8, 1, 4, 1), Sys::BAD_ADDRESS, 0, 136);
+
+  checkSpawnBusy();
 
   succeed(Sys::call4(Sys::MAKE_DIRECTORY, Sys::ROOT, at("/nt/sub"), 7, 0x1ED), 137);
   succeed(Sys::call3(Sys::CHANGE_DIRECTORY, Sys::ROOT, at("/nt"), 3), 137);
