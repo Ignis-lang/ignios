@@ -5,6 +5,9 @@
 //! block and inode allocators, inode writes, the block map of a file and
 //! truncation.
 //!
+//! The operations on directory inodes (records, create, mkdir, unlink, rmdir)
+//! are in `entries.ign`, in the same namespace.
+//!
 //! ## Locking
 //!
 //! The writer takes no locks of its own. Every function runs with the VFS

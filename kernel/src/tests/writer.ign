@@ -39,9 +39,50 @@
 //!   one and `allocateBlock` fail; then restores the bitmap and the counts;
 //! - checks after each part that every group's free counts and the
 //!   superblock's equal what its bitmaps say and that the bits past the last
-//!   block are still set, ends with `syncAndMarkValid` (state valid on the
-//!   disk) and leaves the image as `e2fsck -fn` accepts it, with the seeded
-//!   files untouched.
+//!   block are still set;
+//! - runs the directory operations of `entries.ign` on `/dir` (see below),
+//!   ends with `syncAndMarkValid` (state valid on the disk) and leaves the
+//!   image as `e2fsck -fn` accepts it, with the seeded files untouched.
+//!
+//! ## Directory Operations
+//!
+//! `checkTree` finds `/dir`, removes a `/dir/kept` that a previous boot left
+//! (a reboot runs the self-tests again, and that removal is a test of unlink
+//! and rmdir), then, reading back through `Ext2::Directory` (`lookup`,
+//! `next`) and the counts after every call:
+//!
+//! - `checkMake`: mkdir `kept` (inode 040755, 2 links, one block, `.` and
+//!   `..`, the parent's link, the group's used directories, the free counts),
+//!   create `hello.txt` (0100644, 1 link, no blocks), and every refusal with
+//!   nothing changed: `EXISTS` (also `.`), `NOT_DIRECTORY` (create, mkdir,
+//!   unlink and rmdir in a file), `BAD_NAME` (empty, `/`, a zero byte),
+//!   `NAME_TOO_LONG` (256 bytes, for the six operations) and
+//!   `TOO_MANY_LINKS`;
+//! - `checkNames`: names of 1, 254 and 255 bytes, found with their exact bytes;
+//! - `checkAliases`: a file with data in two blocks and two names (a direct
+//!   `addEntry`): unlink of the first name keeps the inode and the blocks, the
+//!   last name frees both (`i_dtime`, link count 0, bits); `IS_DIRECTORY` for a
+//!   directory, `.` and `..`, `NOT_FOUND`, `removeEntry` of `.` and `..`;
+//! - `checkRemove`: rmdir refuses a directory with a file and one with a
+//!   subdirectory (`NOT_EMPTY`), a file (`NOT_DIRECTORY`), a missing name,
+//!   `.` and `..`; an empty one goes and the parent's links, the used
+//!   directories and the free counts return to their start;
+//! - `checkWide`: 50 records of 200 bytes grow `wide` to three blocks (19, 19
+//!   and 12 records); the odd records upward and the even ones downward are
+//!   removed (the first record of a block, a middle one, the last one) down
+//!   to two; 40 new records reuse the freed space without a fourth block;
+//! - `checkFull`: with the disk full and a block of `crowd` without room,
+//!   create returns `NO_SPACE` after 15 records and gives its inode back, and
+//!   with one free block mkdir takes it, fails to add its record and gives
+//!   back the inode, the block and the parent link;
+//! - `leaveSubtree`: the files the host checks (`scripts/diskgate.sh`):
+//!   `/dir/kept/hello.txt`, `blocks` (13 blocks and 100 bytes of the pattern),
+//!   `sub/deep.txt` and `wide/` with its records `n000` and `n049`.
+//!
+//! `/dir/kept` stays on the disk. The VFS reads a directory only when a
+//! path goes through it and `disktest` lists only `/disk`, so the extra
+//! entry of `/dir` is never seen by the self-tests that read the seeded
+//! files.
 //!
 //! On the scratch disk the test writes a 250-block layout of 4 groups of 64
 //! blocks and 32 inodes (the last group has 58 blocks) and checks the
@@ -58,7 +99,7 @@
 //! says so and passes.
 //!
 //! ```text
-//!   writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups
+//!   writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left
 //!   writer: self-test skipped, no data disk
 //!   writer: self-test skipped, the data disk is not the seeded image
 //! ```
@@ -85,6 +126,26 @@ record WriterTestState {
 
   /// 1 per block or inode number already returned.
   static mut seen: u8[256];
+
+  /// The directory inodes of the directory operations: `/dir`, `/dir/kept`,
+  /// a scratch directory, the wide one, a file, and one for reading back.
+  static mut dir: Ext2::Inode;
+  static mut kept: Ext2::Inode;
+  static mut work: Ext2::Inode;
+  static mut wide: Ext2::Inode;
+  static mut child: Ext2::Inode;
+
+  /// A name, and the entry `next` reports.
+  static mut name: u8[256];
+  static mut item: Ext2::DirectoryRecord;
+
+  /// What `snapshot` remembers.
+  static mut freeBlocks: u64;
+  static mut freeInodes: u64;
+  static mut usedDirectories: u64;
+  static mut links: u64;
+  static mut size: u64;
+  static mut entries: u64;
 }
 
 namespace Tests::Writer {
@@ -106,6 +167,17 @@ namespace Tests::Writer {
   /// `i_mode` of a new regular file, and of a directory.
   const FILE_MODE: u64 = 0x81A4;
   const DIRECTORY_MODE: u64 = 0x41ED;
+
+  /// The text of `/dir/kept/hello.txt` and of `/dir/kept/sub/deep.txt` and
+  /// their lengths, which scripts/diskgate.sh checks on the host.
+  const KEPT_TEXT: str = "Kept by the ext2 writer self-test.\n";
+  const KEPT_LENGTH: u64 = 35;
+  const DEEP_TEXT: str = "deep\n";
+  const DEEP_LENGTH: u64 = 5;
+
+  /// The wide directory holds this many records of this name length.
+  const WIDE_NAMES: u64 = 50;
+  const WIDE_LENGTH: u64 = 200;
 
   /// The far file block of the sparse mapping: the sixth middle block.
   const FAR_BLOCK: u64 = 6159;
@@ -155,7 +227,7 @@ namespace Tests::Writer {
 
     Arch::Cpu::disableInterrupts();
 
-    Drivers::Console::writeLine("writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups");
+    Drivers::Console::writeLine("writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left");
   }
 
   /// The checks on the seeded data disk.
@@ -213,6 +285,8 @@ namespace Tests::Writer {
     if (superblockField(view, SB_FREE_BLOCKS) != startBlocks || superblockField(view, SB_FREE_INODES) != startInodes) {
       @panic("writer self-test: the free counts did not come back to their start");
     }
+
+    checkTree(view, frame);
 
     if (Ext2::Writer::syncAndMarkValid(view, 0) != Ext2::Writer::OK) {
       @panic("writer self-test: the final sync failed");
@@ -1404,6 +1478,840 @@ namespace Tests::Writer {
     let at: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
 
     return width == 2 ? Ext2::Reader::read16(at, offset) : Ext2::Reader::read32(at, offset);
+  }
+
+  /// The directory operations on `/dir` of the seeded image: records added
+  /// and removed, files and directories created and removed, every
+  /// refusal, the rollbacks on a full disk. It leaves `/dir/kept` behind.
+  function checkTree(fs: *Ext2::FileSystem, frame: u64): void {
+    let dir: *mut Ext2::Inode = &mut WriterTestState::dir as *mut Ext2::Inode;
+    let kept: *mut Ext2::Inode = &mut WriterTestState::kept as *mut Ext2::Inode;
+
+    openIn(fs, Ext2::Reader::ROOT_INODE, "dir" as *u8, 3, dir);
+    dropKept(fs, dir, kept);
+    checkCounts(fs, true);
+
+    checkMake(fs, dir, kept);
+    checkNames(fs, kept);
+    checkAliases(fs, kept, frame);
+    checkRemove(fs, kept);
+    checkWide(fs, kept);
+    checkFull(fs, kept);
+    leaveSubtree(fs, kept, frame);
+    checkCounts(fs, true);
+  }
+
+  /// A previous boot left `/dir/kept` (a reboot runs the self-tests again):
+  /// removes it with the operations under test.
+  function dropKept(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, kept: *mut Ext2::Inode): void {
+    let mut number: u64 = 0;
+
+    if (Ext2::Directory::lookup(fs, dir as *Ext2::Inode, "kept" as *u8, 4, &mut number as *mut u64) != Ext2::Reader::OK) {
+      return;
+    }
+
+    openIn(fs, (*dir).number, "kept" as *u8, 4, kept);
+    dropFile(fs, kept, "hello.txt" as *u8, 9);
+    dropFile(fs, kept, "blocks" as *u8, 6);
+
+    let sub: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let wide: *mut Ext2::Inode = &mut WriterTestState::wide as *mut Ext2::Inode;
+    let mut found: u64 = 0;
+
+    if (Ext2::Directory::lookup(fs, kept as *Ext2::Inode, "sub" as *u8, 3, &mut found as *mut u64) == Ext2::Reader::OK) {
+      openIn(fs, (*kept).number, "sub" as *u8, 3, sub);
+      dropFile(fs, sub, "deep.txt" as *u8, 8);
+      expectStatus(Ext2::Writer::removeDirectory(fs, kept, "sub" as *u8, 3, 0), Ext2::Writer::OK);
+    }
+
+    if (Ext2::Directory::lookup(fs, kept as *Ext2::Inode, "wide" as *u8, 4, &mut found as *mut u64) == Ext2::Reader::OK) {
+      openIn(fs, (*kept).number, "wide" as *u8, 4, wide);
+
+      let mut index: u64 = 0;
+
+      while (index < WIDE_NAMES) {
+        let length: u64 = wideName(index);
+
+        dropFile(fs, wide, &WriterTestState::name[0] as *u8, length);
+        index += 1;
+      }
+
+      expectStatus(Ext2::Writer::removeDirectory(fs, kept, "wide" as *u8, 4, 0), Ext2::Writer::OK);
+    }
+
+    expectStatus(Ext2::Writer::removeDirectory(fs, dir, "kept" as *u8, 4, 0), Ext2::Writer::OK);
+  }
+
+  /// mkdir, create and the refusals that name an existing entry, a
+  /// non-directory, a bad name or too many links.
+  function checkMake(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, kept: *mut Ext2::Inode): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let startLinks: u64 = (*dir).linksCount;
+    let startDirectories: u64 = descriptor16(fs, 0, GD_USED_DIRECTORIES);
+    let mut number: u64 = 0;
+
+    expectStatus(Ext2::Writer::makeDirectory(fs, dir, "kept" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*dir).number, "kept" as *u8, 4, kept);
+
+    if (number != (*kept).number || (*kept).mode != DIRECTORY_MODE || (*kept).linksCount != 2 || (*kept).size != 4096
+      || (*kept).sectors != 8 || (*kept).blocks[0] == 0 || (*kept).blocks[1] != 0 || (*kept).deleteTime != 0) {
+      @panic("writer self-test: mkdir made an inode that is not an empty directory of one block, 2 links");
+    }
+
+    expectDisk(fs, kept);
+    expectRecord(fs, kept, "." as *u8, 1, number, Ext2::Reader::FILE_TYPE_DIRECTORY);
+    expectRecord(fs, kept, ".." as *u8, 2, (*dir).number, Ext2::Reader::FILE_TYPE_DIRECTORY);
+    expectRecord(fs, dir, "kept" as *u8, 4, number, Ext2::Reader::FILE_TYPE_DIRECTORY);
+
+    if (entryCount(fs, kept) != 2 || (*dir).linksCount != startLinks + 1 || diskLinks(fs, (*dir).number) != startLinks + 1
+      || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories + 1
+      || superblockField(fs, SB_FREE_BLOCKS) != startBlocks - 1 || superblockField(fs, SB_FREE_INODES) != startInodes - 1
+      || !isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, (*kept).blocks[0] as u64)) {
+      @panic("writer self-test: mkdir did not count the directory, its block, the parent link or its records");
+    }
+
+    checkCounts(fs, true);
+
+    snapshot(fs, dir);
+    refused(fs, dir, Ext2::Writer::makeDirectory(fs, dir, "kept" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::EXISTS);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::makeDirectory(fs, kept, "." as *u8, 1, 0, &mut number as *mut u64), Ext2::Writer::EXISTS);
+
+    // A file: inode 0100644, one link, no blocks.
+    let used: u64 = superblockField(fs, SB_FREE_BLOCKS);
+
+    expectStatus(Ext2::Writer::createFile(fs, kept, "hello.txt" as *u8, 9, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "hello.txt" as *u8, 9, child);
+
+    if (number != (*child).number || (*child).mode != FILE_MODE || (*child).linksCount != 1 || (*child).size != 0
+      || (*child).sectors != 0 || (*child).blocks[0] != 0 || !isUsed(fs, GD_INODE_BITMAP, number - 1)
+      || superblockField(fs, SB_FREE_BLOCKS) != used || superblockField(fs, SB_FREE_INODES) != startInodes - 2
+      || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories + 1) {
+      @panic("writer self-test: create did not make an empty regular file of one link");
+    }
+
+    expectDisk(fs, child);
+    expectRecord(fs, kept, "hello.txt" as *u8, 9, number, Ext2::Reader::FILE_TYPE_FILE);
+
+    if (entryCount(fs, kept) != 3) {
+      @panic("writer self-test: create did not add exactly one record");
+    }
+
+    checkCounts(fs, true);
+
+    // Refusals change nothing.
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::createFile(fs, kept, "hello.txt" as *u8, 9, 0, &mut number as *mut u64), Ext2::Writer::EXISTS);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::createFile(fs, child, "x" as *u8, 1, 0, &mut number as *mut u64), Ext2::Writer::NOT_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::makeDirectory(fs, child, "x" as *u8, 1, 0, &mut number as *mut u64), Ext2::Writer::NOT_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, child, "x" as *u8, 1, 0), Ext2::Writer::NOT_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, child, "x" as *u8, 1, 0), Ext2::Writer::NOT_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::createFile(fs, kept, "" as *u8, 0, 0, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::createFile(fs, kept, "a/b" as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    fillName(1, 3);
+    WriterTestState::name[1] = 0;
+    refused(fs, kept, Ext2::Writer::createFile(fs, kept, &WriterTestState::name[0] as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::makeDirectory(fs, kept, "" as *u8, 0, 0, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+
+    fillName(0, 256);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::createFile(fs, kept, &WriterTestState::name[0] as *u8, 256, 0, &mut number as *mut u64), Ext2::Writer::NAME_TOO_LONG);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::makeDirectory(fs, kept, &WriterTestState::name[0] as *u8, 256, 0, &mut number as *mut u64), Ext2::Writer::NAME_TOO_LONG);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, &WriterTestState::name[0] as *u8, 256, 0), Ext2::Writer::NAME_TOO_LONG);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, &WriterTestState::name[0] as *u8, 256, 0), Ext2::Writer::NAME_TOO_LONG);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::addEntry(fs, kept, &WriterTestState::name[0] as *u8, 256, 20, Ext2::Reader::FILE_TYPE_FILE), Ext2::Writer::NAME_TOO_LONG);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeEntry(fs, kept, &WriterTestState::name[0] as *u8, 256, &mut number as *mut u64), Ext2::Writer::NAME_TOO_LONG);
+
+    // A directory that has the most links a directory may have takes no more.
+    let links: u64 = (*kept).linksCount;
+
+    (*kept).linksCount = Ext2::Writer::LINK_MAX;
+    expectStatus(Ext2::Writer::writeInode(fs, kept as *Ext2::Inode, false), Ext2::Writer::OK);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::makeDirectory(fs, kept, "full" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::TOO_MANY_LINKS);
+    (*kept).linksCount = links;
+    expectStatus(Ext2::Writer::writeInode(fs, kept as *Ext2::Inode, false), Ext2::Writer::OK);
+  }
+
+  /// Names of 1 and 255 bytes: created, found with the exact bytes, removed.
+  function checkNames(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let name: *u8 = &WriterTestState::name[0] as *u8;
+    let mut number: u64 = 0;
+    let mut other: u64 = 0;
+
+    snapshot(fs, kept);
+    fillName(7, 1);
+    expectStatus(Ext2::Writer::createFile(fs, kept, name, 1, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    expectRecord(fs, kept, name, 1, number, Ext2::Reader::FILE_TYPE_FILE);
+    fillName(8, 255);
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, name, 255, 0, &mut other as *mut u64), Ext2::Writer::OK);
+    expectRecord(fs, kept, name, 255, other, Ext2::Reader::FILE_TYPE_DIRECTORY);
+
+    if (entryCount(fs, kept) != WriterTestState::entries + 2) {
+      @panic("writer self-test: names of 1 and 255 bytes were not added as two records");
+    }
+
+    // The 255-byte name of a file and the same name minus one byte are two names.
+    expectStatus(Ext2::Writer::createFile(fs, kept, name, 254, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    expectRecord(fs, kept, name, 254, number, Ext2::Reader::FILE_TYPE_FILE);
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, name, 254, 0), Ext2::Writer::OK);
+    expectStatus(Ext2::Writer::removeDirectory(fs, kept, name, 255, 0), Ext2::Writer::OK);
+    fillName(7, 1);
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, name, 1, 0), Ext2::Writer::OK);
+    expectSnapshot(fs, kept);
+    checkCounts(fs, true);
+  }
+
+  /// Direct records, unlink with several links and with data, refusals of
+  /// unlink.
+  function checkAliases(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode, frame: u64): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    snapshot(fs, kept);
+
+    let startBlocks: u64 = WriterTestState::freeBlocks;
+    let startInodes: u64 = WriterTestState::freeInodes;
+    let startEntries: u64 = WriterTestState::entries;
+
+    // A file with data in two blocks.
+    expectStatus(Ext2::Writer::createFile(fs, kept, "tmp" as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "tmp" as *u8, 3, child);
+    mapAndWrite(fs, child, 0, frame);
+    mapAndWrite(fs, child, 1, frame);
+    (*child).size = 5000;
+    expectStatus(Ext2::Writer::writeInode(fs, child as *Ext2::Inode, false), Ext2::Writer::OK);
+
+    let block: u64 = (*child).blocks[0] as u64;
+
+    if (!isUsed(fs, GD_BLOCK_BITMAP, block) || (*child).sectors != 16) {
+      @panic("writer self-test: the file under unlink has no data blocks");
+    }
+
+    // A second name for it: two links.
+    (*child).linksCount = 2;
+    expectStatus(Ext2::Writer::writeInode(fs, child as *Ext2::Inode, false), Ext2::Writer::OK);
+    expectStatus(Ext2::Writer::addEntry(fs, kept, "twin" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE), Ext2::Writer::OK);
+    expectRecord(fs, kept, "twin" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE);
+
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::addEntry(fs, kept, "twin" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE), Ext2::Writer::EXISTS);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, "absent" as *u8, 6, 0), Ext2::Writer::NOT_FOUND);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, "." as *u8, 1, 0), Ext2::Writer::IS_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, ".." as *u8, 2, 0), Ext2::Writer::IS_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeEntry(fs, kept, "." as *u8, 1, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeEntry(fs, kept, ".." as *u8, 2, &mut number as *mut u64), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeEntry(fs, kept, "absent" as *u8, 6, &mut number as *mut u64), Ext2::Writer::NOT_FOUND);
+
+    // The first name goes: the inode, the second record and the blocks stay.
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, "tmp" as *u8, 3, 0), Ext2::Writer::OK);
+    expectAbsent(fs, kept, "tmp" as *u8, 3);
+    expectRecord(fs, kept, "twin" as *u8, 4, (*child).number, Ext2::Reader::FILE_TYPE_FILE);
+
+    if (Ext2::Reader::readInode(fs, (*child).number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 1
+      || (*readBack).deleteTime != 0 || (*readBack).size != 5000 || (*readBack).blocks[0] as u64 != block
+      || !isUsed(fs, GD_INODE_BITMAP, (*child).number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)) {
+      @panic("writer self-test: unlink of one of two names freed the inode or its blocks");
+    }
+
+    // The last name goes: the data blocks and the inode are freed.
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, "twin" as *u8, 4, 0), Ext2::Writer::OK);
+    expectAbsent(fs, kept, "twin" as *u8, 4);
+
+    if (Ext2::Reader::readInode(fs, (*child).number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 0
+      || (*readBack).deleteTime < (*fs).inodesCount || (*readBack).size != 0 || (*readBack).sectors != 0
+      || (*readBack).blocks[0] != 0 || (*readBack).blocks[1] != 0
+      || isUsed(fs, GD_INODE_BITMAP, (*child).number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block)) {
+      @panic("writer self-test: unlink of the last name did not free the blocks and the inode");
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks || superblockField(fs, SB_FREE_INODES) != startInodes
+      || entryCount(fs, kept) != startEntries) {
+      @panic("writer self-test: unlink did not give back every block and inode of the file");
+    }
+
+    checkCounts(fs, true);
+  }
+
+  /// rmdir and its refusals.
+  function checkRemove(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let work: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+    let mut file: u64 = 0;
+
+    snapshot(fs, kept);
+
+    let startBlocks: u64 = WriterTestState::freeBlocks;
+    let startInodes: u64 = WriterTestState::freeInodes;
+    let startDirectories: u64 = WriterTestState::usedDirectories;
+    let startLinks: u64 = WriterTestState::links;
+    let startEntries: u64 = WriterTestState::entries;
+
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, "work" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "work" as *u8, 4, work);
+    expectStatus(Ext2::Writer::createFile(fs, work, "f" as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::OK);
+    expectStatus(Ext2::Writer::makeDirectory(fs, work, "g" as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::OK);
+
+    let block: u64 = (*work).blocks[0] as u64;
+
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "work" as *u8, 4, 0), Ext2::Writer::NOT_EMPTY);
+
+    // Emptied of its file but not of its subdirectory.
+    expectStatus(Ext2::Writer::unlinkFile(fs, work, "f" as *u8, 1, 0), Ext2::Writer::OK);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "work" as *u8, 4, 0), Ext2::Writer::NOT_EMPTY);
+    expectStatus(Ext2::Writer::removeDirectory(fs, work, "g" as *u8, 1, 0), Ext2::Writer::OK);
+
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "hello.txt" as *u8, 9, 0), Ext2::Writer::NOT_DIRECTORY);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "absent" as *u8, 6, 0), Ext2::Writer::NOT_FOUND);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "." as *u8, 1, 0), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, ".." as *u8, 2, 0), Ext2::Writer::BAD_NAME);
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, "work" as *u8, 4, 0), Ext2::Writer::IS_DIRECTORY);
+
+    expectStatus(Ext2::Writer::removeDirectory(fs, kept, "work" as *u8, 4, 0), Ext2::Writer::OK);
+    expectAbsent(fs, kept, "work" as *u8, 4);
+
+    if (Ext2::Reader::readInode(fs, number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 0
+      || (*readBack).deleteTime < (*fs).inodesCount || (*readBack).blocks[0] != 0
+      || isUsed(fs, GD_INODE_BITMAP, number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block)) {
+      @panic("writer self-test: rmdir did not free the inode and the block of the directory");
+    }
+
+    // The parent's link count, the used-directories count and the free counts came back.
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks || superblockField(fs, SB_FREE_INODES) != startInodes
+      || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories || (*kept).linksCount != startLinks
+      || diskLinks(fs, (*kept).number) != startLinks || entryCount(fs, kept) != startEntries) {
+      @panic("writer self-test: rmdir did not give back the inode, the block, the parent link and the directory count");
+    }
+
+    checkCounts(fs, true);
+  }
+
+  /// A directory that grows past one block, whose records are then removed
+  /// first in a block, in the middle and last, and whose space is reused.
+  /// Two records stay.
+  function checkWide(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let wide: *mut Ext2::Inode = &mut WriterTestState::wide as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    snapshot(fs, kept);
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, "wide" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "wide" as *u8, 4, wide);
+
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let mut index: u64 = 0;
+
+    while (index < WIDE_NAMES) {
+      let length: u64 = wideName(index);
+
+      expectStatus(Ext2::Writer::createFile(fs, wide, &WriterTestState::name[0] as *u8, length, 0, &mut number as *mut u64), Ext2::Writer::OK);
+      expectRecord(fs, wide, &WriterTestState::name[0] as *u8, length, number, Ext2::Reader::FILE_TYPE_FILE);
+
+      if (index == 18 && (*wide).size != 4096 || index == 19 && (*wide).size != 8192) {
+        @panic("writer self-test: the directory did not grow by one block when its first block was full");
+      }
+
+      index += 1;
+    }
+
+    // 19 records of 208 bytes fit after `.` and `..` in a block: 19, 19, 12.
+    if ((*wide).size != 3 * 4096 || (*wide).sectors != 24 || entryCount(fs, wide) != WIDE_NAMES + 2
+      || superblockField(fs, SB_FREE_INODES) != startInodes - WIDE_NAMES
+      || superblockField(fs, SB_FREE_BLOCKS) != startBlocks - 2) {
+      @panic("writer self-test: 50 records of 200 bytes did not make a directory of three blocks");
+    }
+
+    expectDisk(fs, wide);
+    checkCounts(fs, true);
+
+    // Odd records upward (the first of the second block is among them), then
+    // the even ones downward, keeping 0 and 49.
+    index = 1;
+
+    while (index < WIDE_NAMES - 1) {
+      let length: u64 = wideName(index);
+
+      expectStatus(Ext2::Writer::unlinkFile(fs, wide, &WriterTestState::name[0] as *u8, length, 0), Ext2::Writer::OK);
+      expectAbsent(fs, wide, &WriterTestState::name[0] as *u8, length);
+      index += 2;
+    }
+
+    index = WIDE_NAMES - 2;
+
+    while (index > 0) {
+      let length: u64 = wideName(index);
+
+      expectStatus(Ext2::Writer::unlinkFile(fs, wide, &WriterTestState::name[0] as *u8, length, 0), Ext2::Writer::OK);
+      expectAbsent(fs, wide, &WriterTestState::name[0] as *u8, length);
+      index -= 2;
+    }
+
+    if (entryCount(fs, wide) != 4 || (*wide).size != 3 * 4096 || superblockField(fs, SB_FREE_INODES) != startInodes - 2) {
+      @panic("writer self-test: removing records left the wrong number of records or inodes");
+    }
+
+    expectDisk(fs, wide);
+    wideName(0);
+    expectRecord(fs, wide, &WriterTestState::name[0] as *u8, WIDE_LENGTH, 0, Ext2::Reader::FILE_TYPE_FILE);
+    wideName(WIDE_NAMES - 1);
+    expectRecord(fs, wide, &WriterTestState::name[0] as *u8, WIDE_LENGTH, 0, Ext2::Reader::FILE_TYPE_FILE);
+    checkCounts(fs, true);
+
+    // The freed space takes 40 new records without a fourth block: the slack
+    // after record 0, the whole second block (one unused record) and the
+    // slack after record 49.
+    index = 100;
+
+    while (index < 140) {
+      let length: u64 = wideName(index);
+
+      expectStatus(Ext2::Writer::createFile(fs, wide, &WriterTestState::name[0] as *u8, length, 0, &mut number as *mut u64), Ext2::Writer::OK);
+      expectRecord(fs, wide, &WriterTestState::name[0] as *u8, length, number, Ext2::Reader::FILE_TYPE_FILE);
+      index += 1;
+    }
+
+    if ((*wide).size != 3 * 4096 || entryCount(fs, wide) != 44) {
+      @panic("writer self-test: removed records were not reused before the directory grew");
+    }
+
+    index = 100;
+
+    while (index < 140) {
+      let length: u64 = wideName(index);
+
+      expectStatus(Ext2::Writer::unlinkFile(fs, wide, &WriterTestState::name[0] as *u8, length, 0), Ext2::Writer::OK);
+      index += 1;
+    }
+
+    if (entryCount(fs, wide) != 4 || superblockField(fs, SB_FREE_INODES) != startInodes - 2) {
+      @panic("writer self-test: the reused records were not removed");
+    }
+
+    checkCounts(fs, true);
+  }
+
+  /// A directory block with no room, and no free block: create and mkdir
+  /// fail with `NO_SPACE` and give back every inode, block and link they took.
+  function checkFull(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let full: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let saved: u64 = Mm::Pmm::allocateFrame();
+
+    if (saved == Mm::Pmm::NO_FRAME) {
+      @panic("writer self-test: no frame");
+    }
+
+    let mut number: u64 = 0;
+
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, "crowd" as *u8, 5, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "crowd" as *u8, 5, full);
+
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startGroup: u64 = descriptor16(fs, 0, GD_FREE_BLOCKS);
+
+    fillBitmap(fs, saved);
+
+    // Two blocks are left: take them both.
+    let mut first: u64 = 0;
+    let mut second: u64 = 0;
+
+    expectStatus(Ext2::Writer::allocateBlock(fs, 0, &mut first as *mut u64), Ext2::Writer::OK);
+    expectStatus(Ext2::Writer::allocateBlock(fs, 0, &mut second as *mut u64), Ext2::Writer::OK);
+
+    let mut created: u64 = 0;
+    let mut status: u64 = Ext2::Writer::OK;
+
+    while (status == Ext2::Writer::OK && created < 100) {
+      fillName(created, 255);
+      snapshot(fs, full);
+      status = Ext2::Writer::createFile(fs, full, &WriterTestState::name[0] as *u8, 255, 0, &mut number as *mut u64);
+
+      if (status == Ext2::Writer::OK) {
+        created += 1;
+      }
+    }
+
+    // `.` and `..` take 24 bytes, 264 bytes a record: 15 fit.
+    if (status != Ext2::Writer::NO_SPACE || created != 15 || (*full).size != 4096) {
+      @panic("writer self-test: a full directory block and a full disk did not stop create with NO_SPACE");
+    }
+
+    expectSnapshot(fs, full);
+    checkCounts(fs, true);
+
+    // One block left: mkdir takes it for the new directory, then the record
+    // needs another.
+    expectStatus(Ext2::Writer::freeBlock(fs, second), Ext2::Writer::OK);
+    fillName(created, 255);
+    snapshot(fs, full);
+    refused(fs, full, Ext2::Writer::makeDirectory(fs, full, &WriterTestState::name[0] as *u8, 255, 0, &mut number as *mut u64), Ext2::Writer::NO_SPACE);
+    checkCounts(fs, true);
+
+    expectStatus(Ext2::Writer::freeBlock(fs, first), Ext2::Writer::OK);
+
+    let mut index: u64 = 0;
+
+    while (index < created) {
+      fillName(index, 255);
+      expectStatus(Ext2::Writer::unlinkFile(fs, full, &WriterTestState::name[0] as *u8, 255, 0), Ext2::Writer::OK);
+      index += 1;
+    }
+
+    restoreBitmap(fs, saved, startBlocks, startGroup);
+    Mm::Pmm::freeFrame(saved);
+    expectStatus(Ext2::Writer::removeDirectory(fs, kept, "crowd" as *u8, 5, 0), Ext2::Writer::OK);
+    checkCounts(fs, true);
+  }
+
+  /// Gives `/dir/kept` the contents the host checks: `hello.txt`, a file of
+  /// 13 blocks and 100 bytes, and `sub/deep.txt`. `wide` and its two
+  /// records are already there.
+  function leaveSubtree(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode, frame: u64): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let sub: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    openIn(fs, (*kept).number, "hello.txt" as *u8, 9, child);
+    writeText(fs, child, KEPT_TEXT, KEPT_LENGTH, frame);
+
+    expectStatus(Ext2::Writer::createFile(fs, kept, "blocks" as *u8, 6, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "blocks" as *u8, 6, child);
+
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < 14) {
+      let mut block: u64 = 0;
+
+      expectStatus(Ext2::Writer::mapBlock(fs, child, fileBlock, &mut block as *mut u64), Ext2::Writer::OK);
+      fillPattern(frame, fileBlock);
+
+      if (fileBlock == 13) {
+        Lib::Mem::fill(Boot::Hhdm::toVirtual(frame) + 100, 0, Ext2::Reader::BLOCK_SIZE - 100);
+      }
+
+      if (Virtio::Block::write((*fs).disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+        @panic("writer self-test: writing file data failed");
+      }
+
+      fileBlock += 1;
+    }
+
+    (*child).size = bytesIn(13) + 100;
+    expectStatus(Ext2::Writer::writeInode(fs, child as *Ext2::Inode, false), Ext2::Writer::OK);
+
+    if ((*child).sectors != 15 * 8) {
+      @panic("writer self-test: the 14 blocks and the indirect block do not count 120 sectors");
+    }
+
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, "sub" as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "sub" as *u8, 3, sub);
+    expectStatus(Ext2::Writer::createFile(fs, sub, "deep.txt" as *u8, 8, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*sub).number, "deep.txt" as *u8, 8, child);
+    writeText(fs, child, DEEP_TEXT, DEEP_LENGTH, frame);
+
+    // Read back through the reader.
+    openIn(fs, (*kept).number, "hello.txt" as *u8, 9, child);
+    checkText(fs, child, frame, KEPT_TEXT, KEPT_LENGTH);
+    openIn(fs, (*sub).number, "deep.txt" as *u8, 8, child);
+    checkText(fs, child, frame, DEEP_TEXT, DEEP_LENGTH);
+    openIn(fs, (*kept).number, "blocks" as *u8, 6, child);
+
+    fileBlock = 0;
+
+    while (fileBlock < 14) {
+      checkData(fs, child, frame, fileBlock, fileBlock == 13 ? 100 : 4096);
+      fileBlock += 1;
+    }
+
+    if (entryCount(fs, kept) != 6) {
+      @panic("writer self-test: /dir/kept does not hold exactly its five entries");
+    }
+  }
+
+  /// Gives the file `*inode` the bytes of `text`, written to its only block.
+  function writeText(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, text: str, length: u64, frame: u64): void {
+    let mut block: u64 = 0;
+
+    expectStatus(Ext2::Writer::mapBlock(fs, inode, 0, &mut block as *mut u64), Ext2::Writer::OK);
+    Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, Ext2::Reader::BLOCK_SIZE);
+    Lib::Mem::copy(Boot::Hhdm::toVirtual(frame), text as *u8, length);
+
+    if (Virtio::Block::write((*fs).disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("writer self-test: writing file data failed");
+    }
+
+    (*inode).size = length;
+    expectStatus(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false), Ext2::Writer::OK);
+  }
+
+  /// Reads file block 0 of `*inode` and compares it with `text`, zeros after.
+  function checkText(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, frame: u64, text: str, length: u64): void {
+    if ((*inode).size != length || Ext2::Reader::readFileBlock(fs, inode as *Ext2::Inode, 0, frame) != Ext2::Reader::OK) {
+      @panic("writer self-test: a small file has the wrong size or did not read");
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let mut index: u64 = 0;
+
+    while (index < Ext2::Reader::BLOCK_SIZE) {
+      let wanted: u8 = index < length ? *(text as *u8 + index) : 0;
+
+      if (*(bytes + index) != wanted) {
+        @panic("writer self-test: a small file's bytes differ from what was written");
+      }
+
+      index += 1;
+    }
+  }
+
+  /// Removes `name` from `*parent` when it is there, a file or not.
+  function dropFile(fs: *Ext2::FileSystem, parent: *mut Ext2::Inode, name: *u8, length: u64): void {
+    let status: u64 = Ext2::Writer::unlinkFile(fs, parent, name, length, 0);
+
+    if (status != Ext2::Writer::OK && status != Ext2::Writer::NOT_FOUND) {
+      Drivers::Console::writeDecimal(status);
+      @panic("writer self-test: a leftover of the previous boot was not removed");
+    }
+  }
+
+  /// Panics unless `actual` is `wanted`.
+  function expectStatus(actual: u64, wanted: u64): void {
+    if (actual != wanted) {
+      Drivers::Console::write("writer self-test: result ");
+      Drivers::Console::writeDecimal(actual);
+      Drivers::Console::write(", wanted ");
+      Drivers::Console::writeDecimal(wanted);
+      Drivers::Console::writeLine("");
+      @panic("writer self-test: a directory operation gave the wrong result");
+    }
+  }
+
+  /// A refused operation gave `wanted` and changed nothing since the last `snapshot`.
+  function refused(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, actual: u64, wanted: u64): void {
+    expectStatus(actual, wanted);
+    expectSnapshot(fs, dir);
+  }
+
+  /// Remembers the counts a refusal must leave alone: free blocks and
+  /// inodes, used directories, the links, size and record count of `*dir`.
+  function snapshot(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode): void {
+    WriterTestState::freeBlocks = superblockField(fs, SB_FREE_BLOCKS);
+    WriterTestState::freeInodes = superblockField(fs, SB_FREE_INODES);
+    WriterTestState::usedDirectories = descriptor16(fs, 0, GD_USED_DIRECTORIES);
+    WriterTestState::links = (*dir).linksCount;
+    WriterTestState::size = (*dir).size;
+    WriterTestState::entries = entryCount(fs, dir);
+  }
+
+  /// The counts of `snapshot` are unchanged, in the record and on the disk.
+  function expectSnapshot(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode): void {
+    if (superblockField(fs, SB_FREE_BLOCKS) != WriterTestState::freeBlocks) {
+      @panic("writer self-test: an operation changed the free block count");
+    }
+
+    if (superblockField(fs, SB_FREE_INODES) != WriterTestState::freeInodes) {
+      @panic("writer self-test: an operation changed the free inode count");
+    }
+
+    if (descriptor16(fs, 0, GD_USED_DIRECTORIES) != WriterTestState::usedDirectories) {
+      @panic("writer self-test: an operation changed the used directories count");
+    }
+
+    if ((*dir).linksCount != WriterTestState::links || diskLinks(fs, (*dir).number) != WriterTestState::links) {
+      @panic("writer self-test: an operation changed the link count of the directory");
+    }
+
+    if ((*dir).size != WriterTestState::size) {
+      @panic("writer self-test: an operation changed the size of the directory");
+    }
+
+    if (entryCount(fs, dir) != WriterTestState::entries) {
+      @panic("writer self-test: an operation changed the records of the directory");
+    }
+  }
+
+  /// Loads the inode that `name` in directory `parent` names into `*inode`.
+  function openIn(fs: *Ext2::FileSystem, parent: u64, name: *u8, length: u64, inode: *mut Ext2::Inode): void {
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    if (Ext2::Reader::readInode(fs, parent, readBack) != Ext2::Reader::OK
+      || Ext2::Directory::lookup(fs, readBack as *Ext2::Inode, name, length, &mut number as *mut u64) != Ext2::Reader::OK
+      || Ext2::Reader::readInode(fs, number, inode) != Ext2::Reader::OK) {
+      @panic("writer self-test: a name did not resolve to an inode");
+    }
+  }
+
+  /// The link count `i_links_count` of inode `number` on the disk's block.
+  function diskLinks(fs: *Ext2::FileSystem, number: u64): u64 {
+    return peekSlot(fs, number, 26, 2);
+  }
+
+  /// The inode on the disk equals the record: mode, size, links, blocks.
+  function expectDisk(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*inode).number, readBack) != Ext2::Reader::OK || (*readBack).mode != (*inode).mode
+      || (*readBack).size != (*inode).size || (*readBack).linksCount != (*inode).linksCount
+      || (*readBack).sectors != (*inode).sectors || (*readBack).deleteTime != (*inode).deleteTime) {
+      @panic("writer self-test: the inode on the disk differs from the record");
+    }
+
+    let mut slot: u64 = 0;
+
+    while (slot < 15) {
+      if ((*readBack).blocks[slot] != (*inode).blocks[slot]) {
+        @panic("writer self-test: the block map on the disk differs from the record");
+      }
+
+      slot += 1;
+    }
+  }
+
+  /// The records of `*dir`, `.` and `..` included.
+  function entryCount(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode): u64 {
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: dir as *Ext2::Inode, fileBlock: 0, offset: 0 };
+    let item: *mut Ext2::DirectoryRecord = &mut WriterTestState::item as *mut Ext2::DirectoryRecord;
+    let mut count: u64 = 0;
+
+    if (Ext2::Directory::open(fs, dir as *Ext2::Inode, &mut iterator as *mut Ext2::DirectoryIterator) != Ext2::Reader::OK) {
+      @panic("writer self-test: a directory did not open");
+    }
+
+    while (true) {
+      let status: u64 = Ext2::Directory::next(&mut iterator as *mut Ext2::DirectoryIterator, item);
+
+      if (status == Ext2::Reader::END) {
+        return count;
+      }
+
+      if (status != Ext2::Reader::OK) {
+        @panic("writer self-test: a directory did not list");
+      }
+
+      count += 1;
+    }
+
+    return count;
+  }
+
+  /// `*dir` lists `name` exactly once, with the file type `fileType` and,
+  /// unless `number` is 0, that inode number; `lookup` agrees.
+  function expectRecord(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, name: *u8, length: u64, number: u64,
+    fileType: u64): void {
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: dir as *Ext2::Inode, fileBlock: 0, offset: 0 };
+    let item: *mut Ext2::DirectoryRecord = &mut WriterTestState::item as *mut Ext2::DirectoryRecord;
+    let mut found: u64 = 0;
+    let mut listed: u64 = 0;
+
+    if (Ext2::Directory::open(fs, dir as *Ext2::Inode, &mut iterator as *mut Ext2::DirectoryIterator) != Ext2::Reader::OK) {
+      @panic("writer self-test: a directory did not open");
+    }
+
+    while (Ext2::Directory::next(&mut iterator as *mut Ext2::DirectoryIterator, item) == Ext2::Reader::OK) {
+      if ((*item).nameLength == length && Lib::Mem::compare(&(*item).name[0] as *u8, name, length) == 0) {
+        found += 1;
+
+        if ((*item).fileType != fileType || (number != 0 && (*item).inode != number)) {
+          @panic("writer self-test: a record has the wrong inode number or file type");
+        }
+
+        listed = (*item).inode;
+      }
+    }
+
+    let mut looked: u64 = 0;
+
+    if (found != 1 || Ext2::Directory::lookup(fs, dir as *Ext2::Inode, name, length, &mut looked as *mut u64) != Ext2::Reader::OK
+      || looked != listed) {
+      @panic("writer self-test: a name is not listed exactly once, or lookup does not find it");
+    }
+  }
+
+  /// `*dir` has no record `name`, listed or looked up.
+  function expectAbsent(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, name: *u8, length: u64): void {
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: dir as *Ext2::Inode, fileBlock: 0, offset: 0 };
+    let item: *mut Ext2::DirectoryRecord = &mut WriterTestState::item as *mut Ext2::DirectoryRecord;
+    let mut number: u64 = 0;
+
+    if (Ext2::Directory::open(fs, dir as *Ext2::Inode, &mut iterator as *mut Ext2::DirectoryIterator) != Ext2::Reader::OK) {
+      @panic("writer self-test: a directory did not open");
+    }
+
+    while (Ext2::Directory::next(&mut iterator as *mut Ext2::DirectoryIterator, item) == Ext2::Reader::OK) {
+      if ((*item).nameLength == length && Lib::Mem::compare(&(*item).name[0] as *u8, name, length) == 0) {
+        @panic("writer self-test: a removed name is still listed");
+      }
+    }
+
+    if (Ext2::Directory::lookup(fs, dir as *Ext2::Inode, name, length, &mut number as *mut u64) != Ext2::Reader::NOT_FOUND) {
+      @panic("writer self-test: a removed name is still found by lookup");
+    }
+  }
+
+  /// Fills the name buffer with a name of `length` bytes: `n`, `index` as
+  /// three digits and `x` up to `length` (a name of 1 to 3 bytes: letters).
+  function fillName(index: u64, length: u64): void {
+    let mut at: u64 = 0;
+
+    while (at < length) {
+      let mut value: u8 = 120;
+
+      if (length < 4) {
+        value = (97 + at) as u8;
+      } else if (at == 0) {
+        value = 110;
+      } else if (at < 4) {
+        let mut divisor: u64 = 1;
+
+        if (at == 1) {
+          divisor = 100;
+        } else if (at == 2) {
+          divisor = 10;
+        }
+
+        value = (48 + (index / divisor) % 10) as u8;
+      }
+
+      WriterTestState::name[at] = value;
+      at += 1;
+    }
+  }
+
+  /// `fillName` of the name of entry `index` of the wide directory, 200
+  /// bytes. Returns the length.
+  function wideName(index: u64): u64 {
+    fillName(index, WIDE_LENGTH);
+    return WIDE_LENGTH;
   }
 
   /// The disk whose serial is `serial`, or `Virtio::Block::count()`.

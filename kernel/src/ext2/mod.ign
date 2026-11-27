@@ -12,6 +12,7 @@
 //! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
 //! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync`, block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
+//! | `Ext2::Writer`     | `entries.ign`   | `addEntry`, `removeEntry`, `createFile`, `makeDirectory`, `unlinkFile`, `removeDirectory` over directory inodes |
 //!
 //! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype`
 //! incompatible feature are accepted. A mount is read-write (`readOnly`
@@ -42,6 +43,7 @@
 import _ from "./reader";
 import _ from "./directory";
 import _ from "./writer";
+import _ from "./entries";
 
 /// Aggregate namespace of the ext2 reader and writer. The files above
 /// contribute `Ext2::Reader`, `Ext2::Directory`, `Ext2::Writer` and the

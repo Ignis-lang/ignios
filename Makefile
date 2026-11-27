@@ -19,8 +19,9 @@
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
 # build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
 # that must not change. After a boot with the data disk, the disk gate checks
-# that the image is a consistent ext2 file system (`e2fsck -fn`); the kernel
-# writes it, so its bytes change. `baddisktest` checks that the disk that is
+# that the image is a consistent ext2 file system (`e2fsck -fn`) and that
+# `debugfs` reads back the subtree `/dir/kept` the writer self-test leaves; the
+# kernel writes it, so its bytes change. `baddisktest` checks that the disk that is
 # not ext2 is byte for byte unchanged.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
@@ -116,8 +117,9 @@ OTHER_DISK := -drive if=none,id=other,file=$(OTHER_IMAGE),format=raw \
 # serial `data` next to the scratch disk and rewritten before every boot, so
 # no earlier run can leave state in it. The kernel mounts it read-write
 # (storage S5): the self-tests write it, so `diskgate.sh check` requires
-# `e2fsck -fn` to return 0 after every boot that attached it, and no longer an
-# unchanged sha256 (S5 decision D9).
+# `e2fsck -fn` to return 0 after every boot that attached it and `debugfs` to
+# show the subtree `/dir/kept` that Tests::Writer leaves (names, sizes, links
+# and bytes), and no longer an unchanged sha256 (S5 decision D9).
 DATA_IMAGE := $(BUILD)/disk.img
 DISKROOT := $(BUILD)/diskroot
 DISKROOT_STAMP := $(BUILD)/diskroot.stamp
@@ -341,7 +343,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
 			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
-			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups' $(SERIAL_LOG) \
+			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left' $(SERIAL_LOG) \
 			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed' $(SERIAL_LOG); \

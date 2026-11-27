@@ -1,0 +1,757 @@
+//!
+//! # Entries
+//!
+//! The operations of `Ext2::Writer` on directory inodes: adding and removing
+//! a record, create, mkdir, unlink and rmdir. They build on the allocators,
+//! `writeInode`, `mapBlock`, `truncate` and `destroyInode` of `writer.ign`,
+//! and like them run with the VFS lock (`Lib::MutexRank::VFS`, 30) held by
+//! the caller, which also protects the one scratch inode this file keeps.
+//!
+//! ## Operations
+//!
+//! ```text
+//!   addEntry(fs, directory, name, length, number, fileType)
+//!   removeEntry(fs, directory, name, length, &number)
+//!   createFile(fs, directory, name, length, now, &number)
+//!   makeDirectory(fs, parent, name, length, now, &number)
+//!   unlinkFile(fs, directory, name, length, now)
+//!   removeDirectory(fs, parent, name, length, now)
+//! ```
+//!
+//! `directory` and `parent` are the caller's inode records, as
+//! `Ext2::Reader::readInode` filled them: an operation that changes the
+//! directory's size, blocks or link count updates the record and writes the
+//! inode, so the caller's copy stays equal to the disk. `name` is `length`
+//! bytes, not terminated.
+//!
+//! A name is 1 to 255 bytes with no `/` and no zero byte: 0 bytes or a
+//! forbidden byte is `BAD_NAME`, more than 255 bytes `NAME_TOO_LONG`. Every
+//! operation checks that `directory` is a directory (`NOT_DIRECTORY`) before
+//! it looks at the name.
+//!
+//! ## Records
+//!
+//! A new record goes into the slack of an existing record (the bytes of its
+//! `rec_len` past the 8 + name rounded up to 4 it needs itself), or into an
+//! unused record (inode 0) with room, searching the blocks in order; when
+//! none has room a block is appended (`mapBlock`, a record of the whole 4096
+//! bytes, the size raised and the inode written). A name that already exists
+//! is `EXISTS`, `.` and `..` included. Removing a record adds its `rec_len`
+//! to the previous record of its block, or, as the first record of a block,
+//! sets its inode number to 0. A directory never shrinks: its blocks stay
+//! when their records are gone. `removeEntry` refuses `.` and `..` with
+//! `BAD_NAME`.
+//!
+//! ## Order
+//!
+//! Create allocates the inode (the bitmap), writes it, then adds the record;
+//! mkdir allocates the inode, fills the data block of `.` and `..`, writes
+//! the inode, the parent's link count, then adds the record. Unlink and rmdir
+//! remove the record first, then drop the link, and `destroyInode` frees
+//! the blocks, writes the inode and clears its bit. A failure before the
+//! record is added gives back what the call allocated (the inode, its block,
+//! the parent link, a block of the directory) and leaves the counts as they
+//! were; a failure after the record is removed leaves lost space, never a
+//! record that names a freed inode.
+//!
+//! ## Results
+//!
+//! `OK`, `IO`, `CORRUPT`, `BAD_INODE`, `TOO_LARGE`, `NOT_FOUND`,
+//! `NOT_DIRECTORY` (the reader's values), `NO_SPACE`, `NO_MEMORY` and the
+//! results below, for the VFS to map to errors:
+//!
+//! | Result           | Meaning                                              | Linux errno  |
+//! |------------------|------------------------------------------------------|--------------|
+//! | `EXISTS`         | the name is in the directory                         | `EEXIST`     |
+//! | `NOT_FOUND`      | the name is not in the directory                     | `ENOENT`     |
+//! | `NOT_DIRECTORY`  | `directory` is not a directory; rmdir of a file      | `ENOTDIR`    |
+//! | `IS_DIRECTORY`   | unlink of a directory name (`.` and `..` too)        | `EISDIR`     |
+//! | `NOT_EMPTY`      | rmdir of a directory with more than `.` and `..`     | `ENOTEMPTY`  |
+//! | `NO_SPACE`       | no free inode or block                               | `ENOSPC`     |
+//! | `NAME_TOO_LONG`  | a name of more than 255 bytes                        | `ENAMETOOLONG` |
+//! | `BAD_NAME`       | an empty name, a `/` or zero byte, `.` or `..` to rmdir or `removeEntry` | `EINVAL` |
+//! | `TOO_MANY_LINKS` | mkdir in a directory that has `LINK_MAX` links       | `EMLINK`     |
+//! | `UNSUPPORTED`    | unlink of an inode that is neither a file nor a directory | `EPERM`  |
+//! | `IO`, `CORRUPT`, `BAD_INODE`, `TOO_LARGE`, `NO_MEMORY` | disk failure, an impossible structure, a directory past the block map | `EIO` (`TOO_LARGE`: `ENOSPC`) |
+
+import Dev from "@dev";
+import Lib from "@lib";
+
+/// The scratch inode of the operations that make or end an inode.
+record EntryState {
+  static mut inode: Ext2::Inode;
+}
+
+namespace Ext2::Writer {
+  /// Results shared with `Ext2::Reader`.
+  const NOT_FOUND: u64 = Ext2::Reader::NOT_FOUND;
+  const NOT_DIRECTORY: u64 = Ext2::Reader::NOT_DIRECTORY;
+  const UNSUPPORTED: u64 = Ext2::Reader::UNSUPPORTED;
+
+  /// The name is already in the directory.
+  const EXISTS: u64 = 13;
+
+  /// unlink of a directory.
+  const IS_DIRECTORY: u64 = 14;
+
+  /// rmdir of a directory that holds more than `.` and `..`.
+  const NOT_EMPTY: u64 = 15;
+
+  /// A name of more than 255 bytes.
+  const NAME_TOO_LONG: u64 = 16;
+
+  /// An empty name, a name with `/` or a zero byte, or `.` or `..` where
+  /// they cannot be removed.
+  const BAD_NAME: u64 = 17;
+
+  /// mkdir in a directory that already has `LINK_MAX` links.
+  const TOO_MANY_LINKS: u64 = 18;
+
+  /// The most links an inode has (`EXT2_LINK_MAX`).
+  const LINK_MAX: u64 = 65000;
+
+  /// The longest name.
+  const NAME_MAX: u64 = 255;
+
+  /// `place` found no room in a block (internal).
+  const NO_ROOM: u64 = 0xFFFFFFFFFFFFFFFE;
+
+  /// `i_mode` of a new regular file (0100644) and directory (040755).
+  const FILE_MODE: u64 = 0x81A4;
+  const DIRECTORY_MODE: u64 = 0x41ED;
+
+  /// The size of the first two records of a directory block.
+  const DOT_LENGTH: u64 = 12;
+
+  /// Adds a record `name` for inode `number` of `fileType`
+  /// (`Ext2::Reader::FILE_TYPE_*`) to `*directory`. The inode's link count
+  /// and the other directory counts are the caller's. `EXISTS`, `BAD_NAME`,
+  /// `NAME_TOO_LONG`, `NOT_DIRECTORY`, `BAD_INODE`, `NO_SPACE`, `TOO_LARGE`,
+  /// `CORRUPT`, `IO`.
+  function addEntry(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, number: u64,
+    fileType: u64): u64 {
+    let checked: u64 = checkNew(fs, directory, name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    if (number == 0 || number > (*fs).inodesCount) {
+      return Ext2::Writer::BAD_INODE;
+    }
+
+    return insertRecord(fs, directory, name, length, number, fileType);
+  }
+
+  /// Removes the record `name` from `*directory` and puts its inode number in
+  /// `*number`. The inode and its counts are the caller's. `NOT_FOUND`,
+  /// `BAD_NAME` (also for `.` and `..`), `NAME_TOO_LONG`, `NOT_DIRECTORY`,
+  /// `CORRUPT`, `IO`.
+  function removeEntry(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64,
+    number: *mut u64): u64 {
+    if (!Ext2::Reader::isDirectory(directory as *Ext2::Inode)) {
+      return NOT_DIRECTORY;
+    }
+
+    let checked: u64 = checkName(name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    if (isDots(name, length)) {
+      return BAD_NAME;
+    }
+
+    let size: u64 = (*directory).size;
+
+    if (size % Ext2::Reader::BLOCK_SIZE != 0) {
+      return Ext2::Writer::CORRUPT;
+    }
+
+    let blocks: u64 = size / Ext2::Reader::BLOCK_SIZE;
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < blocks) {
+      let mut block: u64 = 0;
+      let mapped: u64 = Ext2::Reader::blockOf(fs, directory as *Ext2::Inode, fileBlock, &mut block as *mut u64);
+
+      if (mapped != Ext2::Writer::OK) {
+        return mapped;
+      }
+
+      if (block == 0) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      let mut entry: u64 = 0;
+      let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+      if (loaded != Ext2::Writer::OK) {
+        return loaded;
+      }
+
+      let result: u64 = take(Dev::Blocks::data(entry), name, length, number);
+
+      if (result == Ext2::Writer::OK) {
+        Dev::Blocks::markDirty(entry);
+      }
+
+      Dev::Blocks::release(entry);
+
+      if (result != NOT_FOUND) {
+        return result;
+      }
+
+      fileBlock += 1;
+    }
+
+    return NOT_FOUND;
+  }
+
+  /// Creates a regular file `name` (inode 0100644, one link, size 0, no
+  /// blocks, times `now`) in `*directory` and puts its inode number in
+  /// `*number`. `EXISTS`, `NO_SPACE`, `BAD_NAME`, `NAME_TOO_LONG`,
+  /// `NOT_DIRECTORY`, `TOO_LARGE`, `CORRUPT`, `IO`; a failure frees the
+  /// inode again.
+  function createFile(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, now: u64,
+    number: *mut u64): u64 {
+    let checked: u64 = checkNew(fs, directory, name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    let mut allocated: u64 = 0;
+    let got: u64 = Ext2::Writer::allocateInode(fs, (*directory).number, false, &mut allocated as *mut u64);
+
+    if (got != Ext2::Writer::OK) {
+      return got;
+    }
+
+    let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
+
+    Ext2::Writer::newInode(inode, allocated, FILE_MODE, now);
+
+    let written: u64 = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true);
+
+    if (written != Ext2::Writer::OK) {
+      Ext2::Writer::freeInode(fs, allocated, false);
+      return written;
+    }
+
+    let added: u64 = insertRecord(fs, directory, name, length, allocated, Ext2::Reader::FILE_TYPE_FILE);
+
+    if (added != Ext2::Writer::OK) {
+      Ext2::Writer::destroyInode(fs, inode, false, now);
+      return added;
+    }
+
+    *number = allocated;
+    return Ext2::Writer::OK;
+  }
+
+  /// Creates the directory `name` (inode 040755, two links, one block with
+  /// `.` and `..`) in `*parent`, counts its link in the parent and the group's
+  /// used directories, and puts its inode number in `*number`. As
+  /// `createFile`, plus `TOO_MANY_LINKS`; a failure gives back the inode,
+  /// its block and the parent link.
+  function makeDirectory(fs: *Ext2::FileSystem, parent: *mut Ext2::Inode, name: *u8, length: u64, now: u64,
+    number: *mut u64): u64 {
+    let checked: u64 = checkNew(fs, parent, name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    if ((*parent).linksCount >= LINK_MAX) {
+      return TOO_MANY_LINKS;
+    }
+
+    let mut allocated: u64 = 0;
+    let got: u64 = Ext2::Writer::allocateInode(fs, (*parent).number, true, &mut allocated as *mut u64);
+
+    if (got != Ext2::Writer::OK) {
+      return got;
+    }
+
+    let goal: u64 = ((allocated - 1) / (*fs).inodesPerGroup) * (*fs).blocksPerGroup;
+    let mut block: u64 = 0;
+    let space: u64 = Ext2::Writer::allocateBlock(fs, goal, &mut block as *mut u64);
+
+    if (space != Ext2::Writer::OK) {
+      Ext2::Writer::freeInode(fs, allocated, true);
+      return space;
+    }
+
+    let filled: u64 = fillDirectoryBlock(fs, block, allocated, (*parent).number);
+
+    if (filled != Ext2::Writer::OK) {
+      Ext2::Writer::freeBlock(fs, block);
+      Ext2::Writer::freeInode(fs, allocated, true);
+      return filled;
+    }
+
+    let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
+
+    Ext2::Writer::newInode(inode, allocated, DIRECTORY_MODE, now);
+    (*inode).linksCount = 2;
+    (*inode).size = Ext2::Reader::BLOCK_SIZE;
+    (*inode).sectors = Ext2::Writer::SECTORS_PER_BLOCK;
+    (*inode).blocks[0] = block as u32;
+
+    let written: u64 = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true);
+
+    if (written != Ext2::Writer::OK) {
+      Ext2::Writer::freeBlock(fs, block);
+      Ext2::Writer::freeInode(fs, allocated, true);
+      return written;
+    }
+
+    (*parent).linksCount += 1;
+
+    let linked: u64 = Ext2::Writer::writeInode(fs, parent as *Ext2::Inode, false);
+
+    if (linked != Ext2::Writer::OK) {
+      (*parent).linksCount -= 1;
+      Ext2::Writer::destroyInode(fs, inode, true, now);
+      return linked;
+    }
+
+    let added: u64 = insertRecord(fs, parent, name, length, allocated, Ext2::Reader::FILE_TYPE_DIRECTORY);
+
+    if (added != Ext2::Writer::OK) {
+      (*parent).linksCount -= 1;
+      Ext2::Writer::writeInode(fs, parent as *Ext2::Inode, false);
+      Ext2::Writer::destroyInode(fs, inode, true, now);
+      return added;
+    }
+
+    *number = allocated;
+    return Ext2::Writer::OK;
+  }
+
+  /// Removes the name `name` of a regular file from `*directory`, drops one
+  /// link and, when none is left, frees its blocks and inode
+  /// (`destroyInode`, `i_dtime` from `now`). A directory name, `.` and `..`
+  /// included, is `IS_DIRECTORY`; an inode that is neither a file nor a
+  /// directory is `UNSUPPORTED`. `NOT_FOUND`, `BAD_NAME`, `NAME_TOO_LONG`,
+  /// `NOT_DIRECTORY`, `CORRUPT`, `IO`.
+  function unlinkFile(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, now: u64): u64 {
+    let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
+    let found: u64 = find(fs, directory, name, length, inode);
+
+    if (found != Ext2::Writer::OK) {
+      return found;
+    }
+
+    if (Ext2::Reader::isDirectory(inode as *Ext2::Inode)) {
+      return IS_DIRECTORY;
+    }
+
+    if (!Ext2::Reader::isFile(inode as *Ext2::Inode)) {
+      return UNSUPPORTED;
+    }
+
+    if ((*inode).number < (*fs).firstInode || (*inode).linksCount == 0) {
+      return Ext2::Writer::CORRUPT;
+    }
+
+    let mut removed: u64 = 0;
+    let result: u64 = removeEntry(fs, directory, name, length, &mut removed as *mut u64);
+
+    if (result != Ext2::Writer::OK) {
+      return result;
+    }
+
+    (*inode).linksCount -= 1;
+
+    if ((*inode).linksCount == 0) {
+      return Ext2::Writer::destroyInode(fs, inode, false, now);
+    }
+
+    (*inode).changeTime = now;
+    return Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false);
+  }
+
+  /// Removes the empty directory `name` (only `.` and `..`) from `*parent`:
+  /// the record, the parent's link and the used-directories count go back,
+  /// and its block and inode are freed. A file is `NOT_DIRECTORY`, a
+  /// directory with other records `NOT_EMPTY`, `.` and `..` `BAD_NAME`.
+  /// `NOT_FOUND`, `NAME_TOO_LONG`, `CORRUPT`, `IO`.
+  function removeDirectory(fs: *Ext2::FileSystem, parent: *mut Ext2::Inode, name: *u8, length: u64,
+    now: u64): u64 {
+    if (!Ext2::Reader::isDirectory(parent as *Ext2::Inode)) {
+      return NOT_DIRECTORY;
+    }
+
+    let checked: u64 = checkName(name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    if (isDots(name, length)) {
+      return BAD_NAME;
+    }
+
+    let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
+    let found: u64 = find(fs, parent, name, length, inode);
+
+    if (found != Ext2::Writer::OK) {
+      return found;
+    }
+
+    if (!Ext2::Reader::isDirectory(inode as *Ext2::Inode)) {
+      return NOT_DIRECTORY;
+    }
+
+    let emptied: u64 = checkEmpty(fs, inode as *Ext2::Inode);
+
+    if (emptied != Ext2::Writer::OK) {
+      return emptied;
+    }
+
+    if ((*inode).number < (*fs).firstInode || (*parent).linksCount < 2) {
+      return Ext2::Writer::CORRUPT;
+    }
+
+    let mut removed: u64 = 0;
+    let result: u64 = removeEntry(fs, parent, name, length, &mut removed as *mut u64);
+
+    if (result != Ext2::Writer::OK) {
+      return result;
+    }
+
+    (*parent).linksCount -= 1;
+
+    let linked: u64 = Ext2::Writer::writeInode(fs, parent as *Ext2::Inode, false);
+
+    if (linked != Ext2::Writer::OK) {
+      return linked;
+    }
+
+    return Ext2::Writer::destroyInode(fs, inode, true, now);
+  }
+
+  /// The checks every operation that adds a name makes: `directory` is a
+  /// directory, the name is valid and not in it.
+  function checkNew(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64): u64 {
+    if (!Ext2::Reader::isDirectory(directory as *Ext2::Inode)) {
+      return NOT_DIRECTORY;
+    }
+
+    let checked: u64 = checkName(name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    let mut found: u64 = 0;
+    let looked: u64 = Ext2::Directory::lookup(fs, directory as *Ext2::Inode, name, length, &mut found as *mut u64);
+
+    if (looked == Ext2::Writer::OK) {
+      return EXISTS;
+    }
+
+    return looked == NOT_FOUND ? Ext2::Writer::OK : looked;
+  }
+
+  /// Reads the inode that `name` in `*directory` names into `*inode`.
+  /// `NOT_DIRECTORY`, `BAD_NAME`, `NAME_TOO_LONG`, `NOT_FOUND`, or the
+  /// failure of the lookup or the read.
+  function find(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64,
+    inode: *mut Ext2::Inode): u64 {
+    if (!Ext2::Reader::isDirectory(directory as *Ext2::Inode)) {
+      return NOT_DIRECTORY;
+    }
+
+    let checked: u64 = checkName(name, length);
+
+    if (checked != Ext2::Writer::OK) {
+      return checked;
+    }
+
+    let mut number: u64 = 0;
+    let looked: u64 = Ext2::Directory::lookup(fs, directory as *Ext2::Inode, name, length, &mut number as *mut u64);
+
+    if (looked != Ext2::Writer::OK) {
+      return looked;
+    }
+
+    return Ext2::Reader::readInode(fs, number, inode);
+  }
+
+  /// `OK` for a name of 1 to 255 bytes without `/` or a zero byte.
+  function checkName(name: *u8, length: u64): u64 {
+    if (length == 0) {
+      return BAD_NAME;
+    }
+
+    if (length > NAME_MAX) {
+      return NAME_TOO_LONG;
+    }
+
+    let mut index: u64 = 0;
+
+    while (index < length) {
+      let value: u8 = *(name + index);
+
+      if (value == 0 || value == 47) {
+        return BAD_NAME;
+      }
+
+      index += 1;
+    }
+
+    return Ext2::Writer::OK;
+  }
+
+  /// True for the names `.` and `..`.
+  function isDots(name: *u8, length: u64): boolean {
+    return (length == 1 && *name == 46) || (length == 2 && *name == 46 && *(name + 1) == 46);
+  }
+
+  /// `OK` when `*directory` holds only `.` and `..`, `NOT_EMPTY` when it
+  /// holds another record, or the failure of the walk.
+  function checkEmpty(fs: *Ext2::FileSystem, directory: *Ext2::Inode): u64 {
+    let mut iterator: Ext2::DirectoryIterator = Ext2::DirectoryIterator { fs: fs, directory: directory, fileBlock: 0,
+      offset: 0 };
+    let opened: u64 = Ext2::Directory::open(fs, directory, &mut iterator as *mut Ext2::DirectoryIterator);
+
+    if (opened != Ext2::Writer::OK) {
+      return opened;
+    }
+
+    while (true) {
+      let mut entry: u64 = 0;
+      let mut offset: u64 = 0;
+      let result: u64 = Ext2::Directory::advance(&mut iterator as *mut Ext2::DirectoryIterator, &mut entry as *mut u64,
+        &mut offset as *mut u64);
+
+      if (result == Ext2::Reader::END) {
+        return Ext2::Writer::OK;
+      }
+
+      if (result != Ext2::Writer::OK) {
+        return result;
+      }
+
+      let bytes: *u8 = (Dev::Blocks::data(entry) as *u8) + offset;
+      let length: u64 = *(bytes + 6) as u64;
+      let dots: boolean = isDots(bytes + 8, length);
+
+      Dev::Blocks::release(entry);
+
+      if (!dots) {
+        return NOT_EMPTY;
+      }
+    }
+
+    return Ext2::Writer::OK;
+  }
+
+  /// Puts a record into the blocks of `*directory`, appending a block when
+  /// none has room. The name is known not to exist.
+  function insertRecord(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, number: u64,
+    fileType: u64): u64 {
+    let size: u64 = (*directory).size;
+
+    if (size % Ext2::Reader::BLOCK_SIZE != 0) {
+      return Ext2::Writer::CORRUPT;
+    }
+
+    let blocks: u64 = size / Ext2::Reader::BLOCK_SIZE;
+    let needed: u64 = 8 + ((length + 3) & ~3);
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < blocks) {
+      let mut block: u64 = 0;
+      let mapped: u64 = Ext2::Reader::blockOf(fs, directory as *Ext2::Inode, fileBlock, &mut block as *mut u64);
+
+      if (mapped != Ext2::Writer::OK) {
+        return mapped;
+      }
+
+      if (block == 0) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      let mut entry: u64 = 0;
+      let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+      if (loaded != Ext2::Writer::OK) {
+        return loaded;
+      }
+
+      let result: u64 = place(Dev::Blocks::data(entry), needed, name, length, number, fileType);
+
+      if (result == Ext2::Writer::OK) {
+        Dev::Blocks::markDirty(entry);
+      }
+
+      Dev::Blocks::release(entry);
+
+      if (result != NO_ROOM) {
+        return result;
+      }
+
+      fileBlock += 1;
+    }
+
+    return appendBlock(fs, directory, blocks, name, length, number, fileType);
+  }
+
+  /// Gives `*directory` a block `fileBlock` (its current block count) that
+  /// holds the one record, then raises the size. A failure frees the block.
+  function appendBlock(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, fileBlock: u64, name: *u8,
+    length: u64, number: u64, fileType: u64): u64 {
+    let oldSize: u64 = (*directory).size;
+    let mut block: u64 = 0;
+    let mapped: u64 = Ext2::Writer::mapBlock(fs, directory, fileBlock, &mut block as *mut u64);
+
+    if (mapped != Ext2::Writer::OK) {
+      return mapped;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != Ext2::Writer::OK) {
+      Ext2::Writer::truncate(fs, directory, oldSize);
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+
+    Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+    putRecord(bytes, 0, Ext2::Reader::BLOCK_SIZE, name, length, number, fileType);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    (*directory).size = oldSize + Ext2::Reader::BLOCK_SIZE;
+
+    let written: u64 = Ext2::Writer::writeInode(fs, directory as *Ext2::Inode, false);
+
+    if (written != Ext2::Writer::OK) {
+      (*directory).size = oldSize;
+      Ext2::Writer::truncate(fs, directory, oldSize);
+      return written;
+    }
+
+    return Ext2::Writer::OK;
+  }
+
+  /// Puts the record in the slack of a record of the block at `bytes`, or in
+  /// an unused record, whichever comes first. `NO_ROOM` when none has
+  /// `needed` bytes, `CORRUPT` for a record that does not fit its block.
+  function place(bytes: *mut u8, needed: u64, name: *u8, length: u64, number: u64, fileType: u64): u64 {
+    let blockSize: u64 = Ext2::Reader::BLOCK_SIZE;
+    let mut at: u64 = 0;
+
+    while (at < blockSize) {
+      if (at + 8 > blockSize) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      let inode: u64 = Ext2::Writer::read32(bytes, at);
+      let recordLength: u64 = Ext2::Writer::read16(bytes, at + 4);
+      let nameLength: u64 = *(bytes + at + 6) as u64;
+
+      if (recordLength < 8 || (recordLength & 3) != 0 || at + recordLength > blockSize
+        || (inode != 0 && 8 + nameLength > recordLength)) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      let used: u64 = inode != 0 ? 8 + ((nameLength + 3) & ~3) : 0;
+
+      if (recordLength >= used + needed) {
+        putRecord(bytes, at + used, recordLength - used, name, length, number, fileType);
+
+        if (inode != 0) {
+          Ext2::Writer::write16(bytes, at + 4, used);
+        }
+
+        return Ext2::Writer::OK;
+      }
+
+      at += recordLength;
+    }
+
+    return NO_ROOM;
+  }
+
+  /// Removes the record `name` from the block at `bytes` and puts its inode
+  /// number in `*number`: its `rec_len` goes to the record before it, and the
+  /// first record of the block gets inode 0. `NOT_FOUND` when the block has
+  /// no such record.
+  function take(bytes: *mut u8, name: *u8, length: u64, number: *mut u64): u64 {
+    let blockSize: u64 = Ext2::Reader::BLOCK_SIZE;
+    let mut at: u64 = 0;
+    let mut previous: u64 = 0;
+
+    while (at < blockSize) {
+      if (at + 8 > blockSize) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      let inode: u64 = Ext2::Writer::read32(bytes, at);
+      let recordLength: u64 = Ext2::Writer::read16(bytes, at + 4);
+      let nameLength: u64 = *(bytes + at + 6) as u64;
+
+      if (recordLength < 8 || (recordLength & 3) != 0 || at + recordLength > blockSize
+        || (inode != 0 && 8 + nameLength > recordLength)) {
+        return Ext2::Writer::CORRUPT;
+      }
+
+      if (inode != 0 && nameLength == length && Ext2::Directory::namesEqual((bytes as *u8) + at + 8, name, length)) {
+        *number = inode;
+
+        if (at == 0) {
+          Ext2::Writer::write32(bytes, 0, 0);
+        } else {
+          Ext2::Writer::write16(bytes, previous + 4, Ext2::Writer::read16(bytes, previous + 4) + recordLength);
+        }
+
+        return Ext2::Writer::OK;
+      }
+
+      previous = at;
+      at += recordLength;
+    }
+
+    return NOT_FOUND;
+  }
+
+  /// Writes a record of `recordLength` bytes at `at`.
+  function putRecord(bytes: *mut u8, at: u64, recordLength: u64, name: *u8, length: u64, number: u64,
+    fileType: u64): void {
+    Ext2::Writer::write32(bytes, at, number);
+    Ext2::Writer::write16(bytes, at + 4, recordLength);
+    *(bytes + at + 6) = length as u8;
+    *(bytes + at + 7) = fileType as u8;
+    Lib::Mem::copy(bytes + at + 8, name, length);
+  }
+
+  /// Makes `block` the first block of a new directory `number` in `parent`:
+  /// `.` and `..`, the rest unused.
+  function fillDirectoryBlock(fs: *Ext2::FileSystem, block: u64, number: u64, parent: u64): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != Ext2::Writer::OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+
+    Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+    putRecord(bytes, 0, DOT_LENGTH, "." as *u8, 1, number, Ext2::Reader::FILE_TYPE_DIRECTORY);
+    putRecord(bytes, DOT_LENGTH, Ext2::Reader::BLOCK_SIZE - DOT_LENGTH, ".." as *u8, 2, parent,
+      Ext2::Reader::FILE_TYPE_DIRECTORY);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return Ext2::Writer::OK;
+  }
+}
