@@ -569,7 +569,8 @@ namespace Tests::User {
   /// processor online), join through the cleared tid, keep their own FS
   /// base and unmap a page a sibling mapped. Then three modes that must end
   /// the whole process: a thread reading a page another thread unmaps
-  /// (SIGSEGV, through the TLB shootdown on several processors), a thread
+  /// (SIGSEGV, through the TLB shootdown on several processors; within 3 s,
+  /// so that with one processor it does not wait for a second one), a thread
   /// calling `exit_group(42)` while its siblings sleep in futex WAIT (42),
   /// and a thread writing to a read-only page while its siblings spin
   /// (SIGSEGV). Then the exit status of the last thread when the first
@@ -597,7 +598,7 @@ namespace Tests::User {
       @panic("user test: threads of one process misbehaved");
     }
 
-    expectThreadsEnded("threadtest unmap-read", KILLED_BY_SEGV);
+    expectEndedWithin(oneCpu ? "threadtest unmap-read one-cpu" : "threadtest unmap-read", KILLED_BY_SEGV);
     expectThreadsEnded("threadtest exit-group", 42);
     expectThreadsEnded("threadtest fault", KILLED_BY_SEGV);
     expectThreadsEnded("threadtest exit-first", 9);

@@ -15,7 +15,9 @@
 //! from the process id counter. Any other argument does one thing
 //! the kernel must stop; exiting normally (status 1) means the kernel let it
 //! through, and the siblings of the thread that did it would otherwise run
-//! on.
+//! on. `unmap-read one-cpu` skips the wait for the reader to be on another
+//! processor, which one processor can never satisfy (each 10 ms sleep of the
+//! first thread then lasts the 100 ms slice of the spinning reader: 20 s).
 //!
 //! | Argument     | Does                                                    | Expected |
 //! |--------------|---------------------------------------------------------|----------|
@@ -1036,7 +1038,7 @@ function allowed(): u64 {
 
 /// Does the forbidden thing `mode` names. Returns only when the kernel let
 /// it happen.
-function misbehave(mode: *u8): u64 {
+function misbehave(mode: *u8, oneCpu: boolean): u64 {
   if (modeIs(mode, "unmap-read")) {
     let page: i64 = Sys::mapAnonymous(PAGE);
 
@@ -1053,7 +1055,7 @@ function misbehave(mode: *u8): u64 {
     // so only the shootdown can drop the reader's translation.
     let mut waits: u64 = 0;
 
-    while (Thread::currentCpu() + 1 == load(&mut State::readerCpu as *mut u64) && waits < MODE_WAITS) {
+    while (!oneCpu && Thread::currentCpu() + 1 == load(&mut State::readerCpu as *mut u64) && waits < MODE_WAITS) {
       tick();
       waits += 1;
     }
@@ -1134,7 +1136,7 @@ function main(count: u64, values: *u64): u64 {
     }
 
     if (!modeIs(Args::get(values, 1), "one-cpu")) {
-      return misbehave(Args::get(values, 1));
+      return misbehave(Args::get(values, 1), count > 2 && modeIs(Args::get(values, 2), "one-cpu"));
     }
 
     oneCpu = true;

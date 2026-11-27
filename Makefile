@@ -41,9 +41,14 @@ SERIAL_LOG := $(BUILD)/serial.log
 OVMF_VARS_COPY := $(BUILD)/ovmf-vars.fd
 SCREEN_PPM := $(BUILD)/screen.ppm
 SCREEN_PNG := $(BUILD)/screen.png
-# The boot runs every self-test before the prompt; on a loaded host it can take
-# well over 15 s, so the headless targets allow 30 s by default.
-HEADLESS_SECONDS ?= 30
+# The boot runs every self-test before the prompt, and every headless target
+# allows HEADLESS_SECONDS for it (`run-headless` always runs the whole time:
+# the kernel halts instead of exiting). Measured on this host (12 cores, load
+# 2 to 6), from QEMU's start to the prompt: 13.3 to 13.5 s with SMP=4 and
+# 14.4 to 15.1 s with SMP=1, the slowest configuration. 35 s is 2.3 times the
+# slowest. (With SMP=1 the boot took 35 s until `threadtest unmap-read` stopped
+# waiting for a second processor.)
+HEADLESS_SECONDS ?= 35
 
 # Every kernel source file. Listing them makes `make` rebuild when any changes.
 IGNIS_SOURCES := $(sort $(shell find kernel/src -name '*.ign'))
