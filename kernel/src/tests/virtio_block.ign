@@ -10,7 +10,8 @@
 //! writes 64 sectors of a pattern distinct per sector and per word, eight
 //! sectors per request, reads them back into another frame and compares;
 //! flushes when the disk negotiated it; reads sector `capacity`, which the
-//! device must answer with IOERR; and checks that the free frame count is
+//! device must answer with IOERR; checks that the capacity the driver kept
+//! at start is the one every disk reports now; and checks that the free frame count is
 //! the same at the end. It panics on the first violation. Without a scratch
 //! disk (`make DISK=0`) it says so and passes.
 //!
@@ -164,6 +165,13 @@ namespace Tests::VirtioBlock {
     }
 
     checkPastEnd(disk);
+
+    let mut every: u64 = 0;
+
+    while (every < Virtio::Block::count()) {
+      checkCapacity(every);
+      every += 1;
+    }
 
     if (Mm::Pmm::freeFrameCount() != freeBefore) {
       @panic("virtio self-test: frames leaked");
@@ -432,6 +440,15 @@ namespace Tests::VirtioBlock {
 
     Mm::Pmm::freeFrame(source);
     Mm::Pmm::freeFrame(target);
+  }
+
+  /// The capacity the driver kept when the disk started is what the device
+  /// reports now (the kernel does not follow a resize, and the block cache
+  /// trusts the kept value for every `get`).
+  function checkCapacity(disk: u64): void {
+    if (Virtio::Block::capacity(disk) == 0 || Virtio::Block::capacity(disk) != Virtio::Device::configQword(disk, 0)) {
+      @panic("virtio self-test: the kept capacity of a disk is not the capacity the device reports");
+    }
   }
 
   /// A read of sector `capacity` must fail with IOERR.

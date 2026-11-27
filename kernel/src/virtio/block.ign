@@ -107,7 +107,12 @@
 //! queue interrupts the disk raised so far.
 //!
 //! `capacity` is the le64 at device configuration offset 0, in 512-byte
-//! sectors. The serial is the GET_ID answer up to its first zero byte.
+//! sectors. `startDisk` reads it once and `capacity` returns that value:
+//! reading the configuration is four MMIO accesses, each a VM exit, and the
+//! block cache asks for it on every `get`. The kernel does not handle a
+//! virtio-blk resize (it takes no configuration-change interrupt), so a disk
+//! that grows while the kernel runs keeps its old size until the next boot.
+//! The serial is the GET_ID answer up to its first zero byte.
 
 import Acpi from "@acpi";
 import Apic from "@apic";
@@ -124,6 +129,10 @@ import _ from "./device";
 /// Per-disk request state. A disk is a `Virtio::Device` index.
 record VirtioBlockState {
   static mut requestFrames: u64[4];
+
+  /// The capacity of each disk in sectors, read from the device
+  /// configuration once, by `startDisk`.
+  static mut capacities: u64[4];
   static mut lastUsed: u16[4];
   static mut locks: Sched::Mutex[4];
 
@@ -234,9 +243,10 @@ namespace Virtio::Block {
       && VirtioBlockState::broken[disk] == 0;
   }
 
-  /// Capacity in 512-byte sectors.
+  /// Capacity in 512-byte sectors, as the device reported it when the disk
+  /// started (a resize while the kernel runs is not seen).
   function capacity(disk: u64): u64 {
-    return Virtio::Device::configQword(disk, 0);
+    return VirtioBlockState::capacities[disk];
   }
 
   /// True when the disk negotiated `VIRTIO_BLK_F_FLUSH`.
@@ -598,6 +608,7 @@ namespace Virtio::Block {
   /// Gives `disk` its request frame, mutex and interrupt, reads its serial
   /// and prints its boot line.
   function startDisk(disk: u64): void {
+    VirtioBlockState::capacities[disk] = Virtio::Device::configQword(disk, 0);
     VirtioBlockState::requestFrames[disk] = Mm::Pmm::NO_FRAME;
     VirtioBlockState::lastUsed[disk] = 0;
     VirtioBlockState::waiterIds[disk] = Sched::Thread::NO_THREAD;
