@@ -79,7 +79,7 @@
 //! taken on CPU 0: that does not matter, because a parked thread belongs to
 //! no processor. `Sched::Scheduler::wake` puts it on the one run queue and
 //! sends the reschedule IPI to an idle processor, which switches to it on
-//! the spot (measured by `Tests::VirtioBlock::runRemote`: a median of a few
+//! the spot (measured by `Tests::VirtioBlock::runRemote`: a median of 6 to 140
 //! thousand cycles with the waiter on another processor, where a wake that
 //! waited for the next tick would take one tick, 27 million). When every
 //! processor runs a thread, the waiter is ready but queued behind the

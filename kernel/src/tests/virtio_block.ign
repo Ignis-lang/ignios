@@ -76,9 +76,12 @@
 //! looks, more often on a loaded host). For each read that parked, it takes
 //! the time stamp counter at the interrupt (`Virtio::Block::lastInterrupt`,
 //! taken on CPU 0) and when the read returned. The median latency must be
-//! under a tenth of a tick and the third quartile under half a tick (a
-//! stalled host processor spoils a few samples, not most): a wake that
-//! waited for the next tick would take about one tick.
+//! under half a tick. A wake that waited for the next tick takes one tick
+//! (measured with the IPI removed: 0.99 of a tick, since the worker's read
+//! starts just after the tick that woke it the time before), while the IPI
+//! gives a few thousand cycles, and up to a fifth of a tick on a host whose
+//! processors are all busy (measured with 12 busy loops on 12 cores, QEMU's
+//! processor threads wait for their turn), so the bound sits between them.
 //!
 //! ```text
 //!   virtio: remote wake self-test ok, N waiters parked on another processor woke after a median of M cycles, third quartile Q, worst W, a tick is T
@@ -398,7 +401,7 @@ namespace Tests::VirtioBlock {
     let worst: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count - 1);
     let tick: u64 = Time::Timer::cyclesPerTick();
 
-    if (median >= tick / 10 || quartile >= tick / 2) {
+    if (median >= tick / 2) {
       Drivers::Console::write("virtio self-test: remote wake median ");
       Drivers::Console::writeDecimal(median);
       Drivers::Console::write(", third quartile ");
