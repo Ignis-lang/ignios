@@ -12,6 +12,7 @@
 //! | `quick`   | the same without the full-disk checks (200-219), which take most of the time; `Tests::User` runs it second, to check that a run leaks nothing |
 //! | `persist` | the two-boot check: the role comes from the disk. Without `/disk/dir/persist` it writes that tree, syncs and exits; with it, it checks every byte, removes it and syncs (checks 230-249) |
 //! | `absent`  | only checks that `/disk` does not exist (a boot without the data disk mounts nothing) and exits 0, or 1 when it does exist |
+//! | `compat`  | the image `make compattest` boots (`scripts/compatgate.sh`): changes a directory that has an htree index and unlinks files that carry extended attributes, then syncs (checks 300-306); `Tests::User` runs it for a data disk that is not the seeded image and has a `/compat` file |
 //!
 //! The mount selects the suite, from what the program finds on the disk: the
 //! image `make journaltest` boots has a file `/disk/dir/read-only` (and a
@@ -85,6 +86,24 @@
 //! | 200-219 | a full disk (not in `quick`): files of 64 KiB writes until the disk is full: the last `write` is short (as Linux) and the next is `-ENOSPC`, a write that starts in the last block and ends in one that does not fit returns the bytes that fit, an overwrite of a written block still works, a new file takes no byte (`-ENOSPC`), `mkdir` is `-ENOSPC` and leaves no name, every file reads back byte for byte, `unlink` returns the space (a write works again), and a second fill takes exactly as many bytes as the first |
 //! | 220-229 | `/disk/dir/left`: a tree left by the previous run, if there is one, is checked byte for byte and removed; this run's tree is made, synced and left (see below) |
 //! | 230-249 | `persist` mode: the same tree at `/disk/dir/persist`, written by the first boot and checked and removed by the second |
+//!
+//! ## Compat mode
+//!
+//! The image has the directory `/htree` with 400 files named `entry-NNN-` and
+//! 27 `x` (NNN from 000), indexed by `e2fsck -D`, and `/xattr` with the files
+//! `plain0` to `plain9`, `pair-a`, `pair-b`, `twin-a` and `twin-b`, each with
+//! `user.*` attributes in a block of its own, except that `pair-a` and
+//! `pair-b` share one block and so do `twin-a` and `twin-b` (reference count
+//! 2). The host gate, not this program, reads the result back from the image.
+//!
+//! | Status  | Check                                                                |
+//! |---------|----------------------------------------------------------------------|
+//! | 300     | `/htree` lists its 400 names; `unlink` of every 7th one (58 names) |
+//! | 301     | 200 new names `fresh-NNN-` and 27 `x` are created in it |
+//! | 302-303 | every kept and new name opens, every removed one is `-ENOENT`, and the directory lists exactly 542 names |
+//! | 304     | `unlink` of `plain0`, `plain2`, `plain4`, `plain6`, `plain8`, `pair-a`, `twin-a` and `twin-b` |
+//! | 305     | the other files of `/xattr` open, the unlinked ones are `-ENOENT`, 6 names are listed |
+//! | 306     | `sync` |
 //!
 //! The tree (`makeTree`) has `small` (18 bytes of text), `blocks` (1100 blocks
 //! and 123 bytes of the pattern (i * 5 + 9) & 255), `sparse` (a hole of 2 MiB
@@ -1725,6 +1744,179 @@ function readWriteSuite(full: boolean): void {
   checkLeft();
 }
 
+// ---------------------------------------------------------------------------
+// The compat mode.
+// ---------------------------------------------------------------------------
+
+/// The names of `/disk/htree`: `COMPAT_ENTRIES` of `entry-NNN-` at first,
+/// every `COMPAT_STEP`th removed, `COMPAT_NEW` of `fresh-NNN-` added.
+const COMPAT_ENTRIES: u64 = 400;
+const COMPAT_STEP: u64 = 7;
+const COMPAT_NEW: u64 = 200;
+
+/// The files of `/disk/xattr` that stay.
+const XATTR_KEPT: u64 = 6;
+
+/// `/disk/htree/`, `prefix`, the three digits of `number`, `-` and 27
+/// letters x, NUL-terminated, in the path buffer.
+function compatPath(prefix: str, number: u64): *u8 {
+  let path: *mut u8 = &mut State::path as *mut u8;
+  let directory: str = "/disk/htree/";
+  let mut at: u64 = 0;
+
+  while (*(directory as *u8 + at) != 0) {
+    *(path + at) = *(directory as *u8 + at);
+    at += 1;
+  }
+
+  let mut index: u64 = 0;
+
+  while (*(prefix as *u8 + index) != 0) {
+    *(path + at) = *(prefix as *u8 + index);
+    at += 1;
+    index += 1;
+  }
+
+  *(path + at) = (0x30 + number / 100) as u8;
+  *(path + at + 1) = (0x30 + (number / 10) % 10) as u8;
+  *(path + at + 2) = (0x30 + number % 10) as u8;
+  *(path + at + 3) = 45;
+  at += 4;
+  index = 0;
+
+  while (index < 27) {
+    *(path + at + index) = 120;
+    index += 1;
+  }
+
+  *(path + at + 27) = 0;
+
+  return path as *u8;
+}
+
+/// The number of names `getdents64` lists in the directory `path`, `.` and
+/// `..` not counted.
+function countNames(path: str, status: u64): u64 {
+  let directory: u64 = openRead(path, status);
+  let entries: *mut u8 = &mut State::entries as *mut u8;
+  let mut listed: u64 = 0;
+
+  while (true) {
+    let total: i64 = Sys::readDirectory(directory, entries, 4096);
+
+    require(total >= 0, status);
+
+    if (total == 0) {
+      break;
+    }
+
+    let mut offset: u64 = 0;
+
+    while (offset < total as u64) {
+      let entry: *u8 = (entries + offset) as *u8;
+      let length: u64 = (byteAt(entry, 16) as u64) | ((byteAt(entry, 17) as u64) << 8);
+
+      require(length >= 24, status);
+
+      if (!named(entry + 19, ".") && !named(entry + 19, "..")) {
+        listed += 1;
+      }
+
+      offset += length;
+    }
+  }
+
+  Sys::close(directory);
+
+  return listed;
+}
+
+/// Opens `path`, which must exist (`present`) or not (`-ENOENT`).
+function expectPresence(path: *u8, present: boolean, status: u64): void {
+  let descriptor: i64 = Sys::open(path, Sys::O_RDONLY, 0);
+
+  if (present) {
+    expectOpen(descriptor, path, status);
+    Sys::close(descriptor as u64);
+  } else {
+    expect(descriptor, 0 - Sys::ENOENT, status);
+  }
+}
+
+/// Checks 300-303: the directory `/disk/htree` loses every 7th of its 400
+/// names and gets 200 new ones.
+function checkHtree(): void {
+  let mut index: u64 = 0;
+
+  expect(countNames("/disk/htree", 300) as i64, COMPAT_ENTRIES as i64, 300);
+
+  while (index < COMPAT_ENTRIES) {
+    expect(Sys::unlink(compatPath("entry-", index)), 0, 300);
+    index += COMPAT_STEP;
+  }
+
+  index = 0;
+
+  while (index < COMPAT_NEW) {
+    expect(Sys::close(createFile(compatPath("fresh-", index), 301)), 0, 301);
+    index += 1;
+  }
+
+  index = 0;
+
+  while (index < COMPAT_ENTRIES) {
+    expectPresence(compatPath("entry-", index), index % COMPAT_STEP != 0, 302);
+    index += 1;
+  }
+
+  index = 0;
+
+  while (index < COMPAT_NEW) {
+    expectPresence(compatPath("fresh-", index), true, 302);
+    index += 1;
+  }
+
+  let removed: u64 = (COMPAT_ENTRIES + COMPAT_STEP - 1) / COMPAT_STEP;
+
+  expect(countNames("/disk/htree", 303) as i64, (COMPAT_ENTRIES - removed + COMPAT_NEW) as i64, 303);
+}
+
+/// Checks 304-305: eight of the files with extended attributes go, among
+/// them one of a pair that shares an attribute block and both of the other
+/// pair.
+function checkXattr(): void {
+  expect(Sys::unlink("/disk/xattr/plain0" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/plain2" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/plain4" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/plain6" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/plain8" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/pair-a" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/twin-a" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/twin-b" as *u8), 0, 304);
+
+  expectPresence("/disk/xattr/plain1" as *u8, true, 305);
+  expectPresence("/disk/xattr/plain3" as *u8, true, 305);
+  expectPresence("/disk/xattr/plain5" as *u8, true, 305);
+  expectPresence("/disk/xattr/plain7" as *u8, true, 305);
+  expectPresence("/disk/xattr/plain9" as *u8, true, 305);
+  expectPresence("/disk/xattr/pair-b" as *u8, true, 305);
+  expectPresence("/disk/xattr/plain0" as *u8, false, 305);
+  expectPresence("/disk/xattr/pair-a" as *u8, false, 305);
+  expectPresence("/disk/xattr/twin-a" as *u8, false, 305);
+  expectPresence("/disk/xattr/twin-b" as *u8, false, 305);
+  expect(countNames("/disk/xattr", 305) as i64, XATTR_KEPT as i64, 305);
+}
+
+/// The compat mode (see the module header).
+function compat(): u64 {
+  checkHtree();
+  checkXattr();
+  expect(Sys::sync(), 0, 306);
+  Io::print("disktest: the htree directory and the files with extended attributes were changed and synced\n");
+
+  return 0;
+}
+
 /// Exits 0 when `/disk` does not exist, 1 when it does.
 function checkAbsent(): u64 {
   let descriptor: i64 = Sys::open("/disk" as *u8, Sys::O_RDONLY, 0);
@@ -1757,6 +1949,10 @@ function main(count: u64, values: *u64): u64 {
   if (count > 1) {
     if (named(Args::get(values, 1), "absent")) {
       return checkAbsent();
+    }
+
+    if (named(Args::get(values, 1), "compat")) {
+      return compat();
     }
 
     if (named(Args::get(values, 1), "quick")) {

@@ -18,7 +18,9 @@
 # (reboots, then shuts down; the second boot finds the tree the first wrote on
 # the data disk), `make twobootest` (boots twice on one data disk image),
 # `make journaltest` (a data disk with a journal mounts read-only and stays
-# unchanged), `make clean`. Every boot target attaches the
+# unchanged), `make compattest` (an image with an htree directory and files
+# that carry extended attributes, which the kernel changes and `e2fsck -fn`
+# accepts), `make clean`. Every boot target attaches the
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
 # build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
 # that must not change. After a boot with the data disk, the disk gate checks
@@ -176,6 +178,15 @@ JOURNAL_SUM := $(BUILD)/journal.sha256
 JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
+# `compattest` (storage S5, D14 and D15): an image with features the writer
+# does not model, `dir_index` (a directory with an htree index) and `ext_attr`
+# (files that carry extended attributes, some sharing a block), which the
+# kernel changes and `e2fsck -fn` must still accept. scripts/compatgate.sh
+# builds it, boots it and checks it.
+COMPAT_IMAGE := $(BUILD)/compat.img
+COMPAT_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(COMPAT_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
 # triple fault ends the run instead of rebooting in a loop.
 QEMU_FLAGS := $(QEMU_MACHINE) -no-reboot
@@ -186,7 +197,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -491,6 +502,21 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
 	! grep -q 'read-write' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
+
+# Boots the image of scripts/compatgate.sh (D14, D15): the kernel mounts it
+# read-write, `disktest compat` changes its htree directory and unlinks files
+# that carry extended attributes, `shutdown` syncs and marks it clean, and the
+# gate requires `e2fsck -fn` to return 0, the free counts to agree and the
+# names to be the ones the program left.
+compattest: $(IMAGE) $(OVMF_VARS_COPY) scratch
+	rm -f $(COMPAT_IMAGE) $(SERIAL_LOG)
+	scripts/compatgate.sh build $(COMPAT_IMAGE)
+	scripts/compatgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+		$(QEMU) $(QEMU_BASE) $(COMPAT_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG)
+	cat $(SERIAL_LOG)
+	grep -q '^vfs: mounted ext2 at /disk, 4096 blocks, read-write' $(SERIAL_LOG)
+	grep -q '^user: disktest compat passed' $(SERIAL_LOG)
+	scripts/compatgate.sh check $(COMPAT_IMAGE)
 
 # Regenerates the committed console font from the Spleen BDF in the devShell.
 font:

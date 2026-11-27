@@ -20,7 +20,7 @@
 //! | hello             | a real static ELF64 from the initramfs, argc and argv  |
 //! | files             | `/bin/fstest` checks every file system call and error from ring 3, pipes and duplicates included; nothing leaks, no pipe or open file stays alive |
 //! | memory            | `/bin/mmtest` checks `mmap`, `munmap` and `std::alloc`; four forbidden accesses to mappings are killed; a double free panics; nothing leaks; no TLB shootdown is sent (one thread) |
-//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk`, and on a read-write mount creates, writes, appends, truncates, syncs and removes files and directories there (a read-only mount gets `-EROFS` for every change); a second, shorter run takes no frame and no heap byte; nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it |
+//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk`, and on a read-write mount creates, writes, appends, truncates, syncs and removes files and directories there (a read-only mount gets `-EROFS` for every change); a second, shorter run takes no frame and no heap byte; nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it, unless it has a file `/compat` (the image of `make compattest`), which gets `disktest compat` |
 //! | disk fault        | a page fault on a page of a disk file that the disk fails to give ends the process with SIGBUS (135), read-only and as a private copy; a `read` into such a page is `-EFAULT`; an access outside every region is still SIGSEGV; the same touch works with the disk back |
 //! | native            | `/bin/nativetest` checks every native call and status code; the loader refuses an IgniOS note of another version and one that runs past the file |
 //! | stress            | `/bin/stress` runs four processes on the file tree and memory at once; a timer tick lands inside a system call; nothing leaks |
@@ -363,7 +363,9 @@ namespace Tests::User {
   /// cache entries and page cache pages of disk files counted as the frames
   /// they hold), heap bytes and reservations it used. Without a data disk the boot mounts nothing, and `disktest
   /// absent` checks that `/disk` is missing. A data disk that is not the
-  /// seeded image (`Tests::Seeded`, decision D10) skips the run.
+  /// seeded image (`Tests::Seeded`, decision D10) skips the run, unless it
+  /// has the file `/compat` (`hasCompatMarker`): then `disktest compat` runs
+  /// once, on the image `make compattest` made.
   function runDisk(): void {
     let pipesBefore: u64 = Fs::Pipes::liveCount();
     let filesBefore: u64 = Fs::Files::liveCount();
@@ -379,6 +381,12 @@ namespace Tests::User {
     }
 
     if (!Tests::Seeded::isSeeded(disk)) {
+      if (hasCompatMarker()) {
+        expectDiskRun("disktest compat", pipesBefore, filesBefore);
+        Drivers::Console::writeLine("user: disktest compat passed, a directory with an htree index and files with extended attributes were changed and synced");
+        return;
+      }
+
       Drivers::Console::writeLine("user: disktest skipped, the data disk is not the seeded image");
       return;
     }
@@ -448,6 +456,20 @@ namespace Tests::User {
     }
 
     runDiskFault(disk);
+  }
+
+  /// True when the data disk has a file `/compat` in its root: the image
+  /// `make compattest` boots, which `disktest compat` works on.
+  function hasCompatMarker(): boolean {
+    let mut node: *mut Fs::Node = null;
+
+    Fs::Vfs::lock();
+
+    let status: u64 = Fs::Vfs::lookup(Fs::Vfs::root(), "/disk/compat" as *u8, 12, &mut node as *mut *mut Fs::Node);
+
+    Fs::Vfs::unlock();
+
+    return status == Fs::Vfs::OK;
   }
 
   /// A user page fault on a page of a disk file that the disk fails to give

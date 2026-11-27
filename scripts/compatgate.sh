@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# The compatibility gate (storage S5, decisions D14 and D15): the kernel
+# changes an ext2 image that has features the writer does not model, and
+# `e2fsck -fn` must still return 0 afterwards.
+#
+# Usage: compatgate.sh build IMAGE
+#        compatgate.sh boot SERIAL-LOG TIMEOUT-SECONDS -- QEMU-COMMAND...
+#        compatgate.sh check IMAGE
+#
+# `build` makes IMAGE (16 MiB, 4 KiB blocks, 128-byte inodes, features
+# `filetype`, `sparse_super`, `dir_index` and `ext_attr`) from a tree, and
+# IMAGE.state with the block numbers `check` needs:
+#
+#     /compat            marks the image: `Tests::User` runs `disktest compat`
+#     /htree/            400 files `entry-NNN-` and 27 x; `e2fsck -fyD` gives the
+#                        directory an htree index (the flag 0x1000 is checked)
+#     /xattr/            `plain0`-`plain9`, `pair-a`, `pair-b`, `twin-a`, `twin-b`,
+#                        each with the attributes `user.tag` and `user.number`
+#
+# `mke2fs -d` copies the attributes of the tree. It gives every file a
+# block of its own, even when the attributes are equal (measured here: ten
+# files with the same two attributes took ten blocks), so the sharing is made
+# by hand with `debugfs`, as a kernel of Linux would have made it: `pair-b`
+# and `twin-b` point at the block of `pair-a` and `twin-a`, their own blocks
+# are freed and the reference count in the block header is set to 2. The
+# image must pass `e2fsck -fn` before the boot, which proves that.
+#
+# `boot` runs QEMU (the command must send COM1 to SERIAL-LOG and must not
+# claim stdio), types `shutdown` at the prompt and requires QEMU to power
+# itself off. `disktest compat` runs during the boot (see user/disktest): it
+# unlinks every 7th file of `/htree` and creates 200 new names there, then
+# unlinks eight of the files of `/xattr`: `pair-a` (its block stays for
+# `pair-b`), `twin-a` and `twin-b` (their block must be freed) and five
+# plain ones.
+#
+# `check` runs after the boot: `e2fsck -fn` returns 0, the superblock says
+# clean, the free counts of the superblock equal the sum of the groups', the
+# names of `/htree` and `/xattr` are the ones `disktest compat` leaves, the
+# block of `pair-b` is in use with reference count 1 and the block the twins
+# shared is free.
+
+set -uo pipefail
+
+usage() {
+  echo "usage: compatgate.sh build IMAGE | boot SERIAL-LOG TIMEOUT-SECONDS -- QEMU-COMMAND... | check IMAGE" >&2
+  exit 2
+}
+
+# The names of the 400 files of /htree, and of the 200 that replace some.
+entry_name() { printf 'entry-%03d-%s' "$1" xxxxxxxxxxxxxxxxxxxxxxxxxxx; }
+fresh_name() { printf 'fresh-%03d-%s' "$1" xxxxxxxxxxxxxxxxxxxxxxxxxxx; }
+
+# The UUID and hash seed of the image; the UUID is not the seeded image's, so
+# the kernel's self-tests that expect that image skip.
+UUID=6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a62
+HASH_SEED=6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a63
+
+# Prints the `File ACL` block of PATH in IMAGE.
+acl_of() {
+  debugfs -R "stat $2" "$1" 2> /dev/null | sed -n 's/.*File ACL: \([0-9]*\).*/\1/p' | head -1
+}
+
+# Prints the reference count in the header of the attribute block BLOCK.
+reference_count() {
+  dd if="$1" bs=4096 skip="$2" count=1 status=none | od -An -tu4 -j4 -N4 | tr -d ' '
+}
+
+build() {
+  local image=$1
+  local work
+  local index
+
+  work=$(mktemp -d) || exit 1
+  trap "rm -rf '$work'" EXIT
+
+  mkdir -p "$work/root/htree" "$work/root/xattr"
+  printf 'The image of make compattest.\n' > "$work/root/compat"
+
+  for index in $(seq 0 399); do
+    : > "$work/root/htree/$(entry_name "$index")"
+  done
+
+  for index in 0 1 2 3 4 5 6 7 8 9; do
+    printf 'plain %s\n' "$index" > "$work/root/xattr/plain$index"
+  done
+
+  for name in pair-a pair-b twin-a twin-b; do
+    printf '%s\n' "$name" > "$work/root/xattr/$name"
+  done
+
+  if ! python3 -I - "$work/root/xattr" << 'PY'
+import os, sys
+directory = sys.argv[1]
+for name in sorted(os.listdir(directory)):
+    path = os.path.join(directory, name)
+    os.setxattr(path, 'user.tag', b'the same value on every file')
+    os.setxattr(path, 'user.number', name.encode())
+PY
+  then
+    echo "compat gate: the file system under $work does not keep user.* attributes (setxattr failed); set TMPDIR to one that does" >&2
+    exit 1
+  fi
+
+  rm -f "$image"
+  E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,filetype,sparse_super,dir_index,ext_attr -U "$UUID" \
+    -E root_owner=0:0,hash_seed="$HASH_SEED" -d "$work/root" -F "$image" 16M 2> /dev/null || exit 1
+
+  # -D rebuilds every directory of more than one block with an index. It
+  # returns 1 when it changed the file system.
+  e2fsck -fyD "$image" > /dev/null 2>&1
+  case $? in 0 | 1) ;; *) echo "compat gate: e2fsck -fyD $image failed" >&2; exit 1 ;; esac
+
+  if ! debugfs -R 'stat /htree' "$image" 2> /dev/null | grep -q 'Flags: 0x1000'; then
+    echo "compat gate: /htree in $image has no htree index (flag 0x1000)" >&2
+    exit 1
+  fi
+
+  local pair_a pair_b twin_a twin_b
+
+  pair_a=$(acl_of "$image" /xattr/pair-a)
+  pair_b=$(acl_of "$image" /xattr/pair-b)
+  twin_a=$(acl_of "$image" /xattr/twin-a)
+  twin_b=$(acl_of "$image" /xattr/twin-b)
+
+  if [ -z "$pair_a" ] || [ -z "$pair_b" ] || [ -z "$twin_a" ] || [ -z "$twin_b" ] || [ "$pair_a" = "$pair_b" ]; then
+    echo "compat gate: the files of /xattr in $image have no attribute block of their own" >&2
+    exit 1
+  fi
+
+  # Share: the second file of each pair names the first one's block, its own
+  # block is freed, and the reference count (byte 4 of the block) is 2.
+  cat > "$work/share.cmd" << EOF
+sif /xattr/pair-b file_acl $pair_a
+sif /xattr/twin-b file_acl $twin_a
+freeb $pair_b
+freeb $twin_b
+zap_block -o 4 -l 1 -p 2 $pair_a
+zap_block -o 4 -l 1 -p 2 $twin_a
+EOF
+  debugfs -w -f "$work/share.cmd" "$image" > /dev/null 2>&1
+
+  # debugfs frees the two blocks in the bitmap but not in the counts.
+  e2fsck -fy "$image" > "$work/counts.log" 2>&1
+  case $? in 0 | 1) ;; *) echo "compat gate: e2fsck -fy $image failed" >&2; cat "$work/counts.log" >&2; exit 1 ;; esac
+
+  if [ "$(grep -c 'Fix' "$work/counts.log")" -ne "$(grep -c 'count wrong' "$work/counts.log")" ]; then
+    echo "compat gate: e2fsck -fy fixed more than free counts in $image" >&2
+    cat "$work/counts.log" >&2
+    exit 1
+  fi
+
+  if ! e2fsck -fn "$image" > "$work/before.log" 2>&1; then
+    echo "compat gate: $image does not pass e2fsck -fn before the boot" >&2
+    cat "$work/before.log" >&2
+    exit 1
+  fi
+
+  if [ "$(acl_of "$image" /xattr/pair-b)" != "$pair_a" ] || [ "$(acl_of "$image" /xattr/twin-b)" != "$twin_a" ] \
+    || [ "$(reference_count "$image" "$pair_a")" != 2 ] || [ "$(reference_count "$image" "$twin_a")" != 2 ]; then
+    echo "compat gate: the attribute blocks of $image are not shared" >&2
+    exit 1
+  fi
+
+  printf 'pair %s\ntwin %s\n' "$pair_a" "$twin_a" > "$image.state"
+  echo "compat gate: $image built, /htree indexed, pair-a and pair-b share block $pair_a, twin-a and twin-b share block $twin_a"
+}
+
+# Waits until SERIAL has at least $2 lines that match $1.
+wait_for_count() {
+  local pattern=$1
+  local wanted=$2
+  local deadline=$((SECONDS + timeout_seconds))
+  local count
+
+  while true; do
+    count=$(grep -c -- "$pattern" "$serial_log" 2> /dev/null) || count=0
+
+    if [ "$count" -ge "$wanted" ]; then
+      return 0
+    fi
+
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "compat gate: fewer than $wanted lines matching '$pattern' in $serial_log after ${timeout_seconds}s" >&2
+      return 1
+    fi
+
+    sleep 0.2
+  done
+}
+
+# Prints the monitor commands that type `shutdown` and Enter.
+type_shutdown() {
+  local word=shutdown
+  local index
+
+  for ((index = 0; index < ${#word}; index++)); do
+    echo "sendkey ${word:index:1}"
+    sleep 0.05
+  done
+
+  echo "sendkey ret"
+}
+
+# Feeds the monitor: `shutdown` once the prompt is up. It never sends `quit`:
+# QEMU has to end on its own.
+send_monitor_commands() {
+  wait_for_count '^> ' 1 || return 0
+  type_shutdown
+  wait_for_count 'power: shutting down' 1 || return 0
+  sleep 5
+}
+
+boot() {
+  serial_log=$1
+  timeout_seconds=$2
+  shift 2
+  [ "${1:-}" = "--" ] || usage
+  shift
+
+  local codes
+
+  rm -f "$serial_log"
+
+  send_monitor_commands | timeout $((timeout_seconds * 4)) "$@" -monitor stdio > /dev/null
+  codes=("${PIPESTATUS[@]}")
+
+  if ! grep -q 'power: shutting down' "$serial_log"; then
+    echo "compat gate: no 'power: shutting down' in $serial_log" >&2
+    exit 1
+  fi
+
+  if [ "${codes[1]}" -ne 0 ]; then
+    echo "compat gate: QEMU did not power off by itself (exit status ${codes[1]}, 124 is the timeout)" >&2
+    exit 1
+  fi
+}
+
+# Prints the names of the records of DIRECTORY in IMAGE, sorted, without `.`,
+# `..` and the records of removed names.
+names() {
+  debugfs -R "ls -p $2" "$1" 2> /dev/null \
+    | awk -F/ '$2 ~ /^[0-9]+$/ && $2 != 0 && $6 != "." && $6 != ".." { print $6 }' | LC_ALL=C sort
+}
+
+# expect WHAT ACTUAL WANTED: exits 1 unless the two strings are equal.
+expect() {
+  if [ "$2" != "$3" ]; then
+    echo "compat gate: $1 in $image differs from what disktest compat leaves" >&2
+    diff <(printf '%s\n' "$2") <(printf '%s\n' "$3") | head -20 >&2
+    exit 1
+  fi
+}
+
+check() {
+  image=$1
+
+  local work
+  local line
+  local state
+  local pair
+  local twin
+
+  if ! e2fsck -fn "$image" > /dev/null 2>&1; then
+    echo "compat gate: e2fsck -fn $image failed" >&2
+    e2fsck -fn "$image" >&2
+    exit 1
+  fi
+
+  state=$(dumpe2fs -h "$image" 2> /dev/null | sed -n 's/^Filesystem state: *//p')
+
+  if [ "$state" != clean ]; then
+    echo "compat gate: the superblock of $image says '$state', not 'clean', after shutdown" >&2
+    exit 1
+  fi
+
+  # The superblock's counts, which e2fsck does not check, equal the groups'.
+  if ! dumpe2fs "$image" 2> /dev/null | python3 -I -c '
+import re, sys
+text = sys.stdin.read()
+blocks = int(re.search(r"^Free blocks:\s+(\d+)", text, re.M).group(1))
+inodes = int(re.search(r"^Free inodes:\s+(\d+)", text, re.M).group(1))
+groups = re.findall(r"(\d+) free blocks, (\d+) free inodes", text)
+sys.exit(0 if (blocks, inodes) == (sum(int(g[0]) for g in groups), sum(int(g[1]) for g in groups)) else 1)'; then
+    echo "compat gate: the free counts of the superblock of $image differ from the sum of its groups" >&2
+    exit 1
+  fi
+
+  work=$(mktemp -d) || exit 1
+  trap "rm -rf '$work'" EXIT
+
+  for index in $(seq 0 399); do
+    [ $((index % 7)) -ne 0 ] && entry_name "$index" && echo
+  done > "$work/htree.wanted"
+
+  for index in $(seq 0 199); do
+    fresh_name "$index"
+    echo
+  done >> "$work/htree.wanted"
+
+  LC_ALL=C sort -o "$work/htree.wanted" "$work/htree.wanted"
+  expect "the names of /htree" "$(names "$image" /htree)" "$(cat "$work/htree.wanted")"
+  expect "the names of /xattr" "$(names "$image" /xattr)" "$(printf 'pair-b\nplain1\nplain3\nplain5\nplain7\nplain9')"
+
+  read -r line pair < <(grep '^pair ' "$image.state")
+  read -r line twin < <(grep '^twin ' "$image.state")
+
+  if [ "$(acl_of "$image" /xattr/pair-b)" != "$pair" ]; then
+    echo "compat gate: pair-b in $image lost its attribute block $pair" >&2
+    exit 1
+  fi
+
+  if [ "$(reference_count "$image" "$pair")" != 1 ]; then
+    echo "compat gate: the attribute block $pair of $image has not a reference count of 1 after one of its two files was unlinked" >&2
+    exit 1
+  fi
+
+  if ! debugfs -R "testb $pair" "$image" 2> /dev/null | grep -q 'marked in use'; then
+    echo "compat gate: the attribute block $pair of $image is free, pair-b still names it" >&2
+    exit 1
+  fi
+
+  if ! debugfs -R "testb $twin" "$image" 2> /dev/null | grep -q 'not in use'; then
+    echo "compat gate: the attribute block $twin of $image is still in use after both files that shared it were unlinked" >&2
+    exit 1
+  fi
+
+  echo "compat gate: $image passed e2fsck -fn, the superblock is clean, the free counts agree, /htree and /xattr hold what disktest compat left"
+}
+
+[ $# -ge 2 ] || usage
+
+case $1 in
+build)
+  [ $# -eq 2 ] || usage
+  build "$2"
+  ;;
+boot)
+  shift
+  boot "$@"
+  ;;
+check)
+  [ $# -eq 2 ] || usage
+  check "$2"
+  ;;
+*)
+  usage
+  ;;
+esac

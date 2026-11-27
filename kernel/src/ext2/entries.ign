@@ -42,6 +42,18 @@
 //! when their records are gone. `removeEntry` refuses `.` and `..` with
 //! `BAD_NAME`.
 //!
+//! An image made with `dir_index` can have directories with an htree index
+//! (`i_flags` bit 0x1000, `EXT2_INDEX_FL`): the first block keeps its index in
+//! the slack of the `..` record, and the blocks after it may be index nodes.
+//! The writer does not maintain an index, so the first time it adds or
+//! removes a record of such a directory it takes the flag off the inode and
+//! writes the inode, before it touches a block, as Linux's ext2 driver does.
+//! The blocks are plain linear records from then on: the `..` record keeps its
+//! `rec_len` and the space past its name counts as free slack, so a new record
+//! may take the place of the old index. `e2fsck -fn` accepts such a directory
+//! (`make compattest`); a flagged directory with records among its index would
+//! be an "invalid root node".
+//!
 //! ## Order
 //!
 //! Create allocates the inode (the bitmap), writes it, then adds the record;
@@ -123,6 +135,9 @@ namespace Ext2::Writer {
   /// The size of the first two records of a directory block.
   const DOT_LENGTH: u64 = 12;
 
+  /// `i_flags` bit of a directory with an htree index (`EXT2_INDEX_FL`).
+  const INDEX_FLAG: u64 = 0x1000;
+
   /// Adds a record `name` for inode `number` of `fileType`
   /// (`Ext2::Reader::FILE_TYPE_*`) to `*directory`. The inode's link count
   /// and the other directory counts are the caller's. `EXISTS`, `BAD_NAME`,
@@ -167,6 +182,12 @@ namespace Ext2::Writer {
 
     if (size % Ext2::Reader::BLOCK_SIZE != 0) {
       return Ext2::Writer::CORRUPT;
+    }
+
+    let dropped: u64 = dropIndex(fs, directory);
+
+    if (dropped != Ext2::Writer::OK) {
+      return dropped;
     }
 
     let blocks: u64 = size / Ext2::Reader::BLOCK_SIZE;
@@ -561,6 +582,12 @@ namespace Ext2::Writer {
       return Ext2::Writer::CORRUPT;
     }
 
+    let dropped: u64 = dropIndex(fs, directory);
+
+    if (dropped != Ext2::Writer::OK) {
+      return dropped;
+    }
+
     let blocks: u64 = size / Ext2::Reader::BLOCK_SIZE;
     let needed: u64 = 8 + ((length + 3) & ~3);
     let mut fileBlock: u64 = 0;
@@ -600,6 +627,26 @@ namespace Ext2::Writer {
     }
 
     return appendBlock(fs, directory, blocks, name, length, number, fileType);
+  }
+
+  /// Takes the htree index flag off `*directory` and writes the inode, so
+  /// that the blocks the caller changes next are plain linear records. Does
+  /// nothing for a directory without the flag. A failed write leaves the
+  /// record as it was.
+  function dropIndex(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode): u64 {
+    if (((*directory).flags & INDEX_FLAG) == 0) {
+      return Ext2::Writer::OK;
+    }
+
+    (*directory).flags = (*directory).flags & ~INDEX_FLAG;
+
+    let written: u64 = Ext2::Writer::writeInode(fs, directory as *Ext2::Inode, false);
+
+    if (written != Ext2::Writer::OK) {
+      (*directory).flags = (*directory).flags | INDEX_FLAG;
+    }
+
+    return written;
   }
 
   /// Gives `*directory` a block `fileBlock` (its current block count) that

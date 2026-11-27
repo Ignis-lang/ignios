@@ -31,6 +31,11 @@
 //!   inside a block, that growing again reads zeros after the old end;
 //! - destroys the inode (`i_dtime` at least `s_inodes_count`, link count 0,
 //!   bit freed);
+//! - destroys inodes that name an extended attribute block (`ext_attr`): two
+//!   that share a block (reference count 2) leave it with one reference after
+//!   the first and free it with the second, and a block that is no attribute
+//!   block (a wrong magic, a count of 0, a block past the disk) is `CORRUPT`
+//!   and changes nothing;
 //! - frees an indirect block that the cache holds dirty, allocates it again as
 //!   a data block written straight to the disk and syncs: the data survives;
 //! - fills the block bitmap by hand but for the last two free blocks and
@@ -67,6 +72,9 @@
 //!   subdirectory (`NOT_EMPTY`), a file (`NOT_DIRECTORY`), a missing name,
 //!   `.` and `..`; an empty one goes and the parent's links, the used
 //!   directories and the free counts return to their start;
+//! - `checkIndexFlag`: a directory with the htree index flag (0x1000) loses it,
+//!   in the record and on the disk, at the first `createFile` and at the first
+//!   `unlinkFile`, tried one after the other;
 //! - `checkWide`: 50 records of 200 bytes grow `wide` to three blocks (19, 19
 //!   and 12 records); the odd records upward and the even ones downward are
 //!   removed (the first record of a block, a middle one, the last one) down
@@ -183,6 +191,11 @@ namespace Tests::Writer {
   /// The far file block of the sparse mapping: the sixth middle block.
   const FAR_BLOCK: u64 = 6159;
 
+  /// The magic number of an extended attribute block, and the htree flag
+  /// of `i_flags`.
+  const ATTRIBUTE_MAGIC: u64 = 0xEA020000;
+  const INDEX_FLAG: u64 = 0x1000;
+
   /// Runs the checks with interrupts on (the driver sleeps on its interrupt),
   /// and turns them off again. Panics on the first violation.
   function run(): void {
@@ -292,6 +305,8 @@ namespace Tests::Writer {
     checkFile(view, frame);
     checkCounts(view, true);
     checkReuse(view, frame);
+    checkCounts(view, true);
+    checkAttributes(view);
     checkCounts(view, true);
     checkNoSpace(view);
     checkCounts(view, true);
@@ -1509,6 +1524,7 @@ namespace Tests::Writer {
     checkNames(fs, kept);
     checkAliases(fs, kept, frame);
     checkRemove(fs, kept);
+    checkIndexFlag(fs, kept);
     checkWide(fs, kept);
     checkFull(fs, kept);
     leaveSubtree(fs, kept, frame);
@@ -1828,6 +1844,193 @@ namespace Tests::Writer {
     }
 
     checkCounts(fs, true);
+  }
+
+  /// Inodes that name an extended attribute block: `destroyInode` frees a
+  /// block with one reference, takes one reference off a shared block and
+  /// leaves it, and refuses a block that is not an attribute block (a wrong
+  /// magic, a count of 0, past the disk) with `CORRUPT`, changing nothing.
+  function checkAttributes(fs: *Ext2::FileSystem): void {
+    let first: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let mut block: u64 = 0;
+
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut block as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateBlock failed");
+    }
+
+    setAttributeBlock(fs, block, ATTRIBUTE_MAGIC, 2);
+    attributedInode(fs, block, first);
+    attributedInode(fs, block, second);
+
+    // Two names share the block: the first end drops a reference only.
+    expectStatus(Ext2::Writer::destroyInode(fs, first, false, 0), Ext2::Writer::OK);
+
+    if (!isUsed(fs, GD_BLOCK_BITMAP, block) || attributeReferences(fs, block) != 1
+      || superblockField(fs, SB_FREE_BLOCKS) != startBlocks - 1 || superblockField(fs, SB_FREE_INODES) != startInodes - 1
+      || peekSlot(fs, (*first).number, 104, 4) != 0 || isUsed(fs, GD_INODE_BITMAP, (*first).number - 1)) {
+      @panic("writer self-test: destroyInode did not drop one reference of a shared attribute block and keep it");
+    }
+
+    // The last reference frees the block and its 8 sectors leave i_blocks.
+    expectStatus(Ext2::Writer::destroyInode(fs, second, false, 0), Ext2::Writer::OK);
+
+    if (isUsed(fs, GD_BLOCK_BITMAP, block) || superblockField(fs, SB_FREE_BLOCKS) != startBlocks
+      || superblockField(fs, SB_FREE_INODES) != startInodes || (*second).sectors != 0 || (*second).fileAcl != 0
+      || peekSlot(fs, (*second).number, 104, 4) != 0) {
+      @panic("writer self-test: destroyInode did not free the attribute block of its last reference");
+    }
+
+    // A block that is not an attribute block is refused before anything is freed.
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut block as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateBlock failed");
+    }
+
+    attributedInode(fs, block, first);
+
+    let start: u64 = superblockField(fs, SB_FREE_BLOCKS);
+
+    setAttributeBlock(fs, block, 0x12345678, 1);
+    expectBadAttributes(fs, first, block, start);
+    setAttributeBlock(fs, block, ATTRIBUTE_MAGIC, 0);
+    expectBadAttributes(fs, first, block, start);
+    setAttributeBlock(fs, block, ATTRIBUTE_MAGIC, 1);
+
+    (*first).fileAcl = (*fs).blocksCount;
+    expectBadAttributes(fs, first, block, start);
+
+    (*first).fileAcl = block;
+    expectStatus(Ext2::Writer::destroyInode(fs, first, false, 0), Ext2::Writer::OK);
+
+    if (isUsed(fs, GD_BLOCK_BITMAP, block) || superblockField(fs, SB_FREE_BLOCKS) != startBlocks
+      || superblockField(fs, SB_FREE_INODES) != startInodes) {
+      @panic("writer self-test: destroyInode left an attribute block or an inode allocated");
+    }
+  }
+
+  /// `destroyInode` of `*inode`, whose attribute block `block` is bad, is
+  /// `CORRUPT` and leaves the inode (links, blocks), its bit and the free
+  /// counts as `freeBlocks` and the inode were.
+  function expectBadAttributes(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, block: u64, freeBlocks: u64): void {
+    let links: u64 = (*inode).linksCount;
+    let sectors: u64 = (*inode).sectors;
+
+    expectStatus(Ext2::Writer::destroyInode(fs, inode, false, 0), Ext2::Writer::CORRUPT);
+
+    if (!isUsed(fs, GD_INODE_BITMAP, (*inode).number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)
+      || superblockField(fs, SB_FREE_BLOCKS) != freeBlocks || (*inode).linksCount != links || (*inode).sectors != sectors
+      || diskLinks(fs, (*inode).number) != links || peekSlot(fs, (*inode).number, 104, 4) != block) {
+      @panic("writer self-test: a refused destroyInode changed the inode, a bit or a count");
+    }
+  }
+
+  /// Allocates an inode that is a file of 8 sectors and names the attribute
+  /// block `block`; `*inode` holds it as `readInode` reads it.
+  function attributedInode(fs: *Ext2::FileSystem, block: u64, inode: *mut Ext2::Inode): void {
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateInode failed");
+    }
+
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    (*inode).sectors = Ext2::Writer::SECTORS_PER_BLOCK;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    pokeSlot32(fs, number, 104, block);
+
+    if (Ext2::Reader::readInode(fs, number, inode) != Ext2::Reader::OK || (*inode).fileAcl != block) {
+      @panic("writer self-test: readInode did not read i_file_acl");
+    }
+  }
+
+  /// Makes `block` an attribute block header: `magic` and `references`, the
+  /// rest zeros.
+  function setAttributeBlock(fs: *Ext2::FileSystem, block: u64, magic: u64, references: u64): void {
+    let mut entry: u64 = 0;
+
+    if (Ext2::Writer::load(fs, block, &mut entry as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: a block did not load");
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+
+    Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+    Ext2::Writer::write32(bytes, 0, magic);
+    Ext2::Writer::write32(bytes, 4, references);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+  }
+
+  /// `h_refcount` of the attribute block `block`.
+  function attributeReferences(fs: *Ext2::FileSystem, block: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Ext2::Writer::load(fs, block, &mut entry as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: a block did not load");
+    }
+
+    let references: u64 = Ext2::Reader::read32(Dev::Blocks::data(entry) as *u8, 4);
+
+    Dev::Blocks::release(entry);
+
+    return references;
+  }
+
+  /// A directory with the htree index flag loses it, in the record and in
+  /// the inode on the disk, when a record is added, and again when one is
+  /// removed (each tried on its own).
+  function checkIndexFlag(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let work: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+    let mut file: u64 = 0;
+
+    expectStatus(Ext2::Writer::makeDirectory(fs, kept, "indexed" as *u8, 7, 0, &mut number as *mut u64), Ext2::Writer::OK);
+    openIn(fs, (*kept).number, "indexed" as *u8, 7, work);
+
+    // Add.
+    indexed(fs, work);
+    expectStatus(Ext2::Writer::createFile(fs, work, "a" as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::OK);
+    expectIndexGone(fs, work);
+
+    // Remove.
+    indexed(fs, work);
+    expectStatus(Ext2::Writer::unlinkFile(fs, work, "a" as *u8, 1, 0), Ext2::Writer::OK);
+    expectIndexGone(fs, work);
+
+    // Neither a refused add nor a lookup takes it off.
+    indexed(fs, work);
+    expectStatus(Ext2::Writer::createFile(fs, work, "." as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::EXISTS);
+
+    if (((*work).flags & INDEX_FLAG) == 0 || (peekSlot(fs, number, 32, 4) & INDEX_FLAG) == 0) {
+      @panic("writer self-test: a refused create took the htree flag off");
+    }
+
+    (*work).flags = 0;
+    expectStatus(Ext2::Writer::writeInode(fs, work as *Ext2::Inode, false), Ext2::Writer::OK);
+    expectStatus(Ext2::Writer::removeDirectory(fs, kept, "indexed" as *u8, 7, 0), Ext2::Writer::OK);
+  }
+
+  /// Sets the htree flag in the record and the inode of `*work`.
+  function indexed(fs: *Ext2::FileSystem, work: *mut Ext2::Inode): void {
+    (*work).flags = (*work).flags | INDEX_FLAG;
+    expectStatus(Ext2::Writer::writeInode(fs, work as *Ext2::Inode, false), Ext2::Writer::OK);
+
+    if ((peekSlot(fs, (*work).number, 32, 4) & INDEX_FLAG) == 0) {
+      @panic("writer self-test: the htree flag was not written");
+    }
+  }
+
+  /// The flag is off in the record and on the disk.
+  function expectIndexGone(fs: *Ext2::FileSystem, work: *mut Ext2::Inode): void {
+    if (((*work).flags & INDEX_FLAG) != 0 || (peekSlot(fs, (*work).number, 32, 4) & INDEX_FLAG) != 0) {
+      @panic("writer self-test: a directory change did not take the htree flag off");
+    }
   }
 
   /// A directory that grows past one block, whose records are then removed

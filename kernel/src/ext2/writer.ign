@@ -74,8 +74,19 @@
 //! inode (mode, one link, size 0, no blocks, times `now`, uid and gid 0 on
 //! disk). `destroyInode` truncates to 0, sets the link count to 0 and
 //! `i_dtime` (`now`, but never below `s_inodes_count`: a smaller value reads as
-//! an orphan list link to e2fsck, so a kernel with no clock gets the count)
-//! and frees the bit.
+//! an orphan list link to e2fsck, so a kernel with no clock gets the count),
+//! releases the extended attribute block and frees the bit.
+//!
+//! An inode of an image with `ext_attr` can name a block of extended
+//! attributes (`i_file_acl`, `Ext2::Inode.fileAcl`), whose header holds a
+//! magic number (0xEA020000) and a reference count: several inodes may share
+//! one block. `destroyInode` checks the block first (inside the disk, the
+//! magic, a count of at least 1: otherwise `CORRUPT` and nothing is freed),
+//! and after it wrote the inode drops one reference: with a count above 1
+//! the count goes down and the block stays, with the last reference the
+//! block is freed (counts and bitmap as any block) and `i_blocks` loses its 8
+//! sectors; `i_file_acl` of the freed inode is cleared. The writer never reads or
+//! creates attributes; `writeInode` keeps `i_file_acl` as it is.
 //!
 //! ## Block Map
 //!
@@ -173,6 +184,13 @@ namespace Ext2::Writer {
 
   /// 512-byte sectors in a block: `i_blocks` of one block.
   const SECTORS_PER_BLOCK: u64 = 8;
+
+  /// An extended attribute block starts with `h_magic` and `h_refcount`
+  /// (the number of inodes that name the block in `i_file_acl`); `i_file_acl`
+  /// is at byte 104 of the inode.
+  const ATTRIBUTE_MAGIC: u64 = 0xEA020000;
+  const ATTRIBUTE_REFERENCES: u64 = 4;
+  const INODE_FILE_ACL: u64 = 104;
 
   /// Marks the mount in use: writes the state "not valid" and counts the
   /// mount, then writes the superblock to the disk before anything else
@@ -444,6 +462,7 @@ namespace Ext2::Writer {
     (*inode).changeTime = now;
     (*inode).modifyTime = now;
     (*inode).deleteTime = 0;
+    (*inode).fileAcl = 0;
 
     let mut slot: u64 = 0;
 
@@ -516,9 +535,22 @@ namespace Ext2::Writer {
   /// Ends inode `*inode`: truncates it to 0, sets its link count to 0 and
   /// `i_dtime` to `now`, or to `s_inodes_count` when `now` is below it (no
   /// clock): e2fsck reads a smaller `i_dtime` as the next link of the orphan
-  /// list. Writes the inode and frees its bit (`directory` for a
-  /// directory). A failure leaves the inode allocated.
+  /// list. Writes the inode, releases its extended attribute block when it
+  /// has one (`releaseAttributes`) and frees its bit (`directory` for a
+  /// directory). An attribute block that is not one (`CORRUPT`) is found
+  /// before anything is freed and leaves the inode as it was; any other
+  /// failure leaves the inode allocated.
   function destroyInode(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64): u64 {
+    let attributes: u64 = (*inode).fileAcl;
+
+    if (attributes != 0) {
+      let checked: u64 = checkAttributes(fs, attributes);
+
+      if (checked != OK) {
+        return checked;
+      }
+    }
+
     let truncated: u64 = truncate(fs, inode, 0);
 
     if (truncated != OK) {
@@ -528,13 +560,102 @@ namespace Ext2::Writer {
     (*inode).linksCount = 0;
     (*inode).deleteTime = (*fs).inodesCount > now ? (*fs).inodesCount : now;
 
+    if (attributes != 0) {
+      (*inode).sectors = (*inode).sectors > SECTORS_PER_BLOCK ? (*inode).sectors - SECTORS_PER_BLOCK : 0;
+    }
+
     let written: u64 = writeInode(fs, inode as *Ext2::Inode, false);
 
     if (written != OK) {
       return written;
     }
 
+    if (attributes != 0) {
+      let released: u64 = releaseAttributes(fs, inode);
+
+      if (released != OK) {
+        return released;
+      }
+    }
+
     return freeInode(fs, (*inode).number, directory);
+  }
+
+  /// `OK` when `block` is an extended attribute block that can be released:
+  /// inside the disk, magic `ATTRIBUTE_MAGIC` and a reference count of at
+  /// least 1. `CORRUPT` otherwise, `IO`.
+  function checkAttributes(fs: *Ext2::FileSystem, block: u64): u64 {
+    if (block == 0 || block >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let valid: boolean = read32(bytes, 0) == ATTRIBUTE_MAGIC && read32(bytes, ATTRIBUTE_REFERENCES) != 0;
+
+    Dev::Blocks::release(entry);
+
+    return valid ? OK : CORRUPT;
+  }
+
+  /// Drops the reference of `*inode` to its extended attribute block: with
+  /// other references left (`h_refcount` above 1, files that share the
+  /// block) the count goes down by one and the block stays; the last
+  /// reference frees the block. `i_file_acl` of the inode on the disk is
+  /// cleared. The block was checked by `checkAttributes`.
+  function releaseAttributes(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode): u64 {
+    let block: u64 = (*inode).fileAcl;
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let references: u64 = read32(bytes, ATTRIBUTE_REFERENCES);
+
+    if (references > 1) {
+      write32(bytes, ATTRIBUTE_REFERENCES, references - 1);
+      Dev::Blocks::markDirty(entry);
+    }
+
+    Dev::Blocks::release(entry);
+
+    if (references <= 1) {
+      let freed: u64 = freeBlock(fs, block);
+
+      if (freed != OK) {
+        return freed;
+      }
+    }
+
+    let mut inodeBlock: u64 = 0;
+    let mut offset: u64 = 0;
+    let located: u64 = locate(fs, (*inode).number, &mut inodeBlock as *mut u64, &mut offset as *mut u64);
+
+    if (located != OK) {
+      return located;
+    }
+
+    let table: u64 = load(fs, inodeBlock, &mut entry as *mut u64);
+
+    if (table != OK) {
+      return table;
+    }
+
+    write32(Dev::Blocks::data(entry) + offset, INODE_FILE_ACL, 0);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+    (*inode).fileAcl = 0;
+
+    return OK;
   }
 
   /// Puts the disk block of file block `fileBlock` of `*inode` in `*block`,

@@ -127,6 +127,11 @@ namespace Ext2 {
     public modifyTime: u64;
     public deleteTime: u64;
 
+    /// `i_file_acl`: the block of the inode's extended attributes, 0 when it
+    /// has none. The reader never looks at it; `Ext2::Writer::destroyInode`
+    /// releases the block.
+    public fileAcl: u64;
+
     /// `i_block`: 12 direct, single, double and triple indirect.
     public blocks: u32[15];
   }
@@ -530,6 +535,7 @@ namespace Ext2::Reader {
     (*inode).changeTime = read32(bytes, 12);
     (*inode).modifyTime = read32(bytes, 16);
     (*inode).deleteTime = read32(bytes, 20);
+    (*inode).fileAcl = read32(bytes, 104);
 
     let mut slot: u64 = 0;
 
