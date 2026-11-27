@@ -350,6 +350,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^writer: self-test skipped, no data disk' $(SERIAL_LOG) \
 			&& grep -q '^vfs: no data disk, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
+			&& grep -q '^virtio: remote wake self-test skipped, no scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG); \
 	else \
 		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
@@ -358,6 +359,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: block interrupt self-test ok, [0-9]* interrupts for 16 requests, [0-9]* woke a parked waiter, [0-9]* extra reads' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block polling self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG) \
+			&& grep -q '^virtio: remote wake self-test \(ok, [0-9]* waiters parked on another processor woke\|skipped, one processor\)' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
 			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test ok, 9 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \

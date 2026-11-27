@@ -70,7 +70,8 @@
 //!   ├─ Tests::Eviction .................... disk pages evicted from the cache fs/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
-//!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/
+//!   ├─ Tests::Smp::run, Tests::VirtioBlock::runRemote, Tests::Threads::run
+//!   │  .................................... IPIs, lock stress, a disk wake on another processor, process threads tests/
 //!   ├─ Tests::OpenFiles::run .............. open file borrows             tests/
 //!   ├─ Tests::User::run ................... ring 3 smoke tests            tests/     doc 14
 //!   ├─ Tests::CpuLocal::run ............... GS bases balanced             tests/     doc 18
@@ -258,6 +259,7 @@ function kmain(): void {
   // runs threads from the shared run queue.
   Smp::releaseProcessors();
   Tests::Smp::run();
+  Tests::VirtioBlock::runRemote();
   Tests::Threads::run();
   Tests::OpenFiles::run();
   Tests::Shootdown::run();

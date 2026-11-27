@@ -63,6 +63,25 @@
 //!   virtio: block polling self-test ok
 //! ```
 //!
+//! ## Remote Wake
+//!
+//! The interrupt is routed to CPU 0, and a waiter may be parked on any
+//! processor (`runRemote`, once the other processors joined). Parking puts a
+//! thread nowhere: `Sched::Scheduler::wake` queues it on the one run queue
+//! and sends the reschedule IPI to an idle processor, so it runs at once on
+//! whichever is idle, not at that processor's next tick. The test keeps CPU 0
+//! busy with the boot thread, so a worker thread runs on another
+//! processor, and has the worker read one sector 32 times. For each read that
+//! parked the worker there, it takes the time stamp counter at the interrupt
+//! (`Virtio::Block::lastInterrupt`, taken on CPU 0) and when the read
+//! returned. At least half of the reads must have parked, and the median
+//! latency must be under a tenth of a tick, the worst under half a tick: a
+//! wake that waited for the next tick would take a uniform 0 to 1 tick.
+//!
+//! ```text
+//!   virtio: remote wake self-test ok, N waiters parked on another processor woke after a median of M cycles, worst W, a tick is T
+//! ```
+//!
 //! ## Broken Disk
 //!
 //! The test holds the disk's mutex, starts a thread that reads a sector and
@@ -79,6 +98,7 @@ import Boot from "@boot";
 import Drivers from "@drivers";
 import Mm from "@mm";
 import Sched from "@sched";
+import Smp from "@smp";
 import Time from "@time";
 import Virtio from "@virtio";
 
@@ -90,6 +110,16 @@ record VirtioBlockTestState {
 
   /// The frame `scratchFrame` keeps; never freed.
   static mut frame: u64 = 0;
+
+  /// `checkRemoteWake`: the wake latencies in time stamp counts, the number
+  /// of requests that count (`remote`), the failed ones, and 1 once the
+  /// worker is done.
+  static mut latencies: u64[32];
+  static mut remote: u64 = 0;
+  static mut started: u64 = 0;
+  static mut parkedReads: u64 = 0;
+  static mut failed: u64 = 0;
+  static mut finished: u64 = 0;
 }
 
 namespace Tests::VirtioBlock {
@@ -269,6 +299,175 @@ namespace Tests::VirtioBlock {
 
     if (!Virtio::Block::isReady(disk)) {
       @panic("virtio self-test: the disk stayed unusable after the timeout hook");
+    }
+  }
+
+  /// Reads per run of `runRemote`.
+  const REMOTE_SAMPLES: u64 = 32;
+
+  /// How long `runRemote` waits for its worker, in ticks.
+  const REMOTE_TIMEOUT_TICKS: u64 = 500;
+
+  /// The wake of a waiter parked on another processor than the one that
+  /// takes the disk's interrupt: see "Remote Wake" in the module header.
+  /// Runs on the boot thread with the other processors in the scheduler.
+  function runRemote(): void {
+    let disk: u64 = findScratch();
+
+    if (disk == Virtio::Block::count()) {
+      Drivers::Console::writeLine("virtio: remote wake self-test skipped, no scratch disk");
+      return;
+    }
+
+    if (Smp::processorCount() < 2) {
+      Drivers::Console::writeLine("virtio: remote wake self-test skipped, one processor");
+      return;
+    }
+
+    let saved: u64 = Arch::Cpu::saveAndDisableInterrupts();
+
+    Arch::Cpu::enableInterrupts();
+
+    // The interrupt is taken on CPU 0 and the boot thread, like any thread,
+    // runs where the run queue sent it: sleep until it is back on CPU 0.
+    let mut tries: u64 = 0;
+
+    while (Arch::CpuLocal::index() != 0) {
+      if (tries == REMOTE_TIMEOUT_TICKS) {
+        @panic("virtio self-test: the boot thread did not come back to CPU 0");
+      }
+
+      Sched::Scheduler::sleep(1);
+      tries += 1;
+    }
+
+    VirtioBlockTestState::disk = disk;
+    VirtioBlockTestState::buffer = scratchFrame();
+    VirtioBlockTestState::remote = 0;
+    VirtioBlockTestState::started = 0;
+    VirtioBlockTestState::parkedReads = 0;
+    VirtioBlockTestState::failed = 0;
+    VirtioBlockTestState::finished = 0;
+
+    let worker: u64 = Sched::Scheduler::spawn(Arch::ContextAsm::ignis_function_address(remoteWorker), 0);
+
+    if (worker == Sched::Thread::NO_THREAD) {
+      @panic("virtio self-test: no thread for the remote wake test");
+    }
+
+    // The boot thread keeps this processor busy, so the worker runs on
+    // another one.
+    let deadline: u64 = Time::Timer::cycleDeadline(REMOTE_TIMEOUT_TICKS);
+
+    while (@readVolatile<u64>(&mut VirtioBlockTestState::finished as *mut u64) == 0) {
+      if (Time::Timer::cycleDeadlinePassed(deadline)) {
+        @panic("virtio self-test: the remote wake worker did not finish");
+      }
+
+      Arch::Cpu::pause();
+    }
+
+    Sched::Scheduler::join(worker);
+    Arch::Cpu::restoreInterrupts(saved);
+
+    if (VirtioBlockTestState::failed != 0) {
+      @panic("virtio self-test: a read of the remote wake test failed");
+    }
+
+    let count: u64 = VirtioBlockTestState::remote;
+
+    if (count < REMOTE_SAMPLES / 2) {
+      Drivers::Console::write("virtio self-test: remote waiters ");
+      Drivers::Console::writeDecimal(count);
+      Drivers::Console::write(", reads started off CPU 0 ");
+      Drivers::Console::writeDecimal(VirtioBlockTestState::started);
+      Drivers::Console::write(", reads that parked ");
+      Drivers::Console::writeDecimal(VirtioBlockTestState::parkedReads);
+      Drivers::Console::writeLine("");
+      @panic("virtio self-test: fewer than half of the reads parked a waiter on another processor");
+    }
+
+    sortLatencies(count);
+
+    let median: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count / 2);
+    let worst: u64 = *(&mut VirtioBlockTestState::latencies as *mut u64 + count - 1);
+    let tick: u64 = Time::Timer::cyclesPerTick();
+
+    if (median >= tick / 10 || worst >= tick / 2) {
+      Drivers::Console::write("virtio self-test: remote wake median ");
+      Drivers::Console::writeDecimal(median);
+      Drivers::Console::write(", worst ");
+      Drivers::Console::writeDecimal(worst);
+      Drivers::Console::write(", a tick ");
+      Drivers::Console::writeDecimal(tick);
+      Drivers::Console::writeLine("");
+      @panic("virtio self-test: a waiter parked on another processor did not wake at once, it waited for a tick");
+    }
+
+    Drivers::Console::write("virtio: remote wake self-test ok, ");
+    Drivers::Console::writeDecimal(count);
+    Drivers::Console::write(" waiters parked on another processor woke after a median of ");
+    Drivers::Console::writeDecimal(median);
+    Drivers::Console::write(" cycles, worst ");
+    Drivers::Console::writeDecimal(worst);
+    Drivers::Console::write(", a tick is ");
+    Drivers::Console::writeDecimal(tick);
+    Drivers::Console::writeLine("");
+  }
+
+  /// Reads sector 0 `REMOTE_SAMPLES` times. A read that started on a
+  /// processor other than 0 and found its waiter parked when CPU 0 took the
+  /// interrupt records the time stamp counts from the interrupt to the
+  /// return of the read.
+  function remoteWorker(argument: u64): void {
+    let disk: u64 = VirtioBlockTestState::disk;
+    let mut index: u64 = 0;
+
+    while (index < REMOTE_SAMPLES) {
+      let cpu: u64 = Arch::CpuLocal::index();
+      let parkedBefore: u64 = Virtio::Block::parkedWakeCount(disk);
+      let status: u64 = Virtio::Block::read(disk, 0, 1, VirtioBlockTestState::buffer);
+      let returned: u64 = Arch::Cpu::readTimestamp();
+      let mut taken: u64 = 0;
+      let stamp: u64 = Virtio::Block::lastInterrupt(disk, &mut taken as *mut u64);
+
+      if (cpu != 0) {
+        VirtioBlockTestState::started += 1;
+      }
+
+      if (Virtio::Block::parkedWakeCount(disk) > parkedBefore) {
+        VirtioBlockTestState::parkedReads += 1;
+      }
+
+      if (status != Virtio::Block::OK) {
+        VirtioBlockTestState::failed += 1;
+      } else if (cpu != 0 && taken == 0 && Virtio::Block::parkedWakeCount(disk) > parkedBefore && returned > stamp) {
+        *(&mut VirtioBlockTestState::latencies as *mut u64 + VirtioBlockTestState::remote) = returned - stamp;
+        VirtioBlockTestState::remote += 1;
+      }
+
+      index += 1;
+    }
+
+    @writeVolatile<u64>(&mut VirtioBlockTestState::finished as *mut u64, 1);
+  }
+
+  /// Sorts the first `count` latencies, ascending.
+  function sortLatencies(count: u64): void {
+    let base: *mut u64 = &mut VirtioBlockTestState::latencies as *mut u64;
+    let mut outer: u64 = 1;
+
+    while (outer < count) {
+      let value: u64 = *(base + outer);
+      let mut inner: u64 = outer;
+
+      while (inner > 0 && *(base + inner - 1) > value) {
+        *(base + inner) = *(base + inner - 1);
+        inner -= 1;
+      }
+
+      *(base + inner) = value;
+      outer += 1;
     }
   }
 

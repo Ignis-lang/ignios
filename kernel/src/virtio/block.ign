@@ -75,6 +75,20 @@
 //!                                                  unlockIrq(completion)
 //! ```
 //!
+//! The waiter may last have run on any processor and the interrupt is
+//! taken on CPU 0: that does not matter, because a parked thread belongs to
+//! no processor. `Sched::Scheduler::wake` puts it on the one run queue and
+//! sends the reschedule IPI to an idle processor, which switches to it on
+//! the spot (measured by `Tests::VirtioBlock::runRemote`: a median of a few
+//! thousand cycles with the waiter on another processor, where a wake that
+//! waited for the next tick would take one tick, 27 million). When every
+//! processor runs a thread, the waiter is ready but queued behind the
+//! slices of the others (`TIME_SLICE_TICKS`), as any woken thread is. The
+//! tick deadline below is therefore only about a request that never
+//! completes: its `TIMEOUT` arrives `TIMEOUT_TICKS` plus at most one or two
+//! ticks after the submit, since `wakeSleepers` on every processor's tick
+//! ends the park at tick `wakeTick + 1`, which is past the cycle deadline.
+//!
 //! The kernel wait queues have no deadline, so the waiter parks with
 //! `Sched::Scheduler::parkUntil` and the handler wakes it by id: a wake that
 //! lands between the unlock and the park leaves a token and the park returns
@@ -151,6 +165,12 @@ record VirtioBlockState {
 
   /// Interrupts that found the waiter parked.
   static mut parkedWakes: u64[4];
+
+  /// The time stamp counter at the start of the last queue interrupt's
+  /// handling, and the processor that took it, for a self-test of how
+  /// long a wake takes.
+  static mut interruptStamps: u64[4];
+  static mut interruptCpus: u64[4];
 
   /// 1 once `startDisk` routed the disk's interrupt; 0 for a polling disk.
   static mut routed: u8[4];
@@ -473,9 +493,12 @@ namespace Virtio::Block {
   /// Counts a queue interrupt of `disk` and wakes its waiter.
   function completed(disk: u64): void {
     let completion: *mut Arch::SpinLock = completionOf(disk);
+    let stamp: u64 = Arch::Cpu::readTimestamp();
 
     Arch::Spin::lockIrq(completion);
     VirtioBlockState::interrupts[disk] += 1;
+    VirtioBlockState::interruptStamps[disk] = stamp;
+    VirtioBlockState::interruptCpus[disk] = Arch::CpuLocal::index();
 
     let waiter: u64 = VirtioBlockState::waiterIds[disk];
 
@@ -573,6 +596,22 @@ namespace Virtio::Block {
     return count;
   }
 
+  /// The time stamp counter when the last queue interrupt of `disk` was
+  /// entered, and the processor that took it (0 and 0 before the first).
+  /// The wake of the waiter follows it by the cost of `Sched::Scheduler::wake`
+  /// and, for a waiter that is parked on another processor, of the
+  /// reschedule IPI.
+  function lastInterrupt(disk: u64, cpu: *mut u64): u64 {
+    let completion: *mut Arch::SpinLock = completionOf(disk);
+
+    Arch::Spin::lockIrq(completion);
+    let stamp: u64 = VirtioBlockState::interruptStamps[disk];
+    *cpu = VirtioBlockState::interruptCpus[disk];
+    Arch::Spin::unlockIrq(completion);
+
+    return stamp;
+  }
+
   /// Routes the Interrupt Line of `disk` to `VECTOR`, level-triggered and
   /// active low, on this processor, or leaves the disk polling (D5).
   function routeInterrupt(disk: u64): void {
@@ -614,6 +653,8 @@ namespace Virtio::Block {
     VirtioBlockState::waiterIds[disk] = Sched::Thread::NO_THREAD;
     VirtioBlockState::interrupts[disk] = 0;
     VirtioBlockState::parkedWakes[disk] = 0;
+    VirtioBlockState::interruptStamps[disk] = 0;
+    VirtioBlockState::interruptCpus[disk] = 0;
     VirtioBlockState::broken[disk] = 0;
     VirtioBlockState::routed[disk] = 0;
     VirtioBlockState::polling[disk] = 0;
