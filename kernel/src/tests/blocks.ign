@@ -446,8 +446,20 @@ namespace Tests::Blocks {
     // The blocks the failed write-back left dirty reached the disk.
     checkOnDisk(scratch);
 
-    // Nothing is dirty any more.
-    if (Dev::Blocks::sync(scratch) != Dev::Blocks::OK || Dev::Blocks::writeCount() != writes + Dev::Blocks::CAPACITY) {
+    // Nothing is dirty any more, so `sync` writes no block. It does send the
+    // FLUSH the write-back owes: a request that can fail by itself (a host
+    // that takes more than the driver's timeout to flush), which is not a
+    // double write.
+    let flushed: u64 = Dev::Blocks::sync(scratch);
+
+    if (flushed != Dev::Blocks::OK) {
+      Drivers::Console::write("blocks self-test: the sync after the write-back gave ");
+      Drivers::Console::writeDecimal(flushed);
+      Drivers::Console::writeLine("");
+      @panic("blocks self-test: the FLUSH of the sync after the write-back failed");
+    }
+
+    if (Dev::Blocks::writeCount() != writes + Dev::Blocks::CAPACITY) {
       @panic("blocks self-test: a block was written twice");
     }
 
