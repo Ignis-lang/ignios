@@ -102,6 +102,7 @@
 //!   writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left
 //!   writer: self-test skipped, no data disk
 //!   writer: self-test skipped, the data disk is not the seeded image
+//!   writer: self-test skipped, the data disk mounts read-only
 //! ```
 
 import Arch from "@arch";
@@ -198,6 +199,19 @@ namespace Tests::Writer {
     }
 
     Arch::Cpu::enableInterrupts();
+
+    // An image the reader mounts read-only (a journal, `make journaltest`)
+    // must not be written: the writer has nothing to test there.
+    let mounted: *mut Ext2::FileSystem = &mut WriterTestState::fs as *mut Ext2::FileSystem;
+    let status: u64 = Ext2::Reader::mount(disk, mounted);
+
+    Dev::Blocks::forget(disk);
+
+    if (status == Ext2::Reader::OK && (*mounted).readOnly) {
+      Arch::Cpu::disableInterrupts();
+      Drivers::Console::writeLine("writer: self-test skipped, the data disk mounts read-only");
+      return;
+    }
 
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
     let cachedBefore: u64 = Dev::Blocks::cachedCount();

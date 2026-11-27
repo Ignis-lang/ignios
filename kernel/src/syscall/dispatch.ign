@@ -62,6 +62,7 @@ import _ from "./linux/memory";
 import _ from "./linux/nanosleep";
 import _ from "./linux/pipe";
 import _ from "./linux/reboot";
+import _ from "./linux/sync";
 import _ from "./linux/table";
 import _ from "./linux/thread";
 import _ from "./native/calls";
@@ -159,6 +160,12 @@ namespace Syscall {
     } else if (operation == Operation::PIPE) {
       // `pipe` has no flags argument; `pipe2` does.
       (*frame).rax = Linux::pipe2(first, (*frame).rax == Linux::NUMBER_PIPE ? 0 : second);
+    } else if (operation == Operation::SYNC) {
+      (*frame).rax = Linux::sync();
+    } else if (operation == Operation::FILE_SYNC) {
+      (*frame).rax = Linux::fileSync(first);
+    } else if (operation == Operation::TRUNCATE) {
+      (*frame).rax = Linux::truncateFile(first, second);
     } else if (operation == Operation::DUPLICATE) {
       (*frame).rax = Linux::dup(first);
     } else if (operation == Operation::DUPLICATE_TO) {

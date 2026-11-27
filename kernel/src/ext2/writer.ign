@@ -120,6 +120,16 @@ import Lib from "@lib";
 import Mm from "@mm";
 import Virtio from "@virtio";
 
+/// What the writer remembers between calls.
+record WriterState {
+  /// Per disk: 1 when `writeData` wrote a block that no FLUSH has covered.
+  static mut dataUnflushed: u8[4];
+
+  /// The FLUSH requests `sync` itself sent, for a self-test: the ones
+  /// `Dev::Blocks::sync` sends for the blocks it wrote are not counted.
+  static mut flushes: u64 = 0;
+}
+
 namespace Ext2::Writer {
   /// Results shared with `Ext2::Reader`.
   const OK: u64 = Ext2::Reader::OK;
@@ -197,12 +207,49 @@ namespace Ext2::Writer {
     return sync(fs);
   }
 
-  /// Writes every dirty block of the disk in ascending order and flushes.
-  /// The superblock state stays as it is. `IO` when a write fails.
+  /// Writes every dirty block of the disk in ascending order and flushes,
+  /// also when the only writes since the last flush were file data
+  /// (`writeData`). The superblock state stays as it is. `IO` when a write
+  /// or the flush fails; what was not written stays dirty or unflushed.
   function sync(fs: *Ext2::FileSystem): u64 {
     if (Dev::Blocks::sync((*fs).disk) != Dev::Blocks::OK) {
       return IO;
     }
+
+    if (WriterState::dataUnflushed[(*fs).disk] != 0 && Virtio::Block::hasFlush((*fs).disk)) {
+      if (Virtio::Block::flush((*fs).disk) != Virtio::Block::OK) {
+        return IO;
+      }
+
+      WriterState::flushes += 1;
+    }
+
+    WriterState::dataUnflushed[(*fs).disk] = 0;
+
+    return OK;
+  }
+
+  /// The FLUSH requests `sync` sent for file data that no metadata write
+  /// followed (see `WriterState::flushes`).
+  function flushCount(): u64 {
+    return WriterState::flushes;
+  }
+
+  /// Writes the 4 KiB frame at physical `frame` to disk block `block`
+  /// straight, as `Ext2::Reader::readFileBlock` reads one: file data does not
+  /// go through `Dev::Blocks`. The next `sync` flushes it. `IO` when the
+  /// write fails.
+  function writeData(fs: *Ext2::FileSystem, block: u64, frame: u64): u64 {
+    if (block == 0 || block >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    if (Virtio::Block::write((*fs).disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK,
+      frame) != Virtio::Block::OK) {
+      return IO;
+    }
+
+    WriterState::dataUnflushed[(*fs).disk] = 1;
 
     return OK;
   }
@@ -741,9 +788,7 @@ namespace Ext2::Writer {
 
       Lib::Mem::fill(Boot::Hhdm::toVirtual(frame) + valid, 0, Ext2::Reader::BLOCK_SIZE - valid);
 
-      if (Virtio::Block::write((*fs).disk, sector, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
-        result = IO;
-      }
+      result = writeData(fs, block, frame);
     }
 
     Mm::Pmm::freeFrame(frame);

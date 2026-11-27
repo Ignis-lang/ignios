@@ -87,7 +87,14 @@
 //! reading only: `WRITE` or `TRUNCATE` on it, and `CREATE` of a new name in
 //! a disk directory, is `READ_ONLY` (Linux `EROFS`). As on Linux, `CREATE`
 //! of an existing name is answered first: `EXCLUSIVE` gives `EXISTS`, and
-//! without it the file opens when nothing else asks for writing.
+//! without it the file opens when nothing else asks for writing. On a
+//! read-write disk these work as they do on the in-memory tree: `CREATE`
+//! makes the file on the disk, `TRUNCATE` cuts it there.
+//!
+//! `write` returns `OK` with fewer bytes than asked when it fails halfway
+//! (a full disk), as Linux does; the next one fails. `sync` and `syncAll`
+//! write a file's, or every, dirty page and block to the disk, and
+//! `truncate` is the `ftruncate` of a descriptor.
 //!
 //! ## Status codes
 //!
@@ -733,11 +740,74 @@ namespace Fs::Files {
       (*file).offset = (*(*file).node).size;
     }
 
-    let status: u64 = Fs::Vfs::write((*file).node, (*file).offset, source, count);
+    let mut written: u64 = 0;
+    let status: u64 = Fs::Vfs::writeAt((*file).node, (*file).offset, source, count, &mut written as *mut u64);
 
-    if (status == Fs::Vfs::OK) {
-      (*file).offset += count;
-      *done = count;
+    (*file).offset += written;
+    *done = written;
+
+    Fs::Vfs::unlock();
+
+    // A write that failed halfway (a full disk) is a short write, as on
+    // Linux: the next one fails.
+    return status != Fs::Vfs::OK && written > 0 ? Fs::Vfs::OK : status;
+  }
+
+  /// Makes the data and metadata of the node `descriptor` of `table` open on
+  /// durable (`Fs::Vfs::syncNode`): `OK` for an in-memory node, a directory
+  /// of one included. Returns `BAD_DESCRIPTOR`, `INVALID` for the console or
+  /// a pipe end, and `IO` when the disk did not take everything: what it
+  /// did not take stays dirty.
+  function sync(table: u64, descriptor: u64): u64 {
+    Fs::Vfs::lock();
+
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
+    let mut status: u64 = BAD_DESCRIPTOR;
+
+    if (file != null) {
+      status = (*file).kind == NODE ? Fs::Vfs::syncNode((*file).node) : Fs::Vfs::INVALID;
+    }
+
+    Fs::Vfs::unlock();
+
+    return status;
+  }
+
+  /// `Fs::Vfs::syncAll` under the VFS lock: every dirty page and block of the
+  /// mounted disk, then a FLUSH. `OK` without a read-write mount; `IO` when
+  /// the disk did not take everything.
+  function syncAll(): u64 {
+    Fs::Vfs::lock();
+
+    let status: u64 = Fs::Vfs::syncAll();
+
+    Fs::Vfs::unlock();
+
+    return status;
+  }
+
+  /// Cuts or extends the file open as `descriptor` of `table` to `length`
+  /// bytes (`Fs::Vfs::truncate`), as `ftruncate` does. Returns
+  /// `BAD_DESCRIPTOR`, `IS_DIRECTORY` for a directory, `INVALID` for
+  /// anything that is not a regular file, for a descriptor not open for
+  /// writing and for a `length` of 2^63 or more, and the `Fs::Vfs::truncate`
+  /// codes.
+  function truncate(table: u64, descriptor: u64, length: u64): u64 {
+    Fs::Vfs::lock();
+
+    let file: *mut Fs::OpenFile = getLocked(table, descriptor);
+    let mut status: u64 = BAD_DESCRIPTOR;
+
+    if (file != null) {
+      if ((*file).kind != NODE) {
+        status = Fs::Vfs::INVALID;
+      } else if ((*(*file).node).kind == Fs::Vfs::DIRECTORY) {
+        status = Fs::Vfs::IS_DIRECTORY;
+      } else if ((*(*file).node).kind != Fs::Vfs::FILE || ((*file).flags & WRITE) == 0 || (length as i64) < 0) {
+        status = Fs::Vfs::INVALID;
+      } else {
+        status = Fs::Vfs::truncate((*file).node, length);
+      }
     }
 
     Fs::Vfs::unlock();

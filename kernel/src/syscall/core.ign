@@ -37,6 +37,7 @@
 //! has no signal handlers) once the borrow is given back; the call does
 //! not return.
 
+import Drivers from "@drivers";
 import Fs from "@fs";
 import Mm from "@mm";
 import Proc from "@proc";
@@ -243,11 +244,40 @@ namespace Syscall::Core {
       }
 
       moved += written;
+
+      // A short write to a file (a full disk) ends the call; the next one
+      // fails. A pipe keeps its own rule.
+      if (written < piece && !isPipe(file)) {
+        break;
+      }
     }
 
     *done = moved;
 
     return Fs::Vfs::OK;
+  }
+
+  /// The sync before a reboot or shutdown, run in the system call while the
+  /// scheduler and interrupts still work: every dirty page and block of the
+  /// disk, then the superblock marked clean (`Fs::Vfs::syncAndMarkValid`).
+  /// The VFS lock stays held, so nothing changes the disk after it, until
+  /// `resumeAfterPower`; `Power::reset` never returns and the lock dies
+  /// with the machine. A sync that fails is reported on the console and
+  /// the machine goes down all the same, as Linux's `reboot` does: the
+  /// next boot finds the file system not marked clean.
+  function syncForPower(): void {
+    Fs::Vfs::lock();
+
+    if (Fs::Vfs::syncAndMarkValid() != Fs::Vfs::OK) {
+      Drivers::Console::writeLine("vfs: the disk could not be synced before the power action");
+    }
+  }
+
+  /// Ends `syncForPower` when the machine stays up (a power-off that is not
+  /// supported): the disk is marked in use again and the VFS lock released.
+  function resumeAfterPower(): void {
+    Fs::Vfs::resumeDisk();
+    Fs::Vfs::unlock();
   }
 
   /// Maps `length` bytes with the `Proc::Memory` `protection` into the
@@ -330,6 +360,12 @@ namespace Syscall::Core {
 
       if (shared && (protection & Proc::Memory::WRITE) != 0 && Fs::Vfs::isReadOnly((*file).node)) {
         return Fs::Vfs::READ_ONLY;
+      }
+
+      // A page of a disk file that a shared mapping writes would have to be
+      // marked dirty on the store, which no fault tells the kernel: refused.
+      if (shared && (protection & Proc::Memory::WRITE) != 0 && (*(*file).node).backing == Fs::Vfs::EXT2) {
+        return NO_DEVICE;
       }
 
       node = (*file).node;

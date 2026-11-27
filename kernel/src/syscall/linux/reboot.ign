@@ -12,8 +12,10 @@
 //! | `magic2` | `672274793`, `85072278`, `369367448` or `537993216` (Linus Torvalds's and his daughters' birthdays) | `-EINVAL` |
 //! | `cmd`    | `RESTART` `0x01234567`, `POWER_OFF` `0x4321FEDC`           | `-EINVAL` |
 //!
-//! Neither command returns on success. A machine that cannot power off
-//! returns `-ENOSYS`. Linux also requires `CAP_SYS_BOOT`; IgniOS has no
+//! Neither command returns on success. Both first write every change of the
+//! disk to it and mark it clean (`Syscall::Core::syncForPower`), as Linux
+//! syncs before it restarts. A machine that cannot power off returns
+//! `-ENOSYS`. Linux also requires `CAP_SYS_BOOT`; IgniOS has no
 //! users, so any process may call it.
 
 import Power from "@power";
@@ -39,6 +41,7 @@ namespace Syscall::Linux {
     }
 
     if ((command & 0xFFFFFFFF) == REBOOT_RESTART) {
+      Syscall::Core::syncForPower();
       Power::reset();
     }
 
@@ -46,7 +49,9 @@ namespace Syscall::Linux {
       return Linux::failure(Linux::EINVAL);
     }
 
+    Syscall::Core::syncForPower();
     Power::powerOff();
+    Syscall::Core::resumeAfterPower();
 
     return Linux::failure(Linux::ENOSYS);
   }

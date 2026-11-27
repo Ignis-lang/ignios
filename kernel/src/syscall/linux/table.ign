@@ -18,6 +18,10 @@
 //! | 39       | `getpid`      | `Operation::GET_PID` | the process id                  |
 //! | 56       | `clone`       | `Operation::CLONE`   | threads only (`linux/thread.ign`) |
 //! | 60       | `exit`        | `Operation::EXIT_THREAD` | ends the calling thread, status & 0xFF; the process when it is the last |
+//! | 74       | `fsync`       | `Operation::FILE_SYNC` | the file's dirty pages, then the disk's metadata and a FLUSH (`linux/sync.ign`) |
+//! | 75       | `fdatasync`   | `Operation::FILE_SYNC` | the same as `fsync` |
+//! | 77       | `ftruncate`   | `Operation::TRUNCATE` | cuts or extends the file open for writing |
+//! | 162      | `sync`        | `Operation::SYNC`    | every dirty page and block of the disk |
 //! | 158      | `arch_prctl`  | `Operation::ARCH_CONTROL` | `ARCH_SET_FS`, `ARCH_GET_FS`  |
 //! | 186      | `gettid`      | `Operation::GET_TID` | the thread id                   |
 //! | 202      | `futex`       | `Operation::FUTEX`   | WAIT and WAKE (`linux/futex.ign`) |
@@ -100,6 +104,18 @@ namespace Syscall::Linux {
   /// `kill`, number 62.
   const NUMBER_KILL: u64 = 62;
 
+  /// `fsync`, number 74.
+  const NUMBER_FSYNC: u64 = 74;
+
+  /// `fdatasync`, number 75.
+  const NUMBER_FDATASYNC: u64 = 75;
+
+  /// `ftruncate`, number 77.
+  const NUMBER_FTRUNCATE: u64 = 77;
+
+  /// `sync`, number 162.
+  const NUMBER_SYNC: u64 = 162;
+
   /// `getcwd`, number 79.
   const NUMBER_GETCWD: u64 = 79;
 
@@ -178,6 +194,10 @@ namespace Syscall::Linux {
     *(table + NUMBER_DUP) = Operation::DUPLICATE;
     *(table + NUMBER_DUP2) = Operation::DUPLICATE_TO;
     *(table + NUMBER_DUP3) = Operation::DUPLICATE_TO;
+    *(table + NUMBER_FSYNC) = Operation::FILE_SYNC;
+    *(table + NUMBER_FDATASYNC) = Operation::FILE_SYNC;
+    *(table + NUMBER_FTRUNCATE) = Operation::TRUNCATE;
+    *(table + NUMBER_SYNC) = Operation::SYNC;
   }
 
   /// The first byte of the table.

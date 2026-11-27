@@ -66,7 +66,7 @@
 //!   │  .................................... block cache over the disks    dev/
 //!   ├─ Tests::Ext2 ........................ ext2 reader on the data disk  ext2/
 //!   ├─ Tests::Writer ...................... ext2 writer: allocators, files ext2/
-//!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-only fs/
+//!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-write fs/
 //!   ├─ Drivers::Keyboard::initialize ...... 8042 enable, IRQ1 live        drivers/   doc 06
 //!   ├─ Smp::releaseProcessors ............. the others join the scheduler smp/       doc 27
 //!   ├─ Tests::Smp::run, Tests::Threads::run  IPIs, lock stress, process threads tests/

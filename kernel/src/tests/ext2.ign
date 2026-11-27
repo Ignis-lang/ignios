@@ -7,7 +7,8 @@
 //!
 //! The data disk is found by its serial `data` and only read. The test:
 //!
-//! - mounts it: read-write (no read-only reason), 4 KiB blocks;
+//! - mounts it: read-write (no read-only reason; read-only for a journal on
+//!   the image of `make journaltest`), 4 KiB blocks;
 //! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
 //!   `dir`, `big`, `huge` and `empty`, each once, with its file type;
 //! - reads `hello.txt` ("Hello from the disk.\n", size 21, zeros after) and
@@ -96,8 +97,13 @@ namespace Tests::Ext2 {
       @panic("ext2 self-test: the data disk did not mount");
     }
 
-    if ((*fs).readOnly || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
-      || (*fs).readOnlyReason != Ext2::Reader::REASON_NONE) {
+    // The seeded image mounts read-write; the image with a journal that
+    // `make journaltest` boots has the same files and mounts read-only, for
+    // that reason alone.
+    let journaled: boolean = (*fs).readOnlyReason == Ext2::Reader::REASON_JOURNAL;
+
+    if ((*fs).readOnly != journaled || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
+      || ((*fs).readOnlyReason != Ext2::Reader::REASON_NONE && !journaled)) {
       @panic("ext2 self-test: the mounted record is wrong");
     }
 

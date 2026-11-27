@@ -3,7 +3,8 @@
 # shell session through the QEMU monitor and checks that the serial log shows
 # what `cat`, `ls`, `touch`, `mkdir` and the shell's pipes and redirections
 # must print, their errors included, and that the ext2 disk mounted at
-# `/disk` lists and reads its seeded files and refuses every change.
+# `/disk` lists and reads its seeded files and takes a file created with a
+# redirection, a directory and a `sync`.
 #
 # Usage: scripts/shelltest.sh <serial-log> <timeout-seconds> -- <qemu command...>
 #
@@ -77,8 +78,19 @@ commands=(
   "ls /disk"
   "cat /disk/hello.txt"
   "cat /disk/dir/sub/note.txt"
-  "touch /disk/x"
-  "rm /disk/hello.txt"
+  "cat /etc/motd > /disk/note"
+  "ls /disk"
+  "cat /disk/note"
+  "cat /etc/motd >> /disk/note"
+  "cat /disk/note"
+  "mkdir /disk/made"
+  "touch /disk/made/a"
+  "ls /disk/made"
+  "rmdir /disk/made"
+  "rm /disk/made/a"
+  "rmdir /disk/made"
+  "sync"
+  "rm /disk/note"
   "ls /disk"
   "threadtest"
   "cat;hello from the keyboard;^D"
@@ -139,6 +151,7 @@ rmdir
 sh
 shutdown
 stress
+sync
 threadtest
 touch
 S0
@@ -220,6 +233,7 @@ rmdir
 sh
 shutdown
 stress
+sync
 threadtest
 touch
 S0
@@ -279,12 +293,44 @@ S0
 > cat /disk/dir/sub/note.txt
 A note two directories down\.
 S0
-> touch /disk/x
-touch: cannot touch '"'"'/disk/x'"'"': Read-only file system
+> cat /etc/motd > /disk/note
+S0
+> ls /disk
+lost\+found
+big
+dir
+empty
+hello\.txt
+huge
+note
+S0
+> cat /disk/note
+Welcome to IgniOS\.
+S0
+> cat /etc/motd >> /disk/note
+S0
+> cat /disk/note
+Welcome to IgniOS\.
+Welcome to IgniOS\.
+S0
+> mkdir /disk/made
+S0
+> touch /disk/made/a
+S0
+> ls /disk/made
+a
+S0
+> rmdir /disk/made
+rmdir: failed to remove '"'"'/disk/made'"'"': Directory not empty
 S1
-> rm /disk/hello.txt
-rm: cannot remove '"'"'/disk/hello.txt'"'"': Read-only file system
-S1
+> rm /disk/made/a
+S0
+> rmdir /disk/made
+S0
+> sync
+S0
+> rm /disk/note
+S0
 > ls /disk
 lost\+found
 big

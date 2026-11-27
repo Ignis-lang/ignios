@@ -53,7 +53,7 @@ IGNIS_OBJECT := $(BUILD)/ignis/user/obj/kernel.o
 # /bin/NAME. A Linux program is also linked with user/lib/linux/thread.S,
 # the `clone` trampoline of `std::thread`: every Linux program gets it, a
 # few dozen bytes, so that importing the module is all a program does.
-USER_PROGRAMS := hello fstest mmtest disktest nativetest stress threadtest sh cat ls touch mkdir rm rmdir pwd reboot shutdown
+USER_PROGRAMS := hello fstest mmtest disktest nativetest stress threadtest sh cat ls touch mkdir rm rmdir pwd reboot shutdown sync
 USER_ELFS := $(patsubst %,$(BUILD)/user/%.elf,$(USER_PROGRAMS))
 USER_LIB_SOURCES := $(shell find user/lib -name '*.ign' -o -name '*.toml' -o -name '*.S')
 USER_STARTS := $(BUILD)/user/start-linux.o $(BUILD)/user/start-native.o $(BUILD)/user/thread-linux.o
@@ -344,7 +344,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
 			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left' $(SERIAL_LOG) \
-			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG) \
+			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed' $(SERIAL_LOG); \
 	fi

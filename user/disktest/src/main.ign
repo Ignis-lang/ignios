@@ -1,14 +1,25 @@
 //!
 //! # disktest
 //!
-//! Ring 3 checks of the ext2 data disk mounted read-only at `/disk`.
+//! Ring 3 checks of the ext2 data disk mounted at `/disk`, read-write or
+//! read-only, through system calls only.
 //!
 //! ## Modes
 //!
-//! Without arguments the program runs every check below and exits with the
-//! number of the first one that failed, 0 when all passed. With the argument
-//! `absent` it only checks that `/disk` does not exist (a boot without the
-//! data disk mounts nothing) and exits 0, or 1 when it does exist.
+//! | Argument  | What it does                                                          |
+//! |-----------|-----------------------------------------------------------------------|
+//! | none      | every check below, then leaves the tree `/disk/dir/left` for the host gate; exits with the number of the first check that failed, 0 when all passed |
+//! | `quick`   | the same without the full-disk checks (200-219), which take most of the time; `Tests::User` runs it second, to check that a run leaks nothing |
+//! | `persist` | the two-boot check: the role comes from the disk. Without `/disk/dir/persist` it writes that tree, syncs and exits; with it, it checks every byte, removes it and syncs (checks 230-249) |
+//! | `absent`  | only checks that `/disk` does not exist (a boot without the data disk mounts nothing) and exits 0, or 1 when it does exist |
+//!
+//! The mount selects the suite, from what the program finds on the disk: the
+//! image `make journaltest` boots has a file `/disk/dir/read-only` (and a
+//! journal, so the kernel mounts it read-only) and gets the read-only suite,
+//! checks 10-85; any other image is mounted read-write and gets the
+//! read-write suite, which runs the reads (10-58), then 60-71 and 76-78 as far as they hold
+//! on a writable mount, then 100-249. A suite that finds the other mount's
+//! behaviour fails.
 //!
 //! ## The seeded image
 //!
@@ -26,9 +37,11 @@
 //! | 17    | `hello.txt`  | file, 21 bytes                         |
 //! | 18    | `huge`       | file, 5242880 bytes                    |
 //!
-//! Byte i of `big` and `huge` is (i * 7 + 3) & 255.
+//! Byte i of `big` and `huge` is (i * 7 + 3) & 255. The tests of the kernel
+//! leave `/disk/dir/kept` (the writer) and this program `/disk/dir/left`; the
+//! root of the disk has exactly the 8 names above before and after every run.
 //!
-//! ## Checks
+//! ## Checks on both mounts
 //!
 //! | Status | Check                                                                 |
 //! |--------|-----------------------------------------------------------------------|
@@ -40,12 +53,41 @@
 //! | 50-52  | a `PROT_READ` `MAP_PRIVATE` mapping of all of `huge` reads the pattern, and one at file page 1036 (the first double indirect block) too |
 //! | 53-55  | a store into a `PROT_READ \| PROT_WRITE` `MAP_PRIVATE` mapping of `hello.txt` changes the mapping, not what `read` returns; a read-only `MAP_SHARED` mapping maps |
 //! | 56-58  | the tail of `hello.txt`'s block past byte 21, which the Makefile fills with 0xAA on the disk, reads as zeros in a `PROT_READ` `MAP_PRIVATE` mapping (56) and in a `PROT_READ` `MAP_SHARED` one (58), and `read` returns exactly 21 bytes (57). Only 58 sees the page cache frame itself (a private mapping copies a partial last page and zeroes past the file), so only 58 catches a reader that does not zero the tail |
-//! | 60-71  | every change is `-EROFS`: `open` with `O_WRONLY`, `O_RDWR`, `O_TRUNC`, `O_CREAT` of a new name (63 in `/disk`, 64 in `/disk/dir`), `mkdir` of a new name (65), `unlink` of a file, `rmdir` of an empty directory; `MAP_SHARED` with `PROT_WRITE` on a read-only descriptor is `-EACCES` (69, Linux checks the access mode first); `write` to a read-only descriptor is `-EBADF`; `rmdir /disk` is `-EBUSY` |
-//! | 79-85  | Linux's order in `do_unlinkat`, `do_rmdir` and `open`: the read-only mount is checked before the lookup, so `unlink /disk/nonexistent` (79), `unlink /disk/dir` (80), `rmdir /disk/hello.txt` (81), `rmdir /disk/nonexistent` (82) and `unlink` of a mapped `hello.txt` (85) are `-EROFS`; `open /disk/dir` with `O_RDONLY \| O_TRUNC` is `-EISDIR` (83); 84 is the `-EACCES` of 69 on a descriptor opened again |
-//! | 76-78  | an existing name is answered before the read-only mount, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
+//! | 69-71  | `MAP_SHARED` with `PROT_WRITE` on a read-only descriptor is `-EACCES` (69, Linux checks the access mode first); `write` to a read-only descriptor is `-EBADF` (70); `rmdir /disk` is `-EBUSY` (71) |
+//! | 76-78  | an existing name is answered before anything else, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
 //! | 72-75  | after all of that `/disk` lists the same 8 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
 //!
 //! `lseek` rewinds `hello.txt` in check 54.
+//!
+//! ## Read-only suite (`/disk/dir/read-only` exists)
+//!
+//! | Status | Check                                                                 |
+//! |--------|-----------------------------------------------------------------------|
+//! | 60-68  | every change is `-EROFS`: `open` with `O_WRONLY`, `O_RDWR`, `O_TRUNC`, `O_CREAT` of a new name (63 in `/disk`, 64 in `/disk/dir`), `mkdir` of a new name (65), `unlink` of a file (67), `rmdir` of an empty directory (68) |
+//! | 79-85  | Linux's order in `do_unlinkat`, `do_rmdir` and `open`: the read-only mount is checked before the lookup, so `unlink /disk/nonexistent` (79), `unlink /disk/dir` (80), `rmdir /disk/hello.txt` (81), `rmdir /disk/nonexistent` (82) and `unlink` of a mapped `hello.txt` (85) are `-EROFS`; `open /disk/dir` with `O_RDONLY \| O_TRUNC` is `-EISDIR` (83); 84 is the `-EACCES` of 69 on a descriptor opened again |
+//!
+//! ## Read-write suite
+//!
+//! Every check that expects a refusal also checks that the refused call left
+//! sizes and contents as they were. The work is in `/disk/work`, which is
+//! removed at the end, so the root lists its 8 names again.
+//!
+//! | Status  | Check                                                                |
+//! |---------|----------------------------------------------------------------------|
+//! | 100-109 | `mkdir` (and `-EEXIST`), `open` with `O_CREAT \| O_EXCL` (size 0, mode 0644, an inode), `write`, `lseek` and `read` back, `O_CREAT` of an existing name opens it, `O_APPEND` writes at the end whatever the offset, an overwrite in the middle, a write past the end with its hole reading zeros |
+//! | 110-119 | `O_TRUNC`; `ftruncate` down and up: the bytes between the cut and the old end read as zeros when the file grows again (the tail of a page); `-EINVAL` for a descriptor not open for writing and for a negative length, `-EISDIR` for a directory, `-EBADF`, `-EFBIG` past 64 MiB, each leaving the size |
+//! | 120-139 | a file of 1100 blocks and 123 bytes written in pieces of 3000 bytes crosses the direct (blocks 0-11), single indirect (12-1035) and double indirect (1036 on) ranges and reads back byte for byte; cut to 12 blocks and a byte and grown again, the new part reads zeros; the middle rewritten; `unlink` |
+//! | 140-149 | a file with holes: a write at block 1500 (double indirect) leaves blocks 0-1499 as zeros, more writes in the direct and the single indirect range; a write ending at 64 MiB works, one byte more is `-EFBIG` and changes nothing; the last 4 bytes read back |
+//! | 150-189 | errno: `-ENOENT` (open, `O_CREAT`, `mkdir`, `unlink` and `rmdir` of what is not there), `-ENOTDIR` (a file used as a directory by `open`, `O_CREAT`, `mkdir`, `unlink`, and `rmdir` of a file, a trailing slash), `-EISDIR` (`O_WRONLY`, `O_CREAT`, `unlink` of a directory), `-ENOTEMPTY` (the directory and its file stay), `-EEXIST`, `-ENAMETOOLONG` (256 bytes; 255 work), `-EBUSY` (`unlink` of an open and of a mapped file, `rmdir` of the current directory, `rmdir /disk`), a writable `MAP_SHARED` mapping of a disk file is `-ENODEV` and a private one never reaches the file |
+//! | 190-199 | `sync`, `fsync` and `fdatasync` of a file, a directory and an in-memory file are 0, `fsync` of a bad descriptor is `-EBADF` and of the console `-EINVAL` |
+//! | 200-219 | a full disk (not in `quick`): files of 64 KiB writes until the disk is full: the last `write` is short (as Linux) and the next is `-ENOSPC`, a write that starts in the last block and ends in one that does not fit returns the bytes that fit, an overwrite of a written block still works, a new file takes no byte (`-ENOSPC`), `mkdir` is `-ENOSPC` and leaves no name, every file reads back byte for byte, `unlink` returns the space (a write works again), and a second fill takes exactly as many bytes as the first |
+//! | 220-229 | `/disk/dir/left`: a tree left by the previous run, if there is one, is checked byte for byte and removed; this run's tree is made, synced and left (see below) |
+//! | 230-249 | `persist` mode: the same tree at `/disk/dir/persist`, written by the first boot and checked and removed by the second |
+//!
+//! The tree (`makeTree`) has `small` (18 bytes of text), `blocks` (1100 blocks
+//! and 123 bytes of the pattern (i * 5 + 9) & 255), `sparse` (a hole of 2 MiB
+//! and the 5 bytes "tail\n"), `empty`, and `sub/deep` ("deep\n"). `scripts/diskgate.sh`
+//! reads it back with `debugfs` after the boot.
 
 import Args from "std::args";
 import Io from "std::io";
@@ -92,6 +134,23 @@ const DT_DIR: u8 = 4;
 /// The names `/disk` must list, `.` and `..` included.
 const NAME_COUNT: u64 = 8;
 
+/// Bytes of each of the two work areas, the most one `read` or `write` moves.
+const AREA: u64 = 65536;
+
+/// The largest file: 64 MiB.
+const MAX_FILE: u64 = 0x4000000;
+
+/// Bytes of one file of the full-disk checks: 32 MiB.
+const FILL_FILE: u64 = 33554432;
+
+/// The tree this program leaves for the host gate, and the one of the
+/// two-boot check.
+const LEFT: str = "/disk/dir/left";
+const PERSIST: str = "/disk/dir/persist";
+
+/// The file whose presence marks the image of the read-only suite.
+const READ_ONLY_MARK: str = "/disk/dir/read-only";
+
 /// What the checks share.
 record State {
   /// Read buffer.
@@ -105,6 +164,18 @@ record State {
 
   /// How many times each expected name was listed.
   static mut seen: u64[8];
+
+  /// A path built by `longName` and `fillPath`.
+  static mut path: u8[300];
+
+  /// The addresses of the two 64 KiB work areas, 0 until `areaA` and
+  /// `areaB` map them.
+  static mut areaA: u64;
+  static mut areaB: u64;
+
+  /// The last file `fillDisk` wrote and its size.
+  static mut lastFile: u64;
+  static mut lastBytes: u64;
 }
 
 /// Exits with `status` unless `got` equals `wanted`, after printing both.
@@ -494,6 +565,1010 @@ function checkOrder(): void {
   Sys::close(hello);
 }
 
+/// The checks that hold on a writable mount of the refusals above: the
+/// existing name is answered first (76-78), a shared writable mapping on a
+/// read-only descriptor is `-EACCES` (69), writing it `-EBADF` (70), and the
+/// mount point cannot be removed (71).
+function checkExisting(): void {
+  expect(Sys::makeDirectory("/disk/dir" as *u8, 0x1ED), 0 - Sys::EEXIST, 76);
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDONLY, 0x1A4), 0 - Sys::EEXIST, 77);
+
+  let existing: i64 = Sys::open("/disk/hello.txt" as *u8, Sys::O_CREAT | Sys::O_RDONLY, 0x1A4);
+
+  require(existing >= 0, 78);
+  expect(Sys::close(existing as u64), 0, 78);
+
+  let hello: u64 = openRead("/disk/hello.txt", 69);
+
+  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, hello, 0), 0 - Sys::EACCES, 69);
+  expect(Sys::write(hello, HELLO as *u8, 1), 0 - Sys::EBADF, 70);
+  Sys::close(hello);
+
+  expect(Sys::removeDirectory("/disk" as *u8), 0 - Sys::EBUSY, 71);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers of the read-write suite.
+// ---------------------------------------------------------------------------
+
+/// Byte `offset` of a pattern: kind 0 is the seeded files' (i * 7 + 3) & 255,
+/// kind 1 the left trees' (i * 5 + 9) & 255.
+function patternOf(kind: u64, offset: u64): u8 {
+  return kind == 0 ? ((offset * 7 + 3) & 255) as u8 : ((offset * 5 + 9) & 255) as u8;
+}
+
+/// Fills `count` bytes at `bytes` with the pattern bytes `start` and up.
+function fillPattern(bytes: *mut u8, start: u64, count: u64, kind: u64): void {
+  let mut index: u64 = 0;
+
+  while (index < count) {
+    *(bytes + index) = patternOf(kind, start + index);
+    index += 1;
+  }
+}
+
+/// True when the `count` bytes at `bytes` are the pattern bytes `start` and up.
+function matchesPattern(bytes: *u8, start: u64, count: u64, kind: u64): boolean {
+  let mut index: u64 = 0;
+
+  while (index < count) {
+    if (*(bytes + index) != patternOf(kind, start + index)) {
+      return false;
+    }
+
+    index += 1;
+  }
+
+  return true;
+}
+
+/// True when the `count` bytes at `bytes` are all `value`.
+function allBytes(bytes: *u8, count: u64, value: u8): boolean {
+  let mut index: u64 = 0;
+
+  while (index < count) {
+    if (*(bytes + index) != value) {
+      return false;
+    }
+
+    index += 1;
+  }
+
+  return true;
+}
+
+/// True when the `count` bytes (a multiple of 8) at `left` and `right` match,
+/// compared a word at a time.
+function sameWords(left: *u8, right: *u8, count: u64): boolean {
+  let mut offset: u64 = 0;
+
+  while (offset < count) {
+    if (wordAt(left, offset) != wordAt(right, offset)) {
+      return false;
+    }
+
+    offset += 8;
+  }
+
+  return true;
+}
+
+/// The first 64 KiB area (mapped once).
+function areaA(): *mut u8 {
+  if (State::areaA == 0) {
+    let address: i64 = Sys::mapAnonymous(AREA);
+
+    require(address > 0, 100);
+    State::areaA = address as u64;
+  }
+
+  return @pointerFromInteger<*mut u8>(State::areaA);
+}
+
+/// The second 64 KiB area (mapped once).
+function areaB(): *mut u8 {
+  if (State::areaB == 0) {
+    let address: i64 = Sys::mapAnonymous(AREA);
+
+    require(address > 0, 100);
+    State::areaB = address as u64;
+  }
+
+  return @pointerFromInteger<*mut u8>(State::areaB);
+}
+
+/// Opens `path` with `flags`, exits with `status` when it fails.
+function openWith(path: *u8, flags: u64, status: u64): u64 {
+  let descriptor: i64 = Sys::open(path, flags, 0x1A4);
+
+  expectOpen(descriptor, path, status);
+
+  return descriptor as u64;
+}
+
+/// Exits with `status` unless `descriptor` is a descriptor, naming `path`.
+function expectOpen(descriptor: i64, path: *u8, status: u64): void {
+  if (descriptor < 0) {
+    Io::print("disktest: open of ");
+    Io::printString(path);
+    Io::print(" gave ");
+    Io::printNumber(descriptor);
+    Io::print("\n");
+    Sys::exit(status);
+  }
+}
+
+/// Creates the new file `path` for reading and writing, exits with `status`
+/// when it fails (an existing name included).
+function createFile(path: *u8, status: u64): u64 {
+  return openWith(path, Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, status);
+}
+
+/// `fstat` of `descriptor`: the word at `offset` of `struct stat`.
+function statWord(descriptor: u64, offset: u64, status: u64): u64 {
+  let stat: *mut u8 = &mut State::stat as *mut u8;
+
+  expect(Sys::fstat(descriptor, stat), 0, status);
+
+  return wordAt(stat as *u8, offset);
+}
+
+/// The size of the open file.
+function sizeOf(descriptor: u64, status: u64): u64 {
+  return statWord(descriptor, 48, status);
+}
+
+/// The size of the file at `path`.
+function sizeAt(path: *u8, status: u64): u64 {
+  let descriptor: u64 = openWith(path, Sys::O_RDONLY, status);
+  let size: u64 = sizeOf(descriptor, status);
+
+  Sys::close(descriptor);
+
+  return size;
+}
+
+/// Writes `count` bytes at `bytes` to `descriptor`, all of them or exits.
+function writeFully(descriptor: u64, bytes: *u8, count: u64, status: u64): void {
+  expect(Sys::write(descriptor, bytes, count), count as i64, status);
+}
+
+/// Reads exactly `count` bytes into `bytes`, or exits.
+function readExact(descriptor: u64, bytes: *mut u8, count: u64, status: u64): void {
+  expect(Sys::read(descriptor, bytes, count), count as i64, status);
+}
+
+/// Moves `descriptor` to `offset` from the start.
+function seekTo(descriptor: u64, offset: u64, status: u64): void {
+  expect(Sys::seek(descriptor, offset as i64, Sys::SEEK_SET), offset as i64, status);
+}
+
+/// Exits with `status` unless the file at `path` is exactly the `length`
+/// bytes of `text`.
+function expectFile(path: *u8, text: str, length: u64, status: u64): void {
+  let descriptor: u64 = openWith(path, Sys::O_RDONLY, status);
+
+  expect(sizeOf(descriptor, status) as i64, length as i64, status);
+  expect(Sys::read(descriptor, buffer(), 64), length as i64, status);
+  require(same(buffer() as *u8, text as *u8, length), status);
+  expect(Sys::read(descriptor, buffer(), 64), 0, status);
+  Sys::close(descriptor);
+}
+
+/// Writes the pattern bytes `[begin, end)` of `kind` to `descriptor` at its
+/// offset, in pieces of 3000 bytes, which cross the page boundaries at
+/// every offset.
+function writePattern(descriptor: u64, begin: u64, end: u64, kind: u64, status: u64): void {
+  let area: *mut u8 = areaA();
+  let mut offset: u64 = begin;
+
+  while (offset < end) {
+    let piece: u64 = end - offset < 3000 ? end - offset : 3000;
+
+    fillPattern(area, offset, piece, kind);
+    writeFully(descriptor, area as *u8, piece, status);
+    offset += piece;
+  }
+}
+
+/// Reads `count` bytes of `descriptor` from its offset in pieces of 3000
+/// bytes and checks that byte `start + i` is pattern byte `kind`; the file
+/// must have them all.
+function checkPatternRange(descriptor: u64, start: u64, count: u64, kind: u64, status: u64): void {
+  let area: *mut u8 = areaB();
+  let mut total: u64 = 0;
+
+  while (total < count) {
+    let wanted: u64 = count - total < 3000 ? count - total : 3000;
+    let got: i64 = Sys::read(descriptor, area, wanted);
+
+    require(got > 0, status);
+
+    if (!matchesPattern(area as *u8, start + total, got as u64, kind)) {
+      Io::print("disktest: pattern differs in the bytes from ");
+      Io::printNumber((start + total) as i64);
+      Io::print("\n");
+      Sys::exit(status);
+    }
+
+    total += got as u64;
+  }
+
+  expect(total as i64, count as i64, status);
+}
+
+/// Writes `text` to the new file `path`, closes it.
+function makeText(path: *u8, text: str, length: u64, status: u64): void {
+  let descriptor: u64 = createFile(path, status);
+
+  writeFully(descriptor, text as *u8, length, status);
+  expect(Sys::close(descriptor), 0, status);
+}
+
+/// `/disk/work/` followed by `length` bytes `letter`, NUL-terminated, in
+/// the path buffer.
+function longName(length: u64, letter: u8): *u8 {
+  let path: *mut u8 = &mut State::path as *mut u8;
+  let prefix: str = "/disk/work/";
+  let mut index: u64 = 0;
+
+  while (index < 11) {
+    *(path + index) = *(prefix as *u8 + index);
+    index += 1;
+  }
+
+  index = 0;
+
+  while (index < length) {
+    *(path + 11 + index) = letter;
+    index += 1;
+  }
+
+  *(path + 11 + length) = 0;
+
+  return path as *u8;
+}
+
+/// `/disk/work/fill` and the digit `index`, in the path buffer.
+function fillPath(index: u64): *u8 {
+  let path: *mut u8 = &mut State::path as *mut u8;
+  let prefix: str = "/disk/work/fill";
+  let mut at: u64 = 0;
+
+  while (at < 15) {
+    *(path + at) = *(prefix as *u8 + at);
+    at += 1;
+  }
+
+  *(path + 15) = (0x30 + index) as u8;
+  *(path + 16) = 0;
+
+  return path as *u8;
+}
+
+// ---------------------------------------------------------------------------
+// The read-write suite.
+// ---------------------------------------------------------------------------
+
+/// Checks 100-109: create, write, read, append, overwrite, a hole.
+function checkCreateWrite(): void {
+  expect(Sys::makeDirectory("/disk/work" as *u8, 0x1ED), 0, 100);
+  expect(Sys::makeDirectory("/disk/work" as *u8, 0x1ED), 0 - Sys::EEXIST, 101);
+
+  let directory: u64 = openRead("/disk/work", 101);
+
+  expect((statWord(directory, 24, 101) & 0xFFFF) as i64, DIRECTORY_MODE as i64, 101);
+  expect(sizeOf(directory, 101) as i64, PAGE as i64, 101);
+  Sys::close(directory);
+
+  let file: u64 = createFile("/disk/work/a" as *u8, 102);
+
+  expect(sizeOf(file, 102) as i64, 0, 102);
+  expect((statWord(file, 24, 102) & 0xFFFF) as i64, FILE_MODE as i64, 102);
+  require(statWord(file, 8, 102) >= 11, 102);
+  expect(Sys::read(file, buffer(), 8), 0, 102);
+
+  writeFully(file, "hello" as *u8, 5, 103);
+  expect(sizeOf(file, 103) as i64, 5, 103);
+  seekTo(file, 0, 103);
+  readExact(file, buffer(), 5, 103);
+  require(same(buffer() as *u8, "hello" as *u8, 5), 103);
+  expect(Sys::read(file, buffer(), 8), 0, 103);
+
+  // A refused create leaves the file as it was; an existing name opens
+  // without O_EXCL and without cutting it.
+  expect(Sys::open("/disk/work/a" as *u8, Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, 0x1A4), 0 - Sys::EEXIST, 104);
+  expectFile("/disk/work/a" as *u8, "hello", 5, 104);
+
+  let again: u64 = openWith("/disk/work/a" as *u8, Sys::O_CREAT | Sys::O_RDONLY, 105);
+
+  expect(sizeOf(again, 105) as i64, 5, 105);
+  Sys::close(again);
+
+  // O_APPEND writes at the end, whatever the offset.
+  let append: u64 = openWith("/disk/work/a" as *u8, Sys::O_WRONLY | Sys::O_APPEND, 106);
+
+  writeFully(append, " world" as *u8, 6, 106);
+  seekTo(append, 0, 106);
+  writeFully(append, "!" as *u8, 1, 106);
+  Sys::close(append);
+  expectFile("/disk/work/a" as *u8, "hello world!", 12, 106);
+
+  // An overwrite in the middle keeps the size.
+  seekTo(file, 6, 107);
+  writeFully(file, "W" as *u8, 1, 107);
+  expect(sizeOf(file, 107) as i64, 12, 107);
+  expectFile("/disk/work/a" as *u8, "hello World!", 12, 107);
+
+  // A write far past the end leaves a hole of zeros, in the same page and
+  // in a later one.
+  seekTo(file, 10000, 108);
+  writeFully(file, "X" as *u8, 1, 108);
+  expect(sizeOf(file, 108) as i64, 10001, 108);
+  seekTo(file, 0, 108);
+  readExact(file, buffer(), 12, 108);
+  require(same(buffer() as *u8, "hello World!" as *u8, 12), 108);
+  seekTo(file, 12, 109);
+  readExact(file, areaA(), 9988, 109);
+  require(allBytes(areaA() as *u8, 9988, 0), 109);
+  readExact(file, areaA(), 1, 109);
+  require(byteAt(areaA() as *u8, 0) == 0x58, 109);
+  expect(Sys::read(file, buffer(), 8), 0, 109);
+  expect(Sys::close(file), 0, 109);
+}
+
+/// Checks 110-119: `O_TRUNC` and `ftruncate`.
+function checkTruncate(): void {
+  let area: *mut u8 = areaA();
+  let cut: u64 = openWith("/disk/work/a" as *u8, Sys::O_WRONLY | Sys::O_TRUNC, 110);
+
+  expect(sizeOf(cut, 110) as i64, 0, 110);
+  Sys::close(cut);
+  expectFile("/disk/work/a" as *u8, "", 0, 110);
+
+  let file: u64 = openWith("/disk/work/a" as *u8, Sys::O_RDWR, 111);
+  let mut index: u64 = 0;
+
+  while (index < PAGE) {
+    *(area + index) = 0xAA;
+    index += 1;
+  }
+
+  writeFully(file, area as *u8, PAGE, 111);
+
+  // The bytes past the cut read as zeros when the file grows again.
+  expect(Sys::truncate(file, 100), 0, 112);
+  expect(sizeOf(file, 112) as i64, 100, 112);
+  expect(Sys::truncate(file, PAGE), 0, 112);
+  expect(sizeOf(file, 112) as i64, PAGE as i64, 112);
+  seekTo(file, 0, 112);
+  readExact(file, areaB(), PAGE, 112);
+  require(allBytes(areaB() as *u8, 100, 0xAA), 112);
+  require(allBytes((areaB() + 100) as *u8, PAGE - 100, 0), 112);
+
+  // The same through a second descriptor, after the first one is closed.
+  expect(Sys::close(file), 0, 112);
+  expectSizeAndTail("/disk/work/a" as *u8, 100, PAGE, 113);
+
+  let writer: u64 = openWith("/disk/work/a" as *u8, Sys::O_RDWR, 114);
+
+  expect(Sys::truncate(writer, 0), 0, 114);
+  expect(sizeOf(writer, 114) as i64, 0, 114);
+  expect(Sys::truncate(writer, 5000), 0, 114);
+  expect(sizeOf(writer, 114) as i64, 5000, 114);
+  readExact(writer, areaB(), 5000, 114);
+  require(allBytes(areaB() as *u8, 5000, 0), 114);
+
+  // Refusals leave the size.
+  let reader: u64 = openRead("/disk/work/a", 115);
+  let directory: u64 = openRead("/disk/work", 115);
+
+  expect(Sys::truncate(reader, 10), 0 - Sys::EINVAL, 115);
+  expect(Sys::truncate(directory, 10), 0 - Sys::EISDIR, 116);
+  expect(Sys::truncate(writer, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 117);
+  expect(Sys::truncate(writer, MAX_FILE + 1), 0 - Sys::EFBIG, 118);
+  expect(Sys::truncate(99, 10), 0 - Sys::EBADF, 119);
+  expect(sizeOf(writer, 119) as i64, 5000, 119);
+  Sys::close(reader);
+  Sys::close(directory);
+  Sys::close(writer);
+  expectSizeAndTail("/disk/work/a" as *u8, 0, 5000, 119);
+  expect(Sys::unlink("/disk/work/a" as *u8), 0, 119);
+  expect(Sys::open("/disk/work/a" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 119);
+}
+
+/// The file `path` has `size` bytes: the first `data` are 0xAA, the rest
+/// zeros.
+function expectSizeAndTail(path: *u8, data: u64, size: u64, status: u64): void {
+  let descriptor: u64 = openWith(path, Sys::O_RDONLY, status);
+
+  expect(sizeOf(descriptor, status) as i64, size as i64, status);
+  expect(Sys::read(descriptor, areaB(), size), size as i64, status);
+  require(allBytes(areaB() as *u8, data, 0xAA), status);
+  require(allBytes((areaB() + data) as *u8, size - data, 0), status);
+  Sys::close(descriptor);
+}
+
+/// Checks 120-139: a file through the direct, single indirect and double
+/// indirect ranges.
+function checkBig(): void {
+  let blocks: u64 = 1100;
+  let size: u64 = blocks * PAGE + 123;
+  let file: u64 = createFile("/disk/work/big" as *u8, 120);
+
+  writePattern(file, 0, size, 0, 120);
+  expect(sizeOf(file, 121) as i64, size as i64, 121);
+  seekTo(file, 0, 121);
+  checkPatternRange(file, 0, size, 0, 122);
+  expect(Sys::read(file, areaB(), 8), 0, 122);
+
+  // Reads that start at the range boundaries.
+  checkWindow(file, 12 * PAGE - 4, 8, 123);
+  checkWindow(file, 1036 * PAGE - 4, 8, 124);
+  checkWindow(file, 1036 * PAGE, 4096, 125);
+  checkWindow(file, size - 10, 10, 126);
+
+  // Cut to the direct range plus a byte and grow again: what was cut reads
+  // as zeros, what was kept as the pattern.
+  expect(Sys::truncate(file, 12 * PAGE + 1), 0, 127);
+  expect(sizeOf(file, 127) as i64, (12 * PAGE + 1) as i64, 127);
+  seekTo(file, 0, 127);
+  checkPatternRange(file, 0, 12 * PAGE + 1, 0, 127);
+  expect(Sys::truncate(file, size), 0, 128);
+  seekTo(file, 12 * PAGE + 1, 128);
+  checkZeros(file, size - 12 * PAGE - 1, 128);
+  seekTo(file, 0, 129);
+  expect(Sys::read(file, areaB(), 4096), PAGE as i64, 129);
+  require(matchesPattern(areaB() as *u8, 0, 4096, 0), 129);
+
+  // Rewriting the middle of existing blocks, across a page boundary.
+  seekTo(file, 1036 * PAGE - 1500, 130);
+  writePattern(file, 1036 * PAGE - 1500, 1036 * PAGE + 4000, 0, 130);
+  seekTo(file, 1036 * PAGE - 1500, 131);
+  expect(Sys::read(file, areaB(), 5500), 5500, 131);
+  require(matchesPattern(areaB() as *u8, 1036 * PAGE - 1500, 5500, 0), 131);
+  expect(sizeOf(file, 132) as i64, size as i64, 132);
+
+  // The pages on disk: reopen, read all again.
+  expect(Sys::close(file), 0, 133);
+
+  let again: u64 = openRead("/disk/work/big", 133);
+
+  checkPatternRange(again, 0, 12 * PAGE + 1, 0, 134);
+  Sys::close(again);
+  expect(Sys::unlink("/disk/work/big" as *u8), 0, 135);
+  expect(Sys::open("/disk/work/big" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 135);
+}
+
+/// The `count` bytes of `descriptor` at `offset` follow pattern 0 (its
+/// offset moves).
+function checkWindow(descriptor: u64, offset: u64, count: u64, status: u64): void {
+  seekTo(descriptor, offset, status);
+  expect(Sys::read(descriptor, areaB(), count), count as i64, status);
+  require(matchesPattern(areaB() as *u8, offset, count, 0), status);
+}
+
+/// The next `count` bytes of `descriptor` are zeros.
+function checkZeros(descriptor: u64, count: u64, status: u64): void {
+  let mut left: u64 = count;
+
+  while (left > 0) {
+    let piece: u64 = left < AREA ? left : AREA;
+
+    expect(Sys::read(descriptor, areaB(), piece), piece as i64, status);
+    require(allBytes(areaB() as *u8, piece, 0), status);
+    left -= piece;
+  }
+}
+
+/// Checks 140-149: holes, and the 64 MiB limit.
+function checkSparse(): void {
+  let file: u64 = createFile("/disk/work/sparse" as *u8, 140);
+
+  // Block 1500 is in the double indirect range; the blocks before it are
+  // holes of every range.
+  seekTo(file, 1500 * PAGE, 140);
+  writeFully(file, "tail" as *u8, 4, 140);
+  expect(sizeOf(file, 141) as i64, (1500 * PAGE + 4) as i64, 141);
+  seekTo(file, 3 * PAGE, 141);
+  expect(Sys::read(file, areaB(), PAGE), PAGE as i64, 141);
+  require(allBytes(areaB() as *u8, PAGE, 0), 141);
+  seekTo(file, 1036 * PAGE, 142);
+  expect(Sys::read(file, areaB(), PAGE), PAGE as i64, 142);
+  require(allBytes(areaB() as *u8, PAGE, 0), 142);
+
+  // Data in the direct and in the single indirect range, around the holes.
+  seekTo(file, 5, 143);
+  writeFully(file, "head" as *u8, 4, 143);
+  seekTo(file, 700 * PAGE + 1, 143);
+  writeFully(file, "mid" as *u8, 3, 143);
+  seekTo(file, 0, 144);
+  expect(Sys::read(file, areaB(), 16), 16, 144);
+  require(allBytes(areaB() as *u8, 5, 0) && same((areaB() + 5) as *u8, "head" as *u8, 4) && allBytes((areaB() + 9) as *u8, 7, 0), 144);
+  seekTo(file, 700 * PAGE, 144);
+  expect(Sys::read(file, areaB(), 8), 8, 144);
+  require(byteAt(areaB() as *u8, 0) == 0 && same((areaB() + 1) as *u8, "mid" as *u8, 3) && allBytes((areaB() + 4) as *u8, 4, 0), 144);
+  seekTo(file, 1500 * PAGE, 145);
+  expect(Sys::read(file, areaB(), 16), 4, 145);
+  require(same(areaB() as *u8, "tail" as *u8, 4), 145);
+  expect(Sys::close(file), 0, 145);
+  expect(Sys::unlink("/disk/work/sparse" as *u8), 0, 145);
+
+  // The largest file: a write that ends at 64 MiB works, one byte more is
+  // -EFBIG and changes nothing.
+  let largest: u64 = createFile("/disk/work/largest" as *u8, 146);
+
+  seekTo(largest, MAX_FILE - 4, 146);
+  writeFully(largest, "last" as *u8, 4, 146);
+  expect(sizeOf(largest, 146) as i64, MAX_FILE as i64, 146);
+  seekTo(largest, MAX_FILE - 3, 147);
+  expect(Sys::write(largest, "TOOBIG" as *u8, 4), 0 - Sys::EFBIG, 147);
+  expect(sizeOf(largest, 147) as i64, MAX_FILE as i64, 147);
+  expect(Sys::truncate(largest, MAX_FILE + 1), 0 - Sys::EFBIG, 148);
+  expect(sizeOf(largest, 148) as i64, MAX_FILE as i64, 148);
+  seekTo(largest, MAX_FILE - 4, 149);
+  expect(Sys::read(largest, areaB(), 8), 4, 149);
+  require(same(areaB() as *u8, "last" as *u8, 4), 149);
+  expect(Sys::truncate(largest, 0), 0, 149);
+  expect(sizeOf(largest, 149) as i64, 0, 149);
+  expect(Sys::close(largest), 0, 149);
+  expect(Sys::unlink("/disk/work/largest" as *u8), 0, 149);
+}
+
+/// Checks 150-189: errno, each with the thing refused left as it was.
+function checkErrors(): void {
+  // A file and a directory with a file in it, to refuse things on.
+  makeText("/disk/work/file" as *u8, "file contents\n", 14, 150);
+  expect(Sys::makeDirectory("/disk/work/full" as *u8, 0x1ED), 0, 150);
+  makeText("/disk/work/full/inner" as *u8, "inner\n", 6, 150);
+
+  // ENOENT.
+  expect(Sys::open("/disk/work/nope" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 151);
+  expect(Sys::open("/disk/work/nodir/x" as *u8, Sys::O_CREAT | Sys::O_RDWR, 0x1A4), 0 - Sys::ENOENT, 152);
+  expect(Sys::makeDirectory("/disk/work/nodir/sub" as *u8, 0x1ED), 0 - Sys::ENOENT, 153);
+  expect(Sys::unlink("/disk/work/nope" as *u8), 0 - Sys::ENOENT, 154);
+  expect(Sys::removeDirectory("/disk/work/nope" as *u8), 0 - Sys::ENOENT, 155);
+  expect(Sys::open("/disk/work/nodir" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 156);
+
+  // ENOTDIR: a file used as a directory.
+  expect(Sys::open("/disk/work/file/x" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOTDIR, 157);
+  expect(Sys::open("/disk/work/file/x" as *u8, Sys::O_CREAT | Sys::O_RDWR, 0x1A4), 0 - Sys::ENOTDIR, 158);
+  expect(Sys::makeDirectory("/disk/work/file/x" as *u8, 0x1ED), 0 - Sys::ENOTDIR, 159);
+  expect(Sys::unlink("/disk/work/file/x" as *u8), 0 - Sys::ENOTDIR, 160);
+  expect(Sys::removeDirectory("/disk/work/file" as *u8), 0 - Sys::ENOTDIR, 161);
+  expect(Sys::open("/disk/work/file/" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOTDIR, 162);
+  expect(Sys::open("/disk/work/file" as *u8, Sys::O_RDONLY | Sys::O_DIRECTORY, 0), 0 - Sys::ENOTDIR, 163);
+
+  // EISDIR: a directory used as a file.
+  expect(Sys::open("/disk/work/full" as *u8, Sys::O_WRONLY, 0), 0 - Sys::EISDIR, 164);
+  expect(Sys::open("/disk/work/full" as *u8, Sys::O_CREAT | Sys::O_RDWR, 0x1A4), 0 - Sys::EISDIR, 165);
+  expect(Sys::unlink("/disk/work/full" as *u8), 0 - Sys::EISDIR, 166);
+
+  // ENOTEMPTY: the directory and its file stay.
+  expect(Sys::removeDirectory("/disk/work/full" as *u8), 0 - Sys::ENOTEMPTY, 167);
+  expectFile("/disk/work/full/inner" as *u8, "inner\n", 6, 167);
+
+  // EEXIST.
+  expect(Sys::makeDirectory("/disk/work/full" as *u8, 0x1ED), 0 - Sys::EEXIST, 168);
+  expect(Sys::makeDirectory("/disk/work/file" as *u8, 0x1ED), 0 - Sys::EEXIST, 168);
+  expect(Sys::open("/disk/work/file" as *u8, Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, 0x1A4), 0 - Sys::EEXIST, 169);
+  expectFile("/disk/work/file" as *u8, "file contents\n", 14, 169);
+
+  // ENAMETOOLONG: 256 bytes refused, 255 work.
+  expect(Sys::open(longName(256, 0x6E), Sys::O_CREAT | Sys::O_RDWR, 0x1A4), 0 - Sys::ENAMETOOLONG, 170);
+  expect(Sys::makeDirectory(longName(256, 0x6E), 0x1ED), 0 - Sys::ENAMETOOLONG, 171);
+  expect(Sys::open(longName(256, 0x6E), Sys::O_RDONLY, 0), 0 - Sys::ENAMETOOLONG, 171);
+  let made: i64 = Sys::open(longName(255, 0x6E), Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, 0x1A4);
+
+  require(made >= 0, 172);
+  expect(Sys::close(made as u64), 0, 172);
+  expect(Sys::open(longName(255, 0x6E), Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, 0x1A4), 0 - Sys::EEXIST, 172);
+  expect(Sys::unlink(longName(255, 0x6E)), 0, 173);
+  expect(Sys::makeDirectory(longName(255, 0x6D), 0x1ED), 0, 173);
+  expect(Sys::removeDirectory(longName(255, 0x6D)), 0, 173);
+
+  // EBUSY: open, mapped and the current directory.
+  let held: u64 = openRead("/disk/work/file", 174);
+
+  expect(Sys::unlink("/disk/work/file" as *u8), 0 - Sys::EBUSY, 174);
+  Sys::close(held);
+
+  let mappedFile: u64 = openRead("/disk/work/file", 175);
+  let mapped: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_PRIVATE, mappedFile, 0);
+
+  require(mapped > 0, 175);
+  Sys::close(mappedFile);
+  expect(Sys::unlink("/disk/work/file" as *u8), 0 - Sys::EBUSY, 175);
+  require(same(@pointerFromInteger<*u8>(mapped as u64), "file contents\n" as *u8, 14), 175);
+  expect(Sys::munmap(mapped as u64, PAGE), 0, 175);
+
+  expect(Sys::makeDirectory("/disk/work/cwd" as *u8, 0x1ED), 0, 176);
+  expect(Sys::changeDirectory("/disk/work/cwd" as *u8), 0, 176);
+  expect(Sys::removeDirectory("/disk/work/cwd" as *u8), 0 - Sys::EBUSY, 176);
+  expect(Sys::changeDirectory("/" as *u8), 0, 176);
+  expect(Sys::removeDirectory("/disk/work/cwd" as *u8), 0, 176);
+
+  // A shared writable mapping of a disk file is refused; a private one
+  // never reaches the file.
+  let rw: u64 = openWith("/disk/work/file" as *u8, Sys::O_RDWR, 177);
+
+  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, rw, 0), 0 - Sys::ENODEV, 177);
+
+  let copy: i64 = Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_PRIVATE, rw, 0);
+
+  require(copy > 0, 178);
+  @writeVolatile<u8>(@pointerFromInteger<*mut u8>(copy as u64), 0x5A);
+  require(@readVolatile<u8>(@pointerFromInteger<*mut u8>(copy as u64)) == 0x5A, 178);
+  expect(Sys::munmap(copy as u64, PAGE), 0, 178);
+  Sys::close(rw);
+  expectFile("/disk/work/file" as *u8, "file contents\n", 14, 178);
+
+  // The refused changes left what was there; the files and the directory
+  // go (the order: file, inner file, directory).
+  expect(Sys::unlink("/disk/work/full/inner" as *u8), 0, 180);
+  expect(Sys::removeDirectory("/disk/work/full" as *u8), 0, 181);
+  expect(Sys::unlink("/disk/work/file" as *u8), 0, 182);
+  expect(Sys::open("/disk/work/full" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 183);
+  expect(Sys::open("/disk/work/file" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 183);
+}
+
+/// Checks 190-199: `sync`, `fsync` and `fdatasync`.
+function checkSync(): void {
+  let file: u64 = createFile("/disk/work/synced" as *u8, 190);
+
+  writeFully(file, "to be synced\n" as *u8, 13, 190);
+  expect(Sys::fsync(file), 0, 191);
+  expect(Sys::fdatasync(file), 0, 191);
+  expect(Sys::sync(), 0, 192);
+
+  // A directory, and a file that lives in memory, have nothing to refuse.
+  let directory: u64 = openRead("/disk/work", 193);
+  let motd: u64 = openRead("/etc/motd", 193);
+
+  expect(Sys::fsync(directory), 0, 193);
+  expect(Sys::fsync(motd), 0, 194);
+  expect(Sys::fdatasync(motd), 0, 194);
+  Sys::close(directory);
+  Sys::close(motd);
+
+  // A descriptor that is not open, and the console.
+  expect(Sys::fsync(99), 0 - Sys::EBADF, 195);
+  expect(Sys::fdatasync(99), 0 - Sys::EBADF, 195);
+  expect(Sys::fsync(Sys::STDIN), 0 - Sys::EINVAL, 196);
+
+  expect(Sys::close(file), 0, 197);
+  expectFile("/disk/work/synced" as *u8, "to be synced\n", 13, 197);
+  expect(Sys::unlink("/disk/work/synced" as *u8), 0, 198);
+}
+
+/// Checks 200-219: a full disk. Writes 64 KiB at a time into files of up to
+/// 32 MiB until the disk has no free block, and returns the bytes written.
+function fillDisk(status: u64): u64 {
+  let area: *mut u8 = areaA();
+  let mut total: u64 = 0;
+  let mut index: u64 = 0;
+  let mut full: boolean = false;
+
+  fillPattern(area, 0, AREA, 0);
+
+  while (!full) {
+    require(index < 4, status);
+
+    let file: u64 = openWith(fillPath(index), Sys::O_CREAT | Sys::O_EXCL | Sys::O_RDWR, status);
+    let mut bytes: u64 = 0;
+
+    while (bytes < FILL_FILE) {
+      let got: i64 = Sys::write(file, area as *u8, AREA);
+      let whole: i64 = AREA as i64;
+
+      if (got == whole) {
+        bytes += AREA;
+        total += AREA;
+        continue;
+      }
+
+      full = true;
+
+      if (got >= 0) {
+        // A short write: what fitted is written; the next one fails.
+        require(got > 0 && (got as u64) % PAGE == 0, status + 1);
+        bytes += got as u64;
+        total += got as u64;
+        expect(Sys::write(file, area as *u8, AREA), 0 - Sys::ENOSPC, status + 2);
+      } else {
+        expect(got, 0 - Sys::ENOSPC, status + 2);
+      }
+
+      break;
+    }
+
+    expect(sizeOf(file, status + 3) as i64, bytes as i64, status + 3);
+    expect(Sys::close(file), 0, status + 3);
+    State::lastFile = index;
+    State::lastBytes = bytes;
+    index += 1;
+  }
+
+  return total;
+}
+
+/// Reads back every fill file: pattern 0 in 64 KiB pieces, compared a word
+/// at a time against the same pattern the writes used. Exits with `status`
+/// unless the `count` bytes of the files add up to `total`.
+function checkFill(total: u64, status: u64): void {
+  fillPattern(areaA(), 0, AREA, 0);
+
+  let mut seen: u64 = 0;
+  let mut index: u64 = 0;
+
+  while (seen < total) {
+    let file: u64 = openWith(fillPath(index), Sys::O_RDONLY, status);
+    let size: u64 = sizeOf(file, status);
+    let mut bytes: u64 = 0;
+
+    while (bytes < size) {
+      let got: i64 = Sys::read(file, areaB(), AREA);
+
+      require(got > 0 && (got as u64) % 8 == 0, status);
+      require(sameWords(areaB() as *u8, areaA() as *u8, got as u64), status);
+      bytes += got as u64;
+    }
+
+    seen += size;
+    Sys::close(file);
+    index += 1;
+  }
+
+  expect(seen as i64, total as i64, status);
+}
+
+/// Removes the `files` fill files.
+function removeFill(files: u64, status: u64): void {
+  let mut index: u64 = 0;
+
+  while (index < files) {
+    expect(Sys::unlink(fillPath(index)), 0, status);
+    index += 1;
+  }
+}
+
+/// The fill files a fill of `total` bytes made.
+function fillFiles(total: u64): u64 {
+  return (total + FILL_FILE - 1) / FILL_FILE;
+}
+
+/// Checks 200-219: the disk full, and its space back.
+function checkFull(): void {
+  let first: u64 = fillDisk(200);
+
+  require(first > 16 * 1024 * 1024, 205);
+
+  // A write that starts inside the last block and ends in one that does not
+  // fit is short, as on Linux: the bytes that fit are written, the rest is
+  // not, and the file does not grow. (The kernel stages 512 bytes at a time,
+  // so only a write that does not start at a multiple of 512 puts the failing
+  // page inside a piece.) The source bytes are the pattern for the offset.
+  let last: u64 = openWith(fillPath(State::lastFile), Sys::O_RDWR, 204);
+
+  fillPattern(areaA(), 0, AREA, 0);
+  seekTo(last, State::lastBytes - 100, 204);
+  expect(Sys::write(last, (areaA() + 412) as *u8, 300), 100, 204);
+  expect(sizeOf(last, 204) as i64, State::lastBytes as i64, 204);
+  expect(Sys::write(last, (areaA() + 512) as *u8, 100), 0 - Sys::ENOSPC, 204);
+  expect(sizeOf(last, 204) as i64, State::lastBytes as i64, 204);
+  expect(Sys::close(last), 0, 204);
+
+  // Nothing new fits: a new file gets no byte, a directory is refused and
+  // leaves no name. A block that was written before can still be written.
+  let extra: u64 = createFile("/disk/work/extra" as *u8, 206);
+
+  expect(Sys::write(extra, "x" as *u8, 1), 0 - Sys::ENOSPC, 206);
+  expect(sizeOf(extra, 206) as i64, 0, 206);
+  expect(Sys::close(extra), 0, 206);
+  expect(Sys::makeDirectory("/disk/work/newdir" as *u8, 0x1ED), 0 - Sys::ENOSPC, 207);
+  expect(Sys::open("/disk/work/newdir" as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 207);
+
+  let again: u64 = openWith(fillPath(0), Sys::O_RDWR, 208);
+
+  writeFully(again, "overwritten" as *u8, 11, 208);
+  expect(Sys::close(again), 0, 208);
+
+  // The overwrite is the only change: put the pattern back, then check all.
+  let restore: u64 = openWith(fillPath(0), Sys::O_RDWR, 209);
+
+  fillPattern(areaA(), 0, AREA, 0);
+  writeFully(restore, areaA() as *u8, 11, 209);
+  expect(Sys::close(restore), 0, 209);
+  checkFill(first, 210);
+
+  // The space comes back: after the files go, the same writes work again
+  // and the disk takes exactly as many bytes as before.
+  removeFill(fillFiles(first), 211);
+
+  let space: u64 = openWith("/disk/work/extra" as *u8, Sys::O_RDWR, 212);
+
+  writeFully(space, "x" as *u8, 1, 212);
+  expect(Sys::close(space), 0, 212);
+  expect(Sys::unlink("/disk/work/extra" as *u8), 0, 212);
+  expect(Sys::open(fillPath(0), Sys::O_RDONLY, 0), 0 - Sys::ENOENT, 213);
+
+  let second: u64 = fillDisk(214);
+
+  expect(second as i64, first as i64, 218);
+  checkFill(second, 219);
+  removeFill(fillFiles(second), 219);
+  expect(Sys::makeDirectory("/disk/work/newdir" as *u8, 0x1ED), 0, 219);
+  expect(Sys::removeDirectory("/disk/work/newdir" as *u8), 0, 219);
+}
+
+/// The text of `small` in a tree.
+const SMALL: str = "Left by disktest.\n";
+const SMALL_LENGTH: u64 = 18;
+
+/// Bytes of `blocks` in a tree: 1100 blocks and 123 bytes.
+const TREE_BLOCKS: u64 = 4505723;
+
+/// The hole in `sparse`, and its tail.
+const TREE_HOLE: u64 = 2097152;
+const TAIL: str = "tail\n";
+
+/// Makes the tree at `base` (an absolute path in `/disk/dir`; `top` is the
+/// first check number to use): `small`, `blocks`, `sparse`, `empty` and
+/// `sub/deep`, then syncs.
+function makeTree(base: str, top: u64): void {
+  let mut path: u8[96];
+  let name: *mut u8 = &mut path[0] as *mut u8;
+
+  expect(Sys::makeDirectory(base as *u8, 0x1ED), 0, top);
+  makeText(treePath(base, "/small", name), "Left by disktest.\n", 18, top + 1);
+
+  let blocks: u64 = createFile(treePath(base, "/blocks", name), top + 2);
+
+  writePattern(blocks, 0, TREE_BLOCKS, 1, top + 2);
+  expect(Sys::fsync(blocks), 0, top + 2);
+  expect(Sys::close(blocks), 0, top + 2);
+
+  let sparse: u64 = createFile(treePath(base, "/sparse", name), top + 3);
+
+  seekTo(sparse, TREE_HOLE, top + 3);
+  writeFully(sparse, TAIL as *u8, 5, top + 3);
+  expect(Sys::close(sparse), 0, top + 3);
+
+  expect(Sys::close(createFile(treePath(base, "/empty", name), top + 4)), 0, top + 4);
+  expect(Sys::makeDirectory(treePath(base, "/sub", name), 0x1ED), 0, top + 5);
+  makeText(treePath(base, "/sub/deep", name), "deep\n", 5, top + 5);
+  expect(Sys::sync(), 0, top + 6);
+}
+
+/// `base` and `suffix` joined in `name`, as a string.
+function treePath(base: str, suffix: str, name: *mut u8): *u8 {
+  let mut at: u64 = 0;
+  let mut index: u64 = 0;
+
+  while (*(base as *u8 + index) != 0) {
+    *(name + at) = *(base as *u8 + index);
+    at += 1;
+    index += 1;
+  }
+
+  index = 0;
+
+  while (*(suffix as *u8 + index) != 0) {
+    *(name + at) = *(suffix as *u8 + index);
+    at += 1;
+    index += 1;
+  }
+
+  *(name + at) = 0;
+
+  return name as *u8;
+}
+
+/// Checks the tree at `base` byte for byte, with the status numbers from
+/// `top`.
+function checkTree(base: str, top: u64): void {
+  let mut path: u8[96];
+  let name: *mut u8 = &mut path[0] as *mut u8;
+
+  expectFile(treePath(base, "/small", name), SMALL, SMALL_LENGTH, top + 1);
+
+  let blocks: u64 = openWith(treePath(base, "/blocks", name), Sys::O_RDONLY, top + 2);
+
+  expect(sizeOf(blocks, top + 2) as i64, TREE_BLOCKS as i64, top + 2);
+  checkPatternRange(blocks, 0, TREE_BLOCKS, 1, top + 2);
+  expect(Sys::read(blocks, areaB(), 8), 0, top + 2);
+  Sys::close(blocks);
+
+  let sparse: u64 = openWith(treePath(base, "/sparse", name), Sys::O_RDONLY, top + 3);
+
+  expect(sizeOf(sparse, top + 3) as i64, (TREE_HOLE + 5) as i64, top + 3);
+  checkZeros(sparse, TREE_HOLE, top + 3);
+  expect(Sys::read(sparse, areaB(), 16), 5, top + 3);
+  require(same(areaB() as *u8, TAIL as *u8, 5), top + 3);
+  Sys::close(sparse);
+
+  expectFile(treePath(base, "/empty", name), "", 0, top + 4);
+  expectFile(treePath(base, "/sub/deep", name), "deep\n", 5, top + 5);
+}
+
+/// Removes the tree at `base`.
+function removeTree(base: str, top: u64): void {
+  let mut path: u8[96];
+  let name: *mut u8 = &mut path[0] as *mut u8;
+
+  expect(Sys::unlink(treePath(base, "/small", name)), 0, top + 6);
+  expect(Sys::unlink(treePath(base, "/blocks", name)), 0, top + 6);
+  expect(Sys::unlink(treePath(base, "/sparse", name)), 0, top + 6);
+  expect(Sys::unlink(treePath(base, "/empty", name)), 0, top + 6);
+  expect(Sys::unlink(treePath(base, "/sub/deep", name)), 0, top + 7);
+  expect(Sys::removeDirectory(treePath(base, "/sub", name)), 0, top + 7);
+  expect(Sys::removeDirectory(base as *u8), 0, top + 7);
+  expect(Sys::open(base as *u8, Sys::O_RDONLY, 0), 0 - Sys::ENOENT, top + 7);
+}
+
+/// True when `path` exists (`ENOENT` is the only other answer accepted).
+function exists(path: str, status: u64): boolean {
+  let descriptor: i64 = Sys::open(path as *u8, Sys::O_RDONLY, 0);
+
+  if (descriptor >= 0) {
+    Sys::close(descriptor as u64);
+    return true;
+  }
+
+  expect(descriptor, 0 - Sys::ENOENT, status);
+
+  return false;
+}
+
+/// Checks 220-229: the tree of the previous run, if the disk has it, is
+/// intact and goes; this run's tree is made and stays for the host gate.
+function checkLeft(): void {
+  if (exists(LEFT, 220)) {
+    checkTree(LEFT, 220);
+    removeTree(LEFT, 220);
+  }
+
+  makeTree(LEFT, 224);
+  checkTree(LEFT, 224);
+}
+
+/// Checks 230-249: the two-boot check. The disk says which boot this is.
+function persist(): u64 {
+  if (exists(PERSIST, 230)) {
+    checkTree(PERSIST, 230);
+    removeTree(PERSIST, 230);
+    expect(Sys::sync(), 0, 238);
+    Io::print("disktest: the tree of the previous boot was on the disk, every byte matched, and is removed\n");
+    return 0;
+  }
+
+  makeTree(PERSIST, 240);
+  Io::print("disktest: the tree for the next boot is written and synced\n");
+
+  return 0;
+}
+
+/// The read-write suite (see the module header). `full` runs the full-disk
+/// checks.
+function readWriteSuite(full: boolean): void {
+  checkExisting();
+  checkCreateWrite();
+  checkTruncate();
+  checkBig();
+  checkSparse();
+  checkErrors();
+  checkSync();
+
+  if (full) {
+    checkFull();
+  }
+
+  expect(Sys::removeDirectory("/disk/work" as *u8), 0, 199);
+  checkListing(72);
+  checkText("/disk/hello.txt", HELLO, HELLO_LENGTH, 72);
+  checkLeft();
+}
+
 /// Exits 0 when `/disk` does not exist, 1 when it does.
 function checkAbsent(): u64 {
   let descriptor: i64 = Sys::open("/disk" as *u8, Sys::O_RDONLY, 0);
@@ -508,28 +1583,59 @@ function checkAbsent(): u64 {
   return 0;
 }
 
-/// Called by `_start` with argc and argv.
-@externName("ignis_main")
-function main(count: u64, values: *u64): u64 {
-  if (count > 1) {
-    if (named(Args::get(values, 1), "absent")) {
-      return checkAbsent();
-    }
-
-    Io::print("disktest: unknown mode\n");
-    return 2;
-  }
-
+/// The checks 10-58 and 72-75's listing, which both mounts pass.
+function checkReads(): void {
   checkSmallFiles();
   checkListing(20);
   checkPatterns();
   checkStats();
   checkMappings();
-  checkRefusals();
-  checkListing(72);
-  checkText("/disk/hello.txt", HELLO, HELLO_LENGTH, 72);
+}
 
-  Io::print("disktest: reads, listings, fstat, private mappings and the refusal of every change under /disk behave as expected\n");
+/// Called by `_start` with argc and argv.
+@externName("ignis_main")
+function main(count: u64, values: *u64): u64 {
+  let mut full: boolean = true;
+
+  if (count > 1) {
+    if (named(Args::get(values, 1), "absent")) {
+      return checkAbsent();
+    }
+
+    if (named(Args::get(values, 1), "quick")) {
+      full = false;
+    } else if (!named(Args::get(values, 1), "persist")) {
+      Io::print("disktest: unknown mode\n");
+      return 2;
+    }
+  }
+
+  let readOnly: boolean = exists(READ_ONLY_MARK, 9);
+
+  if (count > 1 && named(Args::get(values, 1), "persist")) {
+    if (readOnly) {
+      Io::print("disktest: persist skipped, the disk is mounted read-only\n");
+      return 0;
+    }
+
+    return persist();
+  }
+
+  checkReads();
+
+  if (readOnly) {
+    checkRefusals();
+    checkListing(72);
+    checkText("/disk/hello.txt", HELLO, HELLO_LENGTH, 72);
+
+    Io::print("disktest: reads, listings, fstat, private mappings and the refusal of every change under /disk behave as expected\n");
+
+    return 0;
+  }
+
+  readWriteSuite(full);
+
+  Io::print("disktest: reads, listings, mappings, and creating, writing, appending, truncating, syncing and removing files and directories under /disk behave as expected\n");
 
   return 0;
 }

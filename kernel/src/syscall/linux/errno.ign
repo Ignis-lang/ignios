@@ -99,8 +99,14 @@ namespace Syscall::Linux {
   /// Read-only file system (30): a change under the read-only `/disk`.
   const EROFS: i64 = 30;
 
-  /// Input/output error (5): a disk read failed.
+  /// Input/output error (5): a disk read or write failed.
   const EIO: i64 = 5;
+
+  /// No space left on device (28): the disk has no free block or inode.
+  const ENOSPC: i64 = 28;
+
+  /// Too many links (31): a directory of the disk is at its link limit.
+  const EMLINK: i64 = 31;
 
   /// The value a failing call returns in RAX: the errno, negated.
   function failure(errno: i64): u64 {
@@ -123,6 +129,8 @@ namespace Syscall::Linux {
       Fs::Vfs::BUSY -> EBUSY,
       Fs::Vfs::READ_ONLY -> EROFS,
       Fs::Vfs::IO -> EIO,
+      Fs::Vfs::NO_SPACE -> ENOSPC,
+      Fs::Vfs::TOO_MANY_LINKS -> EMLINK,
       Fs::Files::BAD_DESCRIPTOR -> EBADF,
       Fs::Files::TOO_MANY_OPEN -> EMFILE,
       Fs::Files::NOT_SEEKABLE -> ESPIPE,

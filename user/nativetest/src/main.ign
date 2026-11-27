@@ -32,6 +32,7 @@
 //! | 95-96  | `MAP` of length 0 or at an unaligned offset, `UNMAP` of an unaligned address: `INVALID` |
 //! | 97-98  | RDX comes back 0 from `CLOSE` and `YIELD` even when it went in as `0x1234`; call 512 is `NOT_SUPPORTED` |
 //! | 99     | `OPEN` of a path that crosses the user limit is `BAD_ADDRESS`        |
+//! | 101    | `SYNC` (27) returns status 0 and RDX 0, also with RDX 0x1234 on entry; `Sys::sync` is 0 |
 //! | 100    | a path with a NUL byte in it (`/nt/x\0y`, length 7) is `INVALID`    |
 //! | 120-125 | `CURRENT_DIRECTORY` is `/`; `CHANGE_DIRECTORY` to `/nt`, then paths relative to `CURRENT` start there; the current directory is `BUSY`; a file is `NOT_DIRECTORY`; a buffer too small is `INVALID` |
 //! | 130-137 | `SPAWN` of `/bin/pwd` and `WAIT` for its status 0; a second `WAIT` is `NOT_FOUND`; waiting for itself is `INVALID`; a missing program `NOT_FOUND`, a directory `IS_DIRECTORY`, a text file `INVALID`; arguments that do not match their count `INVALID`; a bad argument pointer `BAD_ADDRESS`; the child starts in the parent's current directory (`rmdir sub` from `/nt` removes `/nt/sub`) |
@@ -171,6 +172,9 @@ function checkBasics(): void {
   expect(Sys::call0(39), Sys::NOT_SUPPORTED, 0, 14);
   require(succeed(Sys::call0(Sys::PROCESS_ID), 15) > 0, 15);
   require(Sys::write(Sys::STDOUT, "" as *u8, 0) == 0 && Sys::write(9, "x" as *u8, 1) == 0 - (Sys::BAD_DESCRIPTOR as i64), 16);
+  expect(Sys::call0(Sys::SYNC), Sys::OK, 0, 101);
+  expect(Sys::call3(Sys::SYNC, 1, 2, 0x1234), Sys::OK, 0, 101);
+  require(Sys::sync() == 0, 101);
 }
 
 /// Opening, reading, seeking and describing `/etc/motd`. The path is passed

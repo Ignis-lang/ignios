@@ -18,7 +18,7 @@
 //! incompatible feature are accepted. A mount is read-write (`readOnly`
 //! false) unless `readOnlyReason` is a journal or an unknown read-only
 //! compatible feature; `Ext2::Writer` changes only such a mount, and the
-//! VFS still refuses every change to `/disk` until phase S5 connects it.
+//! VFS (`Fs::Vfs`) sends every change under `/disk` through it.
 //!
 //! ## Block Paths
 //!
@@ -26,7 +26,7 @@
 //! blocks are read and, by the writer, changed through `Dev::Blocks`. File
 //! data is not: `readFileBlock` reads one block straight into a caller's
 //! frame with one `Virtio::Block` request, and file blocks are written the
-//! same way.
+//! same way (`Ext2::Writer::writeData`: the next `sync` flushes them).
 //!
 //! ## Dependencies
 //!

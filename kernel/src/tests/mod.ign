@@ -21,11 +21,11 @@
 //! | `Tests::FileMapping`  | `file_mapping.ign`  | file regions: cache frames, private copy on write, shared writes, reservations |
 //! | `Tests::ProgramImage` | `program_image.ign` | ELF segments from the page cache: shared text, private data copies, BUSY files |
 //! | `Tests::Pci`          | `pci.ign`           | host bridge, BARs restored after sizing, the virtio-blk capabilities, a mapped BAR |
-//! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end |
+//! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end; the capacity the driver kept is the device's, for every disk |
 //! | `Tests::Blocks`       | `blocks.ign`        | the block cache: scratch blocks read back, hits, FULL, errors cache nothing, LRU eviction, ext2 magic on the data disk |
 //! | `Tests::Ext2`         | `ext2.ign`          | the ext2 reader on the data disk: mount, root listing, lookups, direct/single/double indirect blocks, refused superblocks |
 //! | `Tests::Writer`       | `writer.ign`        | the ext2 writer: allocators, inode fields, a file grown through the double indirect range and truncated to 0, `NO_SPACE`, a 4-group layout, directory records, create, mkdir, unlink, rmdir, the subtree `/dir/kept` the host gate checks |
-//! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache, every change `READ_ONLY`, no block reference or frame leaked |
+//! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
 //! | `Tests::Seeded`       | `seeded.ign`        | not a test: whether the data disk is the seeded image (its UUID), so the writer test, the three above and the disk run of `Tests::User` skip on any other disk |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |

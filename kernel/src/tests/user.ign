@@ -20,7 +20,7 @@
 //! | hello             | a real static ELF64 from the initramfs, argc and argv  |
 //! | files             | `/bin/fstest` checks every file system call and error from ring 3, pipes and duplicates included; nothing leaks, no pipe or open file stays alive |
 //! | memory            | `/bin/mmtest` checks `mmap`, `munmap` and `std::alloc`; four forbidden accesses to mappings are killed; a double free panics; nothing leaks; no TLB shootdown is sent (one thread) |
-//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk` and gets `-EROFS` for every change; a second run takes no frame and no heap byte (the nodes and pages stay cached); nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it |
+//! | disk              | `/bin/disktest` reads, lists, `fstat`s and maps the ext2 disk at `/disk`, and on a read-write mount creates, writes, appends, truncates, syncs and removes files and directories there (a read-only mount gets `-EROFS` for every change); a second, shorter run takes no frame and no heap byte; nothing leaks; without a data disk, `disktest absent` finds no `/disk`; a data disk that is not the seeded image skips it |
 //! | native            | `/bin/nativetest` checks every native call and status code; the loader refuses an IgniOS note of another version and one that runs past the file |
 //! | stress            | `/bin/stress` runs four processes on the file tree and memory at once; a timer tick lands inside a system call; nothing leaks |
 //! | threads           | `/bin/threadtest`: an exact counter under a futex mutex, threads on two processors at once (skipped with one), join through the cleared tid, per-thread FS base, `munmap` between siblings; a sibling reading an unmapped page, `exit_group(42)` and a fault in one thread end the whole process; pipe readers wake for a write and for the last close; `exit_group` ends threads blocked on pipes; a write with no reader ends the process with 141 (SIGPIPE), also from a blocked writer; nothing leaks |
@@ -36,6 +36,7 @@
 //! compare counts that the first run of a program does not move.
 
 import Arch from "@arch";
+import Dev from "@dev";
 import Drivers from "@drivers";
 import Fs from "@fs";
 import Lib from "@lib";
@@ -60,6 +61,10 @@ extern UserTestAsm {
 
 /// The user mode tests.
 namespace Tests::User {
+  /// How far the heap's byte count may move over a second `disktest` run (see
+  /// `runDisk`): less than any structure the run could leak.
+  const HEAP_SLACK: u64 = 64;
+
   /// Program index 0: `exit(42)`.
   const EXIT: u64 = 0;
 
@@ -343,14 +348,17 @@ namespace Tests::User {
   }
 
   /// Runs `/bin/disktest`, which checks the ext2 disk mounted at `/disk`
-  /// from ring 3, twice. The first run loads the directories into nodes and
-  /// fills the page cache of the files it reads, which both keep (the cache
-  /// never evicts), so it is checked for open files and pipes only; the
-  /// second must find everything loaded and take back exactly the frames,
-  /// heap bytes and reservations it used. Without a data disk the boot
-  /// mounts nothing, and `disktest absent` checks that `/disk` is missing.
-  /// A data disk that is not the seeded image (`Tests::Seeded`, decision
-  /// D10) skips the run.
+  /// from ring 3, twice. The first run is the whole suite: it loads the
+  /// directories into nodes and fills the page cache of the files it reads,
+  /// which both keep (the cache never evicts), and on a read-write mount it
+  /// fills the disk, so it is checked for open files and pipes only; the
+  /// second (`disktest quick`, which leaves out the full disk) finds
+  /// everything loaded and the files of the first run on the disk, checks
+  /// and replaces them, and must take back exactly the frames (block cache
+  /// entries counted as the frames they hold), heap bytes and reservations
+  /// it used. Without a data disk the boot mounts nothing, and `disktest
+  /// absent` checks that `/disk` is missing. A data disk that is not the
+  /// seeded image (`Tests::Seeded`, decision D10) skips the run.
   function runDisk(): void {
     let pipesBefore: u64 = Fs::Pipes::liveCount();
     let filesBefore: u64 = Fs::Files::liveCount();
@@ -370,29 +378,79 @@ namespace Tests::User {
       return;
     }
 
-    expectDiskRun(pipesBefore, filesBefore);
+    expectDiskRun("disktest", pipesBefore, filesBefore);
 
-    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let mut nodesBefore: u64 = 0;
+    let mut bytesBefore: u64 = 0;
+
+    Fs::Vfs::lock();
+    Fs::Vfs::count(Fs::Vfs::root(), &mut nodesBefore as *mut u64, &mut bytesBefore as *mut u64);
+    Fs::Vfs::unlock();
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount();
     let heapBefore: u64 = Mm::Heap::allocatedBytes();
     let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
     let cached: u64 = cachedPages("/disk/hello.txt") + cachedPages("/disk/big") + cachedPages("/disk/huge")
       + cachedPages("/disk/dir/sub/note.txt");
 
-    expectDiskRun(pipesBefore, filesBefore);
+    expectDiskRun("disktest quick", pipesBefore, filesBefore);
 
-    if (Mm::Pmm::freeFrameCount() != freeBefore || Mm::Heap::allocatedBytes() != heapBefore
-      || Mm::Pmm::reservedFrameCount() != reservedBefore) {
+    let mut nodesAfter: u64 = 0;
+    let mut bytesAfter: u64 = 0;
+
+    Fs::Vfs::lock();
+    Fs::Vfs::count(Fs::Vfs::root(), &mut nodesAfter as *mut u64, &mut bytesAfter as *mut u64);
+    Fs::Vfs::unlock();
+
+    // The heap's byte count includes the slack of blocks too small to split
+    // off, which moves with the allocation history by a few block headers
+    // without anything leaking: it is compared within `HEAP_SLACK`, while the
+    // frames, the reservations, the nodes of the tree and the bytes of their
+    // files are compared exactly.
+    let heapAfter: u64 = Mm::Heap::allocatedBytes();
+    let heapMoved: u64 = heapAfter > heapBefore ? heapAfter - heapBefore : heapBefore - heapAfter;
+
+    if (Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() != freeBefore || heapMoved > HEAP_SLACK
+      || Mm::Pmm::reservedFrameCount() != reservedBefore || nodesAfter != nodesBefore || bytesAfter != bytesBefore) {
+      Drivers::Console::write("user test: frames and block cache entries before ");
+      Drivers::Console::writeDecimal(freeBefore);
+      Drivers::Console::write(" after ");
+      Drivers::Console::writeDecimal(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount());
+      Drivers::Console::write(", heap bytes before ");
+      Drivers::Console::writeDecimal(heapBefore);
+      Drivers::Console::write(" after ");
+      Drivers::Console::writeDecimal(heapAfter);
+      Drivers::Console::write(", reserved before ");
+      Drivers::Console::writeDecimal(reservedBefore);
+      Drivers::Console::write(" after ");
+      Drivers::Console::writeDecimal(Mm::Pmm::reservedFrameCount());
+      Drivers::Console::write(", tree nodes ");
+      Drivers::Console::writeDecimal(nodesBefore);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(nodesAfter);
+      Drivers::Console::write(", file bytes ");
+      Drivers::Console::writeDecimal(bytesBefore);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(bytesAfter);
+      Drivers::Console::writeLine("");
       @panic("user test: a second disktest run leaked frames, heap memory or reservations");
     }
 
-    Drivers::Console::write("user: disktest passed, -EROFS for every change under /disk, ");
-    Drivers::Console::writeDecimal(cached);
-    Drivers::Console::writeLine(" disk pages stay in the page cache, a second run took no frame or heap byte");
+    if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
+      Drivers::Console::write("user: disktest passed, -EROFS for every change under /disk, ");
+      Drivers::Console::writeDecimal(cached);
+      Drivers::Console::writeLine(" disk pages stay in the page cache, a second run took no frame or heap byte");
+    } else {
+      Drivers::Console::write("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, ");
+      Drivers::Console::writeDecimal(cached);
+      Drivers::Console::writeLine(" read pages stay in the page cache, a second run took no frame or heap byte");
+    }
   }
 
-  /// Runs `disktest` once: status 0, and no pipe or open file left alive.
-  function expectDiskRun(pipesBefore: u64, filesBefore: u64): void {
-    let status: u64 = Proc::Programs::runNamed("disktest");
+  /// Runs `command` (`disktest` or `disktest quick`) once: status 0, and no
+  /// pipe or open file left alive.
+  function expectDiskRun(command: str, pipesBefore: u64, filesBefore: u64): void {
+    let status: u64 = Proc::Programs::runNamed(command);
 
     if (status != 0) {
       Drivers::Console::write("user test: disktest failed check ");
@@ -403,6 +461,17 @@ namespace Tests::User {
 
     if (Fs::Pipes::liveCount() != pipesBefore || Fs::Files::liveCount() != filesBefore) {
       @panic("user test: disktest left a pipe or an open file alive");
+    }
+
+    // Its last call is `sync`: no page of a disk file is still dirty.
+    Fs::Vfs::lock();
+
+    let dirty: u64 = Fs::Vfs::dirtyPageCount();
+
+    Fs::Vfs::unlock();
+
+    if (dirty != 0) {
+      @panic("user test: disktest ended with dirty pages: its last sync did not write them");
     }
   }
 

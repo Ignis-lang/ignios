@@ -124,4 +124,13 @@ namespace Syscall::Operation {
 
   /// Start a program with chosen descriptors 0, 1 and 2.
   const SPAWN_WITH: u8 = 35;
+
+  /// Write every change of the disk to it.
+  const SYNC: u8 = 36;
+
+  /// Write the changes of one file, and the metadata of its disk, to it.
+  const FILE_SYNC: u8 = 37;
+
+  /// Cut or extend the file open as a descriptor.
+  const TRUNCATE: u8 = 38;
 }

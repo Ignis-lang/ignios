@@ -10,8 +10,11 @@
 //! | power off   | ACPI sleep state S5: write `SLP_TYP << 10 \| SLP_EN` to PM1a (and PM1b) |
 //! | reset       | the FADT reset register; else the 8042 reset line (command `0xFE` to port `0x64`) |
 //!
-//! Both first print a line and turn interrupts off. Nothing needs saving: the
-//! files live in memory and are lost either way.
+//! Both first print a line and turn interrupts off. The files in memory are
+//! lost either way. The disk is not: the `reboot` and `shutdown` system calls
+//! sync it, and mark it clean, before they call `Power`
+//! (`Syscall::Core::syncForPower`), while the scheduler and interrupts still
+//! work; `Power` itself writes nothing.
 //!
 //! Before S5 the chipset must be in ACPI mode (PM1a bit 0, `SCI_EN`). Firmware
 //! may leave it in legacy mode; then the kernel writes `ACPI_ENABLE` to the

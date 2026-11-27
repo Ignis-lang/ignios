@@ -167,6 +167,9 @@ export namespace Sys {
   /// Start a program with chosen descriptors 0, 1 and 2.
   const SPAWN_WITH: u64 = 26;
 
+  /// Write every change of the disk to it.
+  const SYNC: u64 = 27;
+
   /// Descriptor 0, the console, which reads as empty.
   const STDIN: u64 = 0;
 
@@ -329,8 +332,14 @@ export namespace Sys {
   /// A change under a read-only mount.
   const READ_ONLY: u64 = 20;
 
-  /// A disk read failed.
+  /// A disk request failed.
   const IO: u64 = 21;
+
+  /// The disk has no free block or inode left.
+  const NO_SPACE: u64 = 22;
+
+  /// A directory of the disk is at its link limit.
+  const TOO_MANY_LINKS: u64 = 23;
 
   /// The portable error names, as in the Linux flavour, with native values.
   const ENOENT: i64 = 1;
@@ -391,6 +400,12 @@ export namespace Sys {
 
   /// Input/output error.
   const EIO: i64 = 21;
+
+  /// No space left on the device.
+  const ENOSPC: i64 = 22;
+
+  /// Too many links.
+  const EMLINK: i64 = 23;
 
   /// A call with no arguments.
   function call0(number: u64): Sys::Result {
@@ -655,7 +670,14 @@ export namespace Sys {
     return portable(call1(WAIT, id));
   }
 
-  /// Resets the machine. Returns only on failure, with the negated status.
+  /// `SYNC`: writes every change of the disk to it. Returns 0, or the negated
+  /// status (`IO` when the disk did not take everything).
+  function sync(): i64 {
+    return portable(call0(SYNC));
+  }
+
+  /// Writes every change of the disk to it, marks it clean and resets the
+  /// machine. Returns only on failure, with the negated status.
   function reboot(): i64 {
     return portable(call1(POWER, POWER_REBOOT));
   }
@@ -696,6 +718,8 @@ export namespace Sys {
       WOULD_BLOCK -> "Resource temporarily unavailable",
       READ_ONLY -> "Read-only file system",
       IO -> "Input/output error",
+      NO_SPACE -> "No space left on device",
+      TOO_MANY_LINKS -> "Too many links",
       _ -> "Unknown error",
     };
   }

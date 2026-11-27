@@ -71,7 +71,11 @@
 //!
 //! **Power** takes 1 to reset the machine and 2 to power it off; neither
 //! returns on success. Another action is `INVALID`, and a machine that cannot
-//! power off returns `NOT_SUPPORTED`.
+//! power off returns `NOT_SUPPORTED`. Both first write every change of the
+//! disk to it and mark it clean (`Syscall::Core::syncForPower`), while the
+//! scheduler and interrupts still work. **Sync** (27) writes every dirty
+//! page and block of the disk without marking it clean; `IO` when the disk
+//! did not take everything.
 //!
 //! **Spawn** takes the program's path and its arguments packed as
 //! NUL-terminated strings with their total size and count; the child starts
@@ -213,8 +217,11 @@ namespace Syscall::Native {
       Sched::Scheduler::yield();
     } else if (operation == Operation::SLEEP) {
       sleep(first);
+    } else if (operation == Operation::SYNC) {
+      status = Fs::Files::syncAll();
     } else if (operation == Operation::POWER) {
       if (first == POWER_REBOOT) {
+        Syscall::Core::syncForPower();
         Power::reset();
       }
 
@@ -223,7 +230,9 @@ namespace Syscall::Native {
         return;
       }
 
+      Syscall::Core::syncForPower();
       Power::powerOff();
+      Syscall::Core::resumeAfterPower();
       finish(frame, Native::NOT_SUPPORTED, 0);
       return;
     } else {

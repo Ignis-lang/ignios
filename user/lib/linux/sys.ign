@@ -118,6 +118,18 @@ export namespace Sys {
   /// Linux system call number 79.
   const GETCWD: u64 = 79;
 
+  /// `fsync`, number 74.
+  const FSYNC: u64 = 74;
+
+  /// `fdatasync`, number 75.
+  const FDATASYNC: u64 = 75;
+
+  /// `ftruncate`, number 77.
+  const FTRUNCATE: u64 = 77;
+
+  /// `sync`, number 162.
+  const SYNC: u64 = 162;
+
   /// Linux system call number 80.
   const CHDIR: u64 = 80;
 
@@ -299,8 +311,14 @@ export namespace Sys {
   /// Read-only file system: a change under a read-only mount.
   const EROFS: i64 = 30;
 
-  /// Input/output error: a disk read failed.
+  /// Input/output error: a disk request failed.
   const EIO: i64 = 5;
+
+  /// No space left on device (28).
+  const ENOSPC: i64 = 28;
+
+  /// Too many links (31).
+  const EMLINK: i64 = 31;
 
   /// Bad file descriptor (9).
   const EBADF: i64 = 9;
@@ -657,6 +675,29 @@ export namespace Sys {
     (*result).mode = mode & 0x1FF;
   }
 
+  /// `sync()`: writes every dirty page and block of the disk to it. 0 or
+  /// -errno (-EIO when the disk did not take everything).
+  function sync(): i64 {
+    return call0(SYNC);
+  }
+
+  /// `fsync(descriptor)`: the file's dirty pages, then the disk's metadata and
+  /// a FLUSH. 0 or -errno.
+  function fsync(descriptor: u64): i64 {
+    return call1(FSYNC, descriptor);
+  }
+
+  /// `fdatasync(descriptor)`: 0 or -errno.
+  function fdatasync(descriptor: u64): i64 {
+    return call1(FDATASYNC, descriptor);
+  }
+
+  /// `ftruncate(descriptor, length)`: cuts or extends the file open for
+  /// writing to `length` bytes. 0 or -errno.
+  function truncate(descriptor: u64, length: u64): i64 {
+    return call2(FTRUNCATE, descriptor, length);
+  }
+
   /// `unlinkat(dirfd, path, flags)`: 0 or -errno.
   function unlinkAt(directory: u64, path: *u8, flags: u64): i64 {
     return call3(UNLINKAT, directory, @integerFromPointer(path), flags);
@@ -713,6 +754,8 @@ export namespace Sys {
       ENAMETOOLONG -> "File name too long",
       EROFS -> "Read-only file system",
       EIO -> "Input/output error",
+      ENOSPC -> "No space left on device",
+      EMLINK -> "Too many links",
       ENOSYS -> "Function not implemented",
       _ -> "Unknown error",
     };

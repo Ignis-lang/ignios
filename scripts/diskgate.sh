@@ -1,7 +1,9 @@
 #!/bin/sh
-# The data disk gate (storage S4 decision D3, S5 decision D9).
+# The data disk gate (storage S4 decision D3, S5 decisions D4 and D9).
 #
 # Usage: diskgate.sh check IMAGE
+#        diskgate.sh check-persist IMAGE
+#        diskgate.sh clean IMAGE
 #        diskgate.sh record IMAGE SUMFILE
 #        diskgate.sh check IMAGE SUMFILE
 #
@@ -12,16 +14,31 @@
 # not its superblock says it was unmounted cleanly, so a boot that QEMU's
 # timeout ended without the last sync still passes.
 #
-# It then reads the subtree that the writer self-test (Tests::Writer) leaves
-# on purpose, `/dir/kept`, with `debugfs -R` and compares names, types, sizes,
-# link counts and bytes with what the test wrote:
+# It then reads the subtrees that the tests leave on purpose with `debugfs
+# -R` and compares names, types, sizes, link counts and bytes with what they
+# wrote. The writer self-test (Tests::Writer) leaves:
 #
 #     /dir/kept/hello.txt     "Kept by the ext2 writer self-test.\n"
 #     /dir/kept/blocks        53348 bytes, byte i of block b is (b * 131 + i * 7 + 3) & 255
 #     /dir/kept/sub/deep.txt  "deep\n"
 #     /dir/kept/wide/         the records `n000` and `n049` (200-byte names, `x` padded)
 #
-# Directory records whose inode number is 0 (removed names) are not listed.
+# and `disktest`, through the VFS, `/dir/left` (and, in the two-boot checks,
+# `/dir/persist`; `check` requires it absent, `check-persist` present):
+#
+#     small     "Left by disktest.\n"
+#     blocks    4505723 bytes (1100 blocks and 123 bytes), byte i is (i * 5 + 9) & 255
+#     sparse    2097157 bytes: a hole of 2 MiB, then "tail\n"
+#     empty     0 bytes
+#     sub/deep  "deep\n"
+#
+# The seeded files (`hello.txt`, `dir/sub/note.txt`, `big`, `huge`) must be as
+# `scripts/mkdiskroot.py` wrote them. Directory records whose inode number is 0
+# (removed names) are not listed.
+#
+# `clean IMAGE` checks the superblock state with `dumpe2fs -h`: "clean", as
+# after the sync of `reboot` or `shutdown` (a boot that QEMU's timeout ended
+# says "not clean").
 #
 # For a disk that must stay byte for byte as it was (a read-only mount),
 # `record` writes the sha256 of IMAGE to SUMFILE right before QEMU starts and
@@ -31,11 +48,12 @@
 set -u
 
 usage() {
-	echo "usage: diskgate.sh check IMAGE | record IMAGE SUMFILE | check IMAGE SUMFILE" >&2
+	echo "usage: diskgate.sh check IMAGE | check-persist IMAGE | clean IMAGE | record IMAGE SUMFILE | check IMAGE SUMFILE" >&2
 	exit 2
 }
 
 [ $# -ge 2 ] || usage
+
 
 action=$1
 image=$2
@@ -62,20 +80,86 @@ expect() {
 	fi
 }
 
-# Compares the subtree `/dir/kept` with what Tests::Writer wrote.
+# Compares a tree `disktest` made at DIR with what it wrote (see above).
+tree() {
+	dir=$1
+	expect "the listing of $dir" "$(listing "$dir")" \
+		"$(printf '040755 sub\n100644 blocks 4505723\n100644 empty 0\n100644 small 18\n100644 sparse 2097157')"
+	expect "the listing of $dir/sub" "$(listing "$dir/sub")" "100644 deep 5"
+	expect "the links of $dir" "$(links "$dir")" 3
+	expect "the links of $dir/sub" "$(links "$dir/sub")" 2
+
+	debugfs -R "cat $dir/small" "$image" > "$work/small" 2> /dev/null
+	printf 'Left by disktest.\n' > "$work/small.wanted"
+	cmp -s "$work/small" "$work/small.wanted" || expect "the bytes of $dir/small" "$(cat "$work/small")" "$(cat "$work/small.wanted")"
+
+	debugfs -R "cat $dir/sub/deep" "$image" > "$work/deep" 2> /dev/null
+	printf 'deep\n' > "$work/deep.wanted"
+	cmp -s "$work/deep" "$work/deep.wanted" || expect "the bytes of $dir/sub/deep" "$(cat "$work/deep")" "$(cat "$work/deep.wanted")"
+
+	debugfs -R "cat $dir/blocks" "$image" > "$work/tree.blocks" 2> /dev/null
+	python3 -I -c 'import sys; p = bytes(((i * 5 + 9) & 255) for i in range(256)); sys.stdout.buffer.write((p * 17601)[:4505723])' \
+		> "$work/tree.blocks.wanted"
+	if ! cmp -s "$work/tree.blocks" "$work/tree.blocks.wanted"; then
+		echo "disk gate: the bytes of $dir/blocks in $image differ from what disktest wrote" >&2
+		exit 1
+	fi
+
+	debugfs -R "cat $dir/sparse" "$image" > "$work/sparse" 2> /dev/null
+	python3 -I -c 'import sys; sys.stdout.buffer.write(bytes(2097152) + b"tail\n")' > "$work/sparse.wanted"
+	if ! cmp -s "$work/sparse" "$work/sparse.wanted"; then
+		echo "disk gate: the bytes of $dir/sparse in $image differ from what disktest wrote" >&2
+		exit 1
+	fi
+
+	expect "the size of $dir/empty" "$(debugfs -R "stat $dir/empty" "$image" 2> /dev/null | sed -n 's/.*Size: \([0-9]*\).*/\1/p' | head -1)" 0
+}
+
+# The seeded files are as scripts/mkdiskroot.py wrote them.
+seeded() {
+	debugfs -R "cat /hello.txt" "$image" > "$work/hello.seed" 2> /dev/null
+	printf 'Hello from the disk.\n' > "$work/hello.seed.wanted"
+	cmp -s "$work/hello.seed" "$work/hello.seed.wanted" || expect "the bytes of /hello.txt" "$(cat "$work/hello.seed")" "$(cat "$work/hello.seed.wanted")"
+
+	debugfs -R "cat /dir/sub/note.txt" "$image" > "$work/note.seed" 2> /dev/null
+	printf 'A note two directories down.\n' > "$work/note.seed.wanted"
+	cmp -s "$work/note.seed" "$work/note.seed.wanted" || expect "the bytes of /dir/sub/note.txt" "$(cat "$work/note.seed")" "$(cat "$work/note.seed.wanted")"
+
+	for file in big:61440 huge:5242880; do
+		name=${file%%:*}
+		size=${file##*:}
+		debugfs -R "cat /$name" "$image" > "$work/$name.seed" 2> /dev/null
+		python3 -I -c "import sys; p = bytes(((i * 7 + 3) & 255) for i in range(256)); sys.stdout.buffer.write((p * ($size // 256 + 1))[:$size])" \
+			> "$work/$name.seed.wanted"
+		if ! cmp -s "$work/$name.seed" "$work/$name.seed.wanted"; then
+			echo "disk gate: the seeded file /$name in $image changed" >&2
+			exit 1
+		fi
+	done
+}
+
+# Compares the subtrees the tests leave with what they wrote. `persist` is
+# `present` or `absent`: whether `/dir/persist` must be there.
 content() {
+	persist=$1
 	work=$(mktemp -d) || exit 1
 	trap 'rm -rf "$work"' EXIT
 	filler=$(printf '%196s' '' | tr ' ' x)
 
-	expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 sub')"
+	if [ "$persist" = present ]; then
+		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 persist\n040755 sub')"
+		expect "the links of /dir" "$(links /dir)" 6
+	else
+		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 sub')"
+		expect "the links of /dir" "$(links /dir)" 5
+	fi
+
 	expect "the listing of /dir/kept" "$(listing /dir/kept)" \
 		"$(printf '040755 sub\n040755 wide\n100644 blocks 53348\n100644 hello.txt 35')"
 	expect "the listing of /dir/kept/sub" "$(listing /dir/kept/sub)" "100644 deep.txt 5"
 	expect "the listing of /dir/kept/wide" "$(listing /dir/kept/wide)" \
 		"$(printf '100644 n000%s 0\n100644 n049%s 0' "$filler" "$filler")"
 
-	expect "the links of /dir" "$(links /dir)" 4
 	expect "the links of /dir/kept" "$(links /dir/kept)" 4
 	expect "the links of /dir/kept/sub" "$(links /dir/kept/sub)" 2
 	expect "the links of /dir/kept/wide" "$(links /dir/kept/wide)" 2
@@ -96,12 +180,35 @@ content() {
 		echo "disk gate: the bytes of /dir/kept/blocks in $image differ from what the writer self-test wrote" >&2
 		exit 1
 	fi
+
+	tree /dir/left
+	[ "$persist" = present ] && tree /dir/persist
+	seeded
 }
 
 case $action in
 record)
 	[ $# -eq 3 ] || usage
 	sha256sum "$image" > "$3"
+	;;
+clean)
+	[ $# -eq 2 ] || usage
+	state=$(dumpe2fs -h "$image" 2> /dev/null | sed -n 's/^Filesystem state: *//p')
+	if [ "$state" != clean ]; then
+		echo "disk gate: the superblock of $image says '$state', not 'clean', after a sync of reboot or shutdown" >&2
+		exit 1
+	fi
+	echo "disk gate: $image is marked clean"
+	;;
+check-persist)
+	[ $# -eq 2 ] || usage
+	if ! e2fsck -fn "$image" > /dev/null 2>&1; then
+		echo "disk gate: e2fsck -fn $image failed, the file system is not clean" >&2
+		e2fsck -fn "$image" >&2
+		exit 1
+	fi
+	content present
+	echo "disk gate: $image passed e2fsck -fn and holds the trees the tests left, /dir/persist too"
 	;;
 check)
 	[ $# -le 3 ] || usage
@@ -117,8 +224,8 @@ check)
 		fi
 		echo "disk gate: $image passed e2fsck -fn and its sha256 is unchanged"
 	else
-		content
-		echo "disk gate: $image passed e2fsck -fn and holds /dir/kept as the writer self-test left it"
+		content absent
+		echo "disk gate: $image passed e2fsck -fn and holds /dir/kept and /dir/left as the tests left them"
 	fi
 	;;
 *)

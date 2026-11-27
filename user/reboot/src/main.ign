@@ -8,7 +8,8 @@
 //! | the reset works        | the kernel prints `power: rebooting`, the machine boots again | (none) |
 //! | the call comes back    | `reboot: REASON` on standard error                  | 1      |
 //!
-//! The files in memory are lost, as on any reboot.
+//! The files in memory are lost, as on any reboot. The kernel first writes
+//! every change of the disk at `/disk` to it and marks it clean.
 
 import Io from "std::io";
 import Sys from "std::sys";

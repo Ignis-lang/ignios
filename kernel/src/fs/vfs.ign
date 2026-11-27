@@ -23,8 +23,9 @@
 //! copy its data: `data` points into the archive, which Limine loaded and
 //! the kernel mapped read only. The first write to such a file copies the
 //! data to the heap and the file owns it from then on (copy on write), so
-//! the archive is never modified. Nothing here is saved anywhere: files and
-//! directories created at run time are gone after a reboot.
+//! the archive is never modified. Files and directories of the tree live in
+//! memory and are gone after a reboot, except under `/disk`, the ext2 data
+//! disk (see Backing).
 //!
 //! ## Page cache
 //!
@@ -52,13 +53,14 @@
 //! down keeps the frames and zeroes their bytes past the new end, so no
 //! mapping sees the cut bytes. The cache holds one reference to each frame
 //! (a mapping takes its own with `Mm::Pmm::reference`) and gives them back
-//! only when the node is freed; nothing is evicted. The VFS lock guards it.
+//! only when the node is freed (or, for a disk file, truncated away); nothing
+//! is evicted. The VFS lock guards it.
 //!
 //! ## Backing
 //!
 //! A node's `backing` says where its contents live. `IN_MEMORY` is
 //! everything above: the archive or the heap. `EXT2` is a node of the ext2
-//! disk mounted read-only at `/disk` (`mountExt2`): it names its
+//! disk mounted at `/disk` (`mountExt2`): it names its
 //! `Ext2::FileSystem` and its inode number, and has no `data`.
 //!
 //! ```text
@@ -82,11 +84,45 @@
 //! under the VFS lock, from a page fault too; the block cache and the
 //! driver rank above it (`Lib::MutexRank::BLOCK_CACHE`, `VIRTIO_BLOCK`).
 //!
-//! Every change of an `EXT2` node is `READ_ONLY`: `create` of a new name
+//! ## Read-write disk
+//!
+//! When the mount is read-write (`Ext2::FileSystem.readOnly` false,
+//! `Fs::Mount`), a change of an `EXT2` node goes to `Ext2::Writer` and the
+//! tree in the same call, so the nodes and the disk agree, also after a
+//! failure:
+//!
+//! | Operation            | On the disk, then in the tree                                      |
+//! |----------------------|---------------------------------------------------------------------|
+//! | `create` file, mkdir | `Ext2::Writer::createFile` or `makeDirectory`; the node is allocated first, so a failure leaves neither |
+//! | `remove`             | `unlinkFile` or `removeDirectory`; the node (and its dirty pages, not written) goes with the name, also when the failure came after the record was removed |
+//! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`) |
+//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty marks; a page a region maps stays as a zero page |
+//! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`) |
+//!
+//! A page of a disk file is dirty when it was written to and not yet written
+//! back: `Fs::Node.dirty` has one byte per cache entry and `dirtyPages` counts
+//! the marks. The block of a dirty page is already allocated, and a page
+//! whose block is a hole is written to no block (a page left behind by a
+//! failed truncation). Write-back happens only in `syncNode`, `syncAll` and
+//! `syncAndMarkValid`; a failure (`IO`) leaves the page dirty. A new page is
+//! written whole: `mapBlock` returns a block that holds whatever the disk had.
+//! `syncAndMarkValid` is the sync of a reboot or shutdown: it also marks the
+//! superblock clean, and `resumeDisk` marks it in use again when the machine
+//! stays up.
+//!
+//! A regular file whose inode has more than one link (made by nothing but a
+//! test) is `READ_ONLY` for `write` and `truncate`: two nodes would cache one
+//! inode's pages. Unlinking one of its names works. No time is stored but
+//! `NO_CLOCK` (0), and a new file is rw-r--r--, a directory rwxr-xr-x
+//! whatever mode is asked. A writable `MAP_SHARED` mapping of a disk file
+//! stays refused (`Syscall::Core::map`).
+//!
+//! On a read-only mount (a journal, an unknown read-only feature) every
+//! change of an `EXT2` node is `READ_ONLY`: `create` of a new name
 //! in a disk directory (an existing name is `EXISTS` first, as on Linux),
 //! `remove`, `write` and `truncate` of a disk node, and in
-//! `Fs::Files` an open for writing, with `CREATE` or `TRUNCATE`. Removing
-//! the mount point itself is `BUSY`. Nothing writes the disk.
+//! `Fs::Files` an open for writing, with `CREATE` or `TRUNCATE`; nothing
+//! writes the disk. Removing the mount point itself is `BUSY` on both.
 //!
 //! Three counters keep a mapped file whole: `mappings` (the memory regions
 //! that name the node) refuses removal, `images` (the regions of a running
@@ -128,8 +164,10 @@
 //! | `INVALID`       | a malformed request (an empty name, `..`)  | `EINVAL`  |
 //! | `TOO_LARGE`     | a file would grow past `MAX_FILE_SIZE` (64 MiB) | `EFBIG` |
 //! | `BUSY`          | removing a node that is open, pinned or mapped, or the mount point of a disk; writing or truncating a pinned file or a program image | `EBUSY`   |
-//! | `READ_ONLY`     | changing a node of a read-only mounted disk | `EROFS`   |
-//! | `IO`            | a disk read failed or found a corrupt structure | `EIO`   |
+//! | `READ_ONLY`     | changing a node of a read-only mounted disk, or a disk file with more than one link | `EROFS`   |
+//! | `IO`            | a disk request failed or found a corrupt structure | `EIO`   |
+//! | `NO_SPACE`      | the disk has no free block or inode        | `ENOSPC`  |
+//! | `TOO_MANY_LINKS`| a disk directory is at its link limit      | `EMLINK`  |
 //!
 //! One mutex, the VFS lock (`lock`, rank `Lib::MutexRank::VFS`), guards the
 //! whole tree, the node data, every descriptor table and every current
@@ -203,8 +241,22 @@ namespace Fs {
     /// bytes; `data` keeps the bytes of the pages that are not cached.
     public cache: *mut u64;
 
-    /// The entries of `cache`.
+    /// The entries of `cache` in use: the pages up to the highest one that
+    /// was cached.
     public cachePages: u64;
+
+    /// The entries `cache` (and `dirty`) has room for, at least `cachePages`;
+    /// the ones past `cachePages` are 0.
+    public cacheCapacity: u64;
+
+    /// One byte per page of `cache`, 1 for a page written to since it was
+    /// last written to its disk: the dirty marks of a disk file. A heap
+    /// array of at least `cachePages` entries, null until the first write to
+    /// the file.
+    public dirty: *mut u8;
+
+    /// The pages marked in `dirty`.
+    public dirtyPages: u64;
 
     /// The memory regions that name the node. While above 0 the node cannot
     /// be removed (`BUSY`).
@@ -251,6 +303,15 @@ record VfsState {
   static mut diskInode: Ext2::Inode;
   static mut diskRecord: Ext2::DirectoryRecord;
 
+  /// The inode of the file `write` and `truncate` change, and of the
+  /// directory `create` and `remove` change. Separate from `diskInode`,
+  /// which every page fill overwrites.
+  static mut diskFile: Ext2::Inode;
+  static mut diskParent: Ext2::Inode;
+
+  /// The root of the mounted disk (`mountExt2`), null without a mount.
+  static mut mounted: *mut Fs::Node = null;
+
   /// The VFS lock, rank `Lib::MutexRank::VFS`: guards the whole tree, the
   /// node data, every descriptor table and every current directory.
   static mut lock: Sched::Mutex;
@@ -274,7 +335,7 @@ namespace Fs::Vfs {
   /// A node whose contents are in memory: the archive or the heap.
   const IN_MEMORY: u64 = 0;
 
-  /// A node of a mounted ext2 disk, read-only.
+  /// A node of a mounted ext2 disk.
   const EXT2: u64 = 1;
 
   /// The permission bits a disk node keeps from its inode's `i_mode`.
@@ -322,6 +383,16 @@ namespace Fs::Vfs {
   /// A disk read failed or found a corrupt structure.
   const IO: u64 = 12;
 
+  /// The disk has no free block or inode left.
+  const NO_SPACE: u64 = 13;
+
+  /// A directory of the disk has as many links as ext2 allows.
+  const TOO_MANY_LINKS: u64 = 14;
+
+  /// The time stored in the inodes this kernel makes or changes: it has no
+  /// calendar clock yet.
+  const NO_CLOCK: u64 = 0;
+
   /// The largest file: 64 MiB. Files live on the kernel heap, which holds at
   /// most 256 MiB, and a write or a `truncate` past this is `TOO_LARGE`
   /// before anything is allocated.
@@ -345,6 +416,9 @@ namespace Fs::Vfs {
 
   /// The bytes of one page of the page cache: one frame.
   const PAGE_SIZE: u64 = 4096;
+
+  /// The fewest entries a cache table is allocated with.
+  const MIN_CACHE_ENTRIES: u64 = 16;
 
   /// ASCII `/`.
   const SLASH: u8 = 0x2F;
@@ -602,10 +676,11 @@ namespace Fs::Vfs {
     return OK;
   }
 
-  /// True when `node` belongs to a read-only mounted disk: every change of
-  /// it, and every creation in it, is `READ_ONLY`.
+  /// True when `node` belongs to a disk mounted read-only: every change of
+  /// it, and every creation in it, is `READ_ONLY`. A node of a read-write
+  /// mount is not.
   function isReadOnly(node: *mut Fs::Node): boolean {
-    return (*node).backing == EXT2;
+    return (*node).backing == EXT2 && (*(*node).fileSystem).readOnly;
   }
 
   /// The inode number `stat` reports for `node`: the ext2 inode number of a
@@ -647,6 +722,7 @@ namespace Fs::Vfs {
     (*directory).childrenLoaded = 0;
     (*directory).mode = (*inode).mode & PERMISSION_BITS;
     (*directory).size = (*inode).size;
+    VfsState::mounted = directory;
 
     return OK;
   }
@@ -763,6 +839,424 @@ namespace Fs::Vfs {
     }
   }
 
+  /// The `Fs::Vfs` status of a result of `Ext2::Writer`: an impossible
+  /// structure or a failed disk request is `IO`; a directory that cannot grow
+  /// is `NO_SPACE`; a name `Ext2::Writer` does not accept, and an inode that
+  /// is neither a file nor a directory (the tree has no such node), is
+  /// `INVALID`.
+  function statusOfDisk(result: u64): u64 {
+    return match (result) {
+      Ext2::Writer::OK -> OK,
+      Ext2::Writer::NO_SPACE -> NO_SPACE,
+      Ext2::Writer::TOO_LARGE -> NO_SPACE,
+      Ext2::Writer::READ_ONLY -> READ_ONLY,
+      Ext2::Writer::NO_MEMORY -> NO_MEMORY,
+      Ext2::Writer::NOT_FOUND -> NOT_FOUND,
+      Ext2::Writer::NOT_DIRECTORY -> NOT_DIRECTORY,
+      Ext2::Writer::EXISTS -> EXISTS,
+      Ext2::Writer::IS_DIRECTORY -> IS_DIRECTORY,
+      Ext2::Writer::NOT_EMPTY -> NOT_EMPTY,
+      Ext2::Writer::NAME_TOO_LONG -> NAME_TOO_LONG,
+      Ext2::Writer::TOO_MANY_LINKS -> TOO_MANY_LINKS,
+      Ext2::Writer::BAD_NAME -> INVALID,
+      Ext2::Writer::UNSUPPORTED -> INVALID,
+      _ -> IO,
+    };
+  }
+
+  /// Makes the file or directory `name` in `directory`, a node of a
+  /// read-write disk, on the disk, and then its node. The node is allocated
+  /// first, so a failure after the disk changed cannot leave a name on the
+  /// disk that the tree lacks. The new node has no page cache and, for a
+  /// directory, no children to read. `directory`'s size follows the
+  /// inode's, which grows when a block is appended.
+  function createOnDisk(directory: *mut Fs::Node, name: *u8, length: u64, kind: u64, result: *mut *mut Fs::Node): u64 {
+    if (kind != FILE && kind != DIRECTORY) {
+      return INVALID;
+    }
+
+    let node: *mut Fs::Node = newNode(kind, name, length, kind == DIRECTORY ? DIRECTORY_MODE : FILE_MODE);
+
+    if (node == null) {
+      return NO_MEMORY;
+    }
+
+    let fs: *Ext2::FileSystem = (*directory).fileSystem as *Ext2::FileSystem;
+    let parent: *mut Ext2::Inode = &mut VfsState::diskParent as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*directory).inode, parent) != Ext2::Reader::OK) {
+      freeNode(node);
+      return IO;
+    }
+
+    let mut number: u64 = 0;
+    let mut made: u64 = Ext2::Writer::OK;
+
+    if (kind == FILE) {
+      made = Ext2::Writer::createFile(fs, parent, name, length, NO_CLOCK, &mut number as *mut u64);
+    } else {
+      made = Ext2::Writer::makeDirectory(fs, parent, name, length, NO_CLOCK, &mut number as *mut u64);
+    }
+
+    (*directory).size = (*parent).size;
+
+    if (made != Ext2::Writer::OK) {
+      freeNode(node);
+      return statusOfDisk(made);
+    }
+
+    (*node).backing = EXT2;
+    (*node).fileSystem = (*directory).fileSystem;
+    (*node).inode = number;
+
+    if (kind == DIRECTORY) {
+      (*node).size = Ext2::Reader::BLOCK_SIZE;
+      (*node).childrenLoaded = 1;
+    }
+
+    attach(directory, node);
+    *result = node;
+
+    return OK;
+  }
+
+  /// Removes the name of `node`, a node of a read-write disk, from its
+  /// parent on the disk: a file loses a link (and its blocks and inode with
+  /// the last one), an empty directory goes. Writes 1 to `gone` when the
+  /// parent no longer has the name, also after a failure that came after
+  /// the record was removed (the space is then lost, never a record that
+  /// names a freed inode), so the caller keeps the tree in step with the
+  /// disk; 0 when the name is still there.
+  function removeFromDisk(node: *mut Fs::Node, gone: *mut u64): u64 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let parentNode: *mut Fs::Node = (*node).parent;
+    let parent: *mut Ext2::Inode = &mut VfsState::diskParent as *mut Ext2::Inode;
+    let name: *u8 = (*node).name as *u8;
+
+    *gone = 0;
+
+    if (Ext2::Reader::readInode(fs, (*parentNode).inode, parent) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    let mut removed: u64 = Ext2::Writer::OK;
+
+    if ((*node).kind == DIRECTORY) {
+      removed = Ext2::Writer::removeDirectory(fs, parent, name, (*node).nameLength, NO_CLOCK);
+    } else {
+      removed = Ext2::Writer::unlinkFile(fs, parent, name, (*node).nameLength, NO_CLOCK);
+    }
+
+    (*parentNode).size = (*parent).size;
+
+    if (removed == Ext2::Writer::OK) {
+      *gone = 1;
+      return OK;
+    }
+
+    let mut number: u64 = 0;
+
+    if (Ext2::Directory::lookup(fs, parent as *Ext2::Inode, name, (*node).nameLength, &mut number as *mut u64) == Ext2::Reader::NOT_FOUND) {
+      *gone = 1;
+    }
+
+    return statusOfDisk(removed);
+  }
+
+  /// `write` to the file `node` of a read-write disk (`writeAt` has made
+  /// the checks). Each page the bytes touch is cached (read from the disk
+  /// when it holds old bytes, zeros when it is new), gets its block through
+  /// `Ext2::Writer::mapBlock` (allocated here, so a full disk fails the
+  /// write and not a later `sync`), takes the bytes and is marked dirty. A
+  /// page whose block cannot be had is left as it was. The size reaches the
+  /// inode once, after the last page; a write past the end leaves the
+  /// pages between a hole. Stops at the first failure: `done` is what was
+  /// written before it, and the size covers it.
+  function writeDisk(node: *mut Fs::Node, offset: u64, source: *u8, count: u64, done: *mut u64): u64 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut VfsState::diskFile as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    if ((*inode).linksCount > 1) {
+      return READ_ONLY;
+    }
+
+    let mut written: u64 = 0;
+    let mut status: u64 = OK;
+
+    while (written < count) {
+      let position: u64 = offset + written;
+      let page: u64 = position / PAGE_SIZE;
+      let chunk: u64 = pageChunk(position, count - written);
+      let mut frame: u64 = 0;
+
+      status = cachePage(node, page, &mut frame as *mut u64);
+
+      if (status == OK && !ensureMarks(node)) {
+        status = NO_MEMORY;
+      }
+
+      if (status != OK) {
+        break;
+      }
+
+      let mut block: u64 = 0;
+      let mapped: u64 = Ext2::Writer::mapBlock(fs, inode, page, &mut block as *mut u64);
+
+      if (mapped != Ext2::Writer::OK) {
+        status = statusOfDisk(mapped);
+        break;
+      }
+
+      Lib::Mem::copy(Boot::Hhdm::toVirtual(frame) + position % PAGE_SIZE, source + written, chunk);
+      markDirty(node, page);
+      written += chunk;
+    }
+
+    let end: u64 = offset + written;
+
+    if (written > 0 && end > (*node).size) {
+      (*inode).size = end;
+      (*node).size = end;
+
+      if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::OK && status == OK) {
+        status = IO;
+      }
+    }
+
+    *done = written;
+
+    return status;
+  }
+
+  /// `truncate` of the file `node` of a read-write disk to `length` (the
+  /// caller checked the limit). `Ext2::Writer::truncate` frees the blocks
+  /// past the end and zeroes the tail of the last block on the disk; the
+  /// page cache follows: the cached page of that block gets its tail zeroed
+  /// too (a dirty one would otherwise write the old bytes back), and the
+  /// pages from the first one that is wholly past the end leave the cache
+  /// with their dirty marks, except a page a memory region maps, which stays
+  /// as a zero page so a later write to the file reaches the same frame.
+  /// The size of `node` follows the inode's, also after a failure.
+  function truncateDisk(node: *mut Fs::Node, length: u64): u64 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut VfsState::diskFile as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    if ((*inode).linksCount > 1) {
+      return READ_ONLY;
+    }
+
+    let old: u64 = (*node).size;
+
+    if (length == old) {
+      return OK;
+    }
+
+    let result: u64 = Ext2::Writer::truncate(fs, inode, length);
+
+    (*node).size = (*inode).size;
+
+    if (result == Ext2::Writer::OK && length < old) {
+      let tail: u64 = length % PAGE_SIZE;
+
+      if (tail != 0) {
+        zeroCached(node, length, PAGE_SIZE - tail);
+      }
+
+      releasePages(node, (length + PAGE_SIZE - 1) / PAGE_SIZE);
+    }
+
+    return statusOfDisk(result);
+  }
+
+  /// Takes the cached pages from `first` up out of the cache of `node` and
+  /// forgets their dirty marks: the frame of a page nobody maps is freed
+  /// and its entry cleared; a mapped one (more than the cache's own
+  /// reference) is zeroed and kept.
+  function releasePages(node: *mut Fs::Node, first: u64): void {
+    let mut page: u64 = first;
+
+    while (page < (*node).cachePages) {
+      let frame: u64 = *((*node).cache + page);
+
+      if (frame != 0) {
+        clearDirty(node, page);
+
+        if (Mm::Pmm::referenceCount(frame) <= 1) {
+          Mm::Pmm::freeFrame(frame);
+          *((*node).cache + page) = 0;
+        } else {
+          Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, PAGE_SIZE);
+        }
+      }
+
+      page += 1;
+    }
+  }
+
+  /// Writes every dirty page of the disk file `node` to its disk block and
+  /// clears its mark; a page whose block is gone (a hole after a failed
+  /// truncation) has nothing to write. Stops at the first failure and
+  /// returns `IO`: that page and the ones after it stay dirty. The blocks
+  /// are not flushed (`syncNode`).
+  function writeBackNode(node: *mut Fs::Node): u64 {
+    if ((*node).backing != EXT2 || (*node).dirtyPages == 0) {
+      return OK;
+    }
+
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut VfsState::diskInode as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    let mut page: u64 = 0;
+
+    while (page < (*node).cachePages && (*node).dirtyPages > 0) {
+      if (isDirty(node, page)) {
+        let frame: u64 = *((*node).cache + page);
+        let mut block: u64 = 0;
+
+        if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, page, &mut block as *mut u64) != Ext2::Reader::OK) {
+          return IO;
+        }
+
+        if (block != 0 && frame != 0 && Ext2::Writer::writeData(fs, block, frame) != Ext2::Writer::OK) {
+          return IO;
+        }
+
+        clearDirty(node, page);
+      }
+
+      page += 1;
+    }
+
+    return OK;
+  }
+
+  /// `writeBackNode` for every file under `node`, `node` included.
+  function writeBackTree(node: *mut Fs::Node): u64 {
+    if ((*node).kind == FILE) {
+      return writeBackNode(node);
+    }
+
+    let mut child: *mut Fs::Node = (*node).firstChild;
+
+    while (child != null) {
+      let status: u64 = writeBackTree(child);
+
+      if (status != OK) {
+        return status;
+      }
+
+      child = (*child).nextSibling;
+    }
+
+    return OK;
+  }
+
+  /// The pages marked dirty in every file of the mounted disk: 0 right after
+  /// a `syncAll`. The lock is held.
+  function dirtyPageCount(): u64 {
+    requireLock();
+
+    return VfsState::mounted == null ? 0 : dirtyPagesUnder(VfsState::mounted);
+  }
+
+  /// The dirty pages of `node` and everything under it.
+  function dirtyPagesUnder(node: *mut Fs::Node): u64 {
+    let mut total: u64 = (*node).dirtyPages;
+    let mut child: *mut Fs::Node = (*node).firstChild;
+
+    while (child != null) {
+      total += dirtyPagesUnder(child);
+      child = (*child).nextSibling;
+    }
+
+    return total;
+  }
+
+  /// Makes what `node` holds durable: for a disk node, its dirty pages
+  /// first, then the dirty blocks of its disk in ascending order and a
+  /// FLUSH (`Ext2::Writer::sync`), which leaves the superblock state "not
+  /// valid". Nothing to do for an in-memory node or a node of a read-only
+  /// disk. Returns `OK` or `IO`; what was not written stays dirty. The lock
+  /// is held.
+  function syncNode(node: *mut Fs::Node): u64 {
+    requireLock();
+
+    if ((*node).backing != EXT2 || isReadOnly(node)) {
+      return OK;
+    }
+
+    if (writeBackNode(node) != OK) {
+      return IO;
+    }
+
+    return Ext2::Writer::sync((*node).fileSystem as *Ext2::FileSystem) == Ext2::Writer::OK ? OK : IO;
+  }
+
+  /// `syncNode` for the whole mounted disk: every dirty page under `/disk`,
+  /// then its metadata and a FLUSH. `OK` without a read-write mount. The
+  /// lock is held.
+  function syncAll(): u64 {
+    requireLock();
+
+    let root: *mut Fs::Node = VfsState::mounted;
+
+    if (root == null || isReadOnly(root)) {
+      return OK;
+    }
+
+    if (writeBackTree(root) != OK) {
+      return IO;
+    }
+
+    return Ext2::Writer::sync((*root).fileSystem as *Ext2::FileSystem) == Ext2::Writer::OK ? OK : IO;
+  }
+
+  /// The sync of a reboot or shutdown: `syncAll`, then the superblock state
+  /// "valid" and a last sync (`Ext2::Writer::syncAndMarkValid`). Nothing may
+  /// change the disk after it: `resumeDisk` takes it back when the machine
+  /// stays up. The lock is held.
+  function syncAndMarkValid(): u64 {
+    requireLock();
+
+    let root: *mut Fs::Node = VfsState::mounted;
+
+    if (root == null || isReadOnly(root)) {
+      return OK;
+    }
+
+    if (writeBackTree(root) != OK) {
+      return IO;
+    }
+
+    return Ext2::Writer::syncAndMarkValid((*root).fileSystem as *Ext2::FileSystem, NO_CLOCK) == Ext2::Writer::OK ? OK : IO;
+  }
+
+  /// Marks the disk in use again after a `syncAndMarkValid` of a machine
+  /// that did not go down. Returns `OK` or `IO`. The lock is held.
+  function resumeDisk(): u64 {
+    requireLock();
+
+    let root: *mut Fs::Node = VfsState::mounted;
+
+    if (root == null || isReadOnly(root)) {
+      return OK;
+    }
+
+    return Ext2::Writer::begin((*root).fileSystem as *Ext2::FileSystem, NO_CLOCK) == Ext2::Writer::OK ? OK : IO;
+  }
+
   /// Writes the `count` bytes at `source`, or zeros when `source` is null,
   /// to file `node` at `offset`, page by page: into the cache frame of a
   /// cached page, into `data` otherwise. The caller made `data` an owned
@@ -816,23 +1310,57 @@ namespace Fs::Vfs {
   }
 
   /// Makes the cache table of `node` hold at least `pages` entries, the new
-  /// ones 0. Returns false when the heap is exhausted; the table is
-  /// unchanged then.
+  /// ones 0. The table has room for more than it uses (`cacheCapacity`,
+  /// doubled when it is full), so a file that is read or written page by page
+  /// does not copy its table for each page. Returns false when the heap is
+  /// exhausted; the table is unchanged then.
   function growCache(node: *mut Fs::Node, pages: u64): boolean {
     if ((*node).cachePages >= pages) {
       return true;
     }
 
-    let table: *mut u64 = Mm::Heap::allocate(pages * 8, 16) as *mut u64;
+    // The entries between `cachePages` and `cacheCapacity` are 0 and clear.
+    if (pages <= (*node).cacheCapacity) {
+      (*node).cachePages = pages;
+      return true;
+    }
+
+    let mut capacity: u64 = (*node).cacheCapacity * 2;
+
+    if (capacity < pages) {
+      capacity = pages;
+    }
+
+    if (capacity < MIN_CACHE_ENTRIES) {
+      capacity = MIN_CACHE_ENTRIES;
+    }
+
+    let table: *mut u64 = Mm::Heap::allocate(capacity * 8, 16) as *mut u64;
 
     if (table == null) {
       return false;
     }
 
+    let mut marks: *mut u8 = null;
+
+    if ((*node).dirty != null) {
+      marks = Mm::Heap::allocate(capacity, 1);
+
+      if (marks == null) {
+        Mm::Heap::free(table as *mut u8);
+        return false;
+      }
+    }
+
     let mut index: u64 = 0;
 
-    while (index < pages) {
+    while (index < capacity) {
       *(table + index) = index < (*node).cachePages ? *((*node).cache + index) : 0;
+
+      if (marks != null) {
+        *(marks + index) = index < (*node).cachePages ? *((*node).dirty + index) : 0;
+      }
+
       index += 1;
     }
 
@@ -840,10 +1368,63 @@ namespace Fs::Vfs {
       Mm::Heap::free((*node).cache as *mut u8);
     }
 
+    if (marks != null) {
+      Mm::Heap::free((*node).dirty);
+      (*node).dirty = marks;
+    }
+
     (*node).cache = table;
     (*node).cachePages = pages;
+    (*node).cacheCapacity = capacity;
 
     return true;
+  }
+
+  /// Gives `node` its table of dirty marks, one per cache entry, all clear,
+  /// when it has none. Returns false when the heap is exhausted. A write
+  /// calls it before it changes a frame, so marking the page cannot fail.
+  function ensureMarks(node: *mut Fs::Node): boolean {
+    if ((*node).dirty != null) {
+      return true;
+    }
+
+    let marks: *mut u8 = Mm::Heap::allocate((*node).cacheCapacity, 1);
+
+    if (marks == null) {
+      return false;
+    }
+
+    Lib::Mem::fill(marks, 0, (*node).cacheCapacity);
+    (*node).dirty = marks;
+
+    return true;
+  }
+
+  /// Marks page `page` of the disk file `node`, which is cached and has a
+  /// table (`ensureMarks`), as written to: `syncNode` and `syncAll` write it
+  /// to its disk block.
+  function markDirty(node: *mut Fs::Node, page: u64): void {
+    if (page >= (*node).cachePages || (*node).dirty == null) {
+      @panic("vfs: a page was marked dirty without a cache entry or table");
+    }
+
+    if (*((*node).dirty + page) == 0) {
+      *((*node).dirty + page) = 1;
+      (*node).dirtyPages += 1;
+    }
+  }
+
+  /// True when page `page` of `node` is marked dirty.
+  function isDirty(node: *mut Fs::Node, page: u64): boolean {
+    return (*node).dirty != null && page < (*node).cachePages && *((*node).dirty + page) != 0;
+  }
+
+  /// Clears the dirty mark of page `page` of `node`, if it has one.
+  function clearDirty(node: *mut Fs::Node, page: u64): void {
+    if (isDirty(node, page)) {
+      *((*node).dirty + page) = 0;
+      (*node).dirtyPages -= 1;
+    }
   }
 
   /// Drops the cache's reference to every frame of `node` and frees the
@@ -865,8 +1446,15 @@ namespace Fs::Vfs {
       Mm::Heap::free((*node).cache as *mut u8);
     }
 
+    if ((*node).dirty != null) {
+      Mm::Heap::free((*node).dirty);
+    }
+
     (*node).cache = null;
     (*node).cachePages = 0;
+    (*node).cacheCapacity = 0;
+    (*node).dirty = null;
+    (*node).dirtyPages = 0;
   }
 
   /// `VfsState::lock`.
@@ -904,6 +1492,8 @@ namespace Fs::Vfs {
       BUSY -> "device or resource busy",
       READ_ONLY -> "read-only file system",
       IO -> "input/output error",
+      NO_SPACE -> "no space left on device",
+      TOO_MANY_LINKS -> "too many links",
       _ -> "unknown error",
     };
   }
@@ -1096,7 +1686,12 @@ namespace Fs::Vfs {
   /// `directory`, with `mode`. On `OK` writes it to `result`. Returns
   /// `EXISTS` when the name is taken, whatever its kind, `NOT_DIRECTORY`
   /// when `directory` is a file, `INVALID` for an empty name, `.`, `..` or a
-  /// name with a slash, `NAME_TOO_LONG` and `NO_MEMORY`.
+  /// name with a slash, `NAME_TOO_LONG` and `NO_MEMORY`. In a directory of
+  /// a read-write disk the file or directory is made on the disk first
+  /// (`createOnDisk`; `mode` is not used: a new file is rw-r--r-- and a
+  /// directory rwxr-xr-x, as `Ext2::Writer` makes them), and a device is
+  /// `INVALID`; then `NO_SPACE`, `IO` and `TOO_MANY_LINKS` are possible.
+  /// A directory of a read-only disk is `READ_ONLY`.
   function create(
     directory: *mut Fs::Node,
     name: *u8,
@@ -1129,6 +1724,10 @@ namespace Fs::Vfs {
       return READ_ONLY;
     }
 
+    if ((*directory).backing == EXT2) {
+      return createOnDisk(directory, name, length, kind, result);
+    }
+
     let node: *mut Fs::Node = newNode(kind, name, length, mode);
 
     if (node == null) {
@@ -1145,7 +1744,10 @@ namespace Fs::Vfs {
   /// it with its name, page cache and owned data. Returns `NOT_EMPTY` for a
   /// directory with children, `INVALID` for the root, `BUSY` while a
   /// memory region maps it or for the mount point of a disk, and
-  /// `READ_ONLY` for any other disk node.
+  /// `READ_ONLY` for any other node of a read-only disk. A node of a
+  /// read-write disk is removed from the disk first (`removeFromDisk`): its
+  /// dirty pages are dropped, not written, and `NO_SPACE` apart, the
+  /// failures of `Ext2::Writer` are `IO`.
   function remove(node: *mut Fs::Node): u64 {
     requireLock();
 
@@ -1153,8 +1755,12 @@ namespace Fs::Vfs {
       return INVALID;
     }
 
+    if ((*node).backing == EXT2 && (*node).inode == Ext2::Reader::ROOT_INODE) {
+      return BUSY;
+    }
+
     if (isReadOnly(node)) {
-      return (*node).inode == Ext2::Reader::ROOT_INODE ? BUSY : READ_ONLY;
+      return READ_ONLY;
     }
 
     if ((*node).kind == DIRECTORY && (*node).firstChild != null) {
@@ -1166,6 +1772,17 @@ namespace Fs::Vfs {
     }
 
     let parent: *mut Fs::Node = (*node).parent;
+    let mut result: u64 = OK;
+
+    if ((*node).backing == EXT2) {
+      let mut gone: u64 = 0;
+
+      result = removeFromDisk(node, &mut gone as *mut u64);
+
+      if (gone == 0) {
+        return result;
+      }
+    }
 
     if ((*parent).firstChild == node) {
       (*parent).firstChild = (*node).nextSibling;
@@ -1182,7 +1799,7 @@ namespace Fs::Vfs {
     (*parent).childCount -= 1;
     freeNode(node);
 
-    return OK;
+    return result;
   }
 
   /// Copies up to `count` bytes of file `node` from `offset` to `buffer` and
@@ -1256,9 +1873,25 @@ namespace Fs::Vfs {
   /// `IS_DIRECTORY`, `INVALID` for a device, `BUSY` while pinned or a
   /// program image, `TOO_LARGE` past `MAX_FILE_SIZE`, `NO_MEMORY`, or
   /// `INVALID` when `offset + count` does not fit a signed 64-bit offset,
-  /// or `READ_ONLY` for a disk file.
+  /// or `READ_ONLY` for a file of a read-only disk. The result is `OK` only
+  /// when every byte was written; `writeAt` reports a partial write.
   function write(node: *mut Fs::Node, offset: u64, source: *u8, count: u64): u64 {
+    let mut done: u64 = 0;
+
+    return writeAt(node, offset, source, count, &mut done as *mut u64);
+  }
+
+  /// `write` that also tells how many bytes it wrote: `count` on `OK`, and
+  /// on a failure the bytes written before it, which stay written. Only a
+  /// disk file can fail halfway: the disk has no block left (`NO_SPACE`), a
+  /// read or write failed (`IO`) or no frame is left (`NO_MEMORY`). A disk
+  /// file with more than one link is `READ_ONLY`, since each name would
+  /// have a page cache of its own for one inode. A write of 0 bytes to a
+  /// disk file changes nothing, whatever the offset.
+  function writeAt(node: *mut Fs::Node, offset: u64, source: *u8, count: u64, done: *mut u64): u64 {
     requireLock();
+
+    *done = 0;
 
     if ((*node).kind != FILE) {
       return notFileStatus(node);
@@ -1286,6 +1919,10 @@ namespace Fs::Vfs {
       return TOO_LARGE;
     }
 
+    if ((*node).backing == EXT2) {
+      return writeDisk(node, offset, source, count, done);
+    }
+
     let mut newSize: u64 = (*node).size;
 
     if (end > newSize) {
@@ -1302,6 +1939,7 @@ namespace Fs::Vfs {
 
     store(node, offset, source, count);
     (*node).size = newSize;
+    *done = count;
 
     return OK;
   }
@@ -1311,7 +1949,9 @@ namespace Fs::Vfs {
   /// zeroes their bytes from `length` to the old end.
   /// Returns `IS_DIRECTORY`, `INVALID` for a device, `BUSY` while pinned or
   /// a program image, `TOO_LARGE` past `MAX_FILE_SIZE`, `NO_MEMORY`, or
-  /// `READ_ONLY` for a disk file.
+  /// `READ_ONLY` for a file of a read-only disk or with more than one link.
+  /// A disk file is cut or extended on the disk (`truncateDisk`): extending
+  /// leaves holes, and `IO` is possible.
   function truncate(node: *mut Fs::Node, length: u64): u64 {
     requireLock();
 
@@ -1329,6 +1969,10 @@ namespace Fs::Vfs {
 
     if (length > MAX_FILE_SIZE) {
       return TOO_LARGE;
+    }
+
+    if ((*node).backing == EXT2) {
+      return truncateDisk(node, length);
     }
 
     if (length > (*node).size) {
@@ -1549,6 +2193,9 @@ namespace Fs::Vfs {
     (*node).pins = 0;
     (*node).cache = null;
     (*node).cachePages = 0;
+    (*node).cacheCapacity = 0;
+    (*node).dirty = null;
+    (*node).dirtyPages = 0;
     (*node).mappings = 0;
     (*node).images = 0;
     (*node).sharedWriters = 0;

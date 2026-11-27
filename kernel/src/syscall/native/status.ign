@@ -34,7 +34,9 @@
 //! | 18   | `NO_CHILD`       | the process is not a child of the caller, or there is none |
 //! | 19   | `WOULD_BLOCK`    | a non-blocking pipe end has no data or no room       |
 //! | 20   | `READ_ONLY`      | a change under a read-only mount (`/disk`)           |
-//! | 21   | `IO`             | a disk read failed or found a corrupt structure      |
+//! | 21   | `IO`             | a disk request failed or found a corrupt structure   |
+//! | 22   | `NO_SPACE`       | the disk has no free block or inode left             |
+//! | 23   | `TOO_MANY_LINKS` | a directory of the disk is at its link limit         |
 //!
 //! A write to a pipe with no read end returns no code: it ends the process
 //! with status 141, as on Linux. A pipe wait cut by the end of the process
@@ -112,8 +114,14 @@ namespace Syscall::Native {
   /// A change under a read-only mount.
   const READ_ONLY: u64 = 20;
 
-  /// A disk read failed or found a corrupt structure.
+  /// A disk request failed or found a corrupt structure.
   const IO: u64 = 21;
+
+  /// The disk has no free block or inode left.
+  const NO_SPACE: u64 = 22;
+
+  /// A directory of the disk is at its link limit.
+  const TOO_MANY_LINKS: u64 = 23;
 
   /// The native code of a kernel status code. Anything the table does not
   /// name is `INVALID`.
@@ -139,6 +147,8 @@ namespace Syscall::Native {
       Fs::Files::WOULD_BLOCK -> WOULD_BLOCK,
       Fs::Vfs::READ_ONLY -> READ_ONLY,
       Fs::Vfs::IO -> IO,
+      Fs::Vfs::NO_SPACE -> NO_SPACE,
+      Fs::Vfs::TOO_MANY_LINKS -> TOO_MANY_LINKS,
       _ -> INVALID,
     };
   }

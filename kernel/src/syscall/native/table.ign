@@ -44,6 +44,7 @@
 //! | 24     | `PIPE`           | pointer to two 8-byte descriptors           | 0; the read end, then the write end, at the pointer |
 //! | 25     | `DUP2`           | descriptor, target                          | the target     |
 //! | 26     | `SPAWN_WITH`     | path, path length, arguments, argument bytes, argument count, pointer to three descriptors | the process id |
+//! | 27     | `SYNC`           |                                             | 0              |
 //!
 //! Paths are a pointer and a length, not NUL-terminated strings. The
 //! directory argument is a descriptor open on a directory, `ROOT` (all bits
@@ -144,6 +145,9 @@ namespace Syscall::Native {
   /// Start a program with chosen descriptors 0, 1 and 2.
   const NUMBER_SPAWN_WITH: u64 = 26;
 
+  /// Write every change of the disk to it.
+  const NUMBER_SYNC: u64 = 27;
+
   /// Fills the table.
   function initialize(): void {
     let table: *mut u8 = tableBase();
@@ -175,6 +179,7 @@ namespace Syscall::Native {
     *(table + NUMBER_PIPE) = Operation::PIPE;
     *(table + NUMBER_DUP2) = Operation::DUPLICATE_TO;
     *(table + NUMBER_SPAWN_WITH) = Operation::SPAWN_WITH;
+    *(table + NUMBER_SYNC) = Operation::SYNC;
   }
 
   /// The first byte of the table.

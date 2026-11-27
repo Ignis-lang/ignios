@@ -13,11 +13,38 @@
 //!   its end;
 //! - reads `/disk/hello.txt`, and checks that `pageFrame` gives the cache
 //!   frame `read` filled;
-//! - checks `READ_ONLY` for `create` in `/disk` and in `/disk/dir/sub`,
-//!   `remove`, `write` and `truncate` of `hello.txt`, and an open of it for
-//!   writing, with `TRUNCATE`, and with `CREATE` of a new name; `BUSY` for
-//!   removing `/disk` itself; `NOT_FOUND` for a missing name;
-//! - checks that afterwards `hello.txt` still reads the same.
+//! - checks that a missing name is `NOT_FOUND`.
+//!
+//! On a read-only mount (the image with a journal, `make journaltest`) it then
+//! checks `READ_ONLY` for `create` in `/disk` and in `/disk/dir/sub`, `remove`,
+//! `write` and `truncate` of `hello.txt`, and an open of it for writing, with
+//! `TRUNCATE`, and with `CREATE` of a new name; `BUSY` for removing `/disk`
+//! itself; and that afterwards `hello.txt` still reads the same.
+//!
+//! On a read-write mount it checks, on a file `probe` it makes in `/disk`
+//! (the rules a ring 3 program cannot reach, the others are `disktest`'s):
+//!
+//! - `create` makes the node and the disk record together (inode, link
+//!   count, mode, size), a second `create` is `EXISTS`, a name of 256 bytes
+//!   `NAME_TOO_LONG`, and neither changes the tree or the disk;
+//! - `write` puts the bytes in the page cache, marks the page dirty, sets the
+//!   size in the inode and allocates the block (a hole has none), but the
+//!   block holds the bytes only after `syncNode`; a sync of a failing disk
+//!   is `IO` and the page stays dirty, the next one writes it;
+//! - `truncate` zeroes the tail of the cached page of the last block,
+//!   dirty or not, so neither a read nor the write-back sees the cut bytes;
+//!   pages past the new end leave the cache with their dirty marks, a page a
+//!   mapping holds (a second frame reference) stays, zeroed and clean, and
+//!   the next write reaches the same frame; growing leaves holes;
+//! - a regular file with a second name (made with `Ext2::Writer::addEntry`,
+//!   which the VFS has no call for) refuses `write` and `truncate` with
+//!   `READ_ONLY` and changes nothing, and writes again once one name is
+//!   removed;
+//! - `mkdir` and `remove` agree with the disk: a directory with a child is
+//!   `NOT_EMPTY` and stays, an empty one goes, and a removed file frees its
+//!   inode and blocks (the free counts return to their start);
+//! - `syncAll` writes the dirty pages and blocks (nothing is dirty after
+//!   it), and `syncAndMarkValid` leaves the superblock clean on the disk.
 //!
 //! Then no block cache entry of the data disk is still referenced
 //! (`Dev::Blocks::forget` keeps none), the heap did not grow (a spare block
@@ -28,22 +55,40 @@
 //! it says so and passes.
 //!
 //! ```text
+//!   mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, 2 pages cached, no block reference held, create, write, truncate, sync, links and remove agree with the disk
 //!   mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held
 //!   mount: self-test skipped, nothing mounted at /disk
 //!   mount: self-test skipped, the data disk is not the seeded image
 //! ```
 
 import Arch from "@arch";
+import Boot from "@boot";
 import Dev from "@dev";
 import Drivers from "@drivers";
+import Ext2 from "@ext2";
 import Fs from "@fs";
 import Lib from "@lib";
 import Mm from "@mm";
+import Virtio from "@virtio";
 import _ from "./seeded";
 
-/// The test's read buffer.
+/// The test's buffers.
 record MountTestState {
   static mut buffer: u8[64];
+
+  /// The bytes the probe file gets, and what a raw block read returns.
+  static mut pattern: u8[4096];
+  static mut raw: u8[4096];
+
+  /// The probe's inode, the root's, and one for reading back.
+  static mut inode: Ext2::Inode;
+  static mut root: Ext2::Inode;
+
+  /// A name of 256 bytes.
+  static mut longName: u8[256];
+
+  /// A read of the probe.
+  static mut chunk: u8[4096];
 }
 
 namespace Tests::Mount {
@@ -60,6 +105,13 @@ namespace Tests::Mount {
   /// The heap block taken and freed before the checks, so the nodes and
   /// cache tables they make fit without growing the heap.
   const SPARE_BYTES: u64 = 65536;
+
+  /// Bytes of a page.
+  const PAGE: u64 = 4096;
+
+  /// The probe file and its second name.
+  const PROBE: str = "probe";
+  const TWIN: str = "twin";
 
   /// Runs the checks with interrupts on (the driver sleeps on its
   /// interrupt), and turns them off again. Panics on the first violation.
@@ -90,6 +142,12 @@ namespace Tests::Mount {
       @panic("mount self-test: a block of the data disk was referenced before the test");
     }
 
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("mount self-test: no frame");
+    }
+
     let freeBefore: u64 = Mm::Pmm::freeFrameCount();
     let mappedBefore: u64 = Mm::Heap::mappedBytes();
 
@@ -105,18 +163,34 @@ namespace Tests::Mount {
     expectText(note, NOTE, 29);
     expectText(hello, HELLO, 21);
 
-    let frame: u64 = Fs::Vfs::cachedFrame(hello, 0);
+    let helloFrame: u64 = Fs::Vfs::cachedFrame(hello, 0);
 
-    if (frame == 0 || Fs::Vfs::pageFrame(hello, 0) != frame) {
+    if (helloFrame == 0 || Fs::Vfs::pageFrame(hello, 0) != helloFrame) {
       @panic("mount self-test: read did not fill the page cache of a disk file");
     }
 
-    checkRefusals(hello);
+    let readOnly: boolean = Fs::Vfs::isReadOnly(Fs::Mount::node());
+
+    if (readOnly) {
+      checkRefusals(hello);
+    } else {
+      checkWrites(disk, frame);
+    }
+
     expectText(hello, HELLO, 21);
 
     let cached: u64 = cachedPages(note) + cachedPages(hello);
 
+    if (!readOnly && Fs::Vfs::syncAll() != Fs::Vfs::OK) {
+      @panic("mount self-test: the final sync failed");
+    }
+
     Fs::Vfs::unlock();
+    Mm::Pmm::freeFrame(frame);
+
+    if (!readOnly) {
+      checkDescriptors();
+    }
 
     if (Dev::Blocks::forget(disk) != 0) {
       @panic("mount self-test: a block cache entry is still referenced");
@@ -126,13 +200,17 @@ namespace Tests::Mount {
       @panic("mount self-test: the heap grew; raise SPARE_BYTES");
     }
 
-    if (cached != 2 || Mm::Pmm::freeFrameCount() + cached != freeBefore) {
+    if (cached != 2 || Mm::Pmm::freeFrameCount() + cached != freeBefore + 1) {
       @panic("mount self-test: frames leaked");
     }
 
     Arch::Cpu::disableInterrupts();
 
-    Drivers::Console::writeLine("mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held");
+    if (readOnly) {
+      Drivers::Console::writeLine("mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, create, remove, write, truncate and writable opens refused, 2 pages cached, no block reference held");
+    } else {
+      Drivers::Console::writeLine("mount: self-test ok, /disk/dir/sub/note.txt and hello.txt read through the page cache, 2 pages cached, no block reference held, create, write, truncate, sync, links and remove agree with the disk");
+    }
   }
 
   /// Every change of `hello` (`/disk/hello.txt`) and in `/disk` is
@@ -164,6 +242,326 @@ namespace Tests::Mount {
     expect(Fs::Vfs::lookup(Fs::Vfs::root(), missing as *u8, 13, &mut node as *mut *mut Fs::Node), Fs::Vfs::NOT_FOUND, "lookup of a missing name");
   }
 
+  /// The checks of a read-write mount (see the module header). `frame` is a
+  /// frame for raw block reads.
+  function checkWrites(disk: u64, frame: u64): void {
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
+    let pattern: *mut u8 = &mut MountTestState::pattern as *mut u8;
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      *(pattern + index) = ((index * 13 + 7) & 255) as u8;
+      index += 1;
+    }
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the first sync failed");
+
+    let freeBlocks: u64 = freeBlockCount(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let probe: *mut Fs::Node = checkCreate(root, fs);
+
+    checkWriteAndSync(disk, fs, probe, frame);
+    checkTruncate(disk, fs, probe, frame);
+    checkMappedPage(probe);
+    checkHoles(fs, probe);
+    checkTwin(root, fs, probe);
+    checkTree(root, fs);
+
+    must(freeBlockCount(fs) == freeBlocks && freeInodeCount(fs) == freeInodes, "the free counts did not come back after the probe was removed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the probe failed");
+    must((*root).dirtyPages == 0, "the root has dirty pages");
+
+    // The superblock is clean on the disk after the sync of a shutdown, and
+    // not clean again once the machine stays up.
+    must(Fs::Vfs::syncAndMarkValid() == Fs::Vfs::OK, "syncAndMarkValid failed");
+    must(rawState(disk, frame) == 1, "the superblock is not marked clean after syncAndMarkValid");
+    must(Fs::Vfs::resumeDisk() == Fs::Vfs::OK, "resumeDisk failed");
+    must(rawState(disk, frame) == 0, "the superblock is still marked clean after resumeDisk");
+  }
+
+  /// `create` of `probe` in `root`: the node and the disk agree; the
+  /// refusals change nothing. Returns the node.
+  function checkCreate(root: *mut Fs::Node, fs: *Ext2::FileSystem): *mut Fs::Node {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let directory: *mut Ext2::Inode = &mut MountTestState::root as *mut Ext2::Inode;
+    let mut probe: *mut Fs::Node = null;
+    let mut again: *mut Fs::Node = null;
+    let children: u64 = (*root).childCount;
+
+    expect(Fs::Vfs::create(root, PROBE as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut probe as *mut *mut Fs::Node), Fs::Vfs::OK, "create of probe");
+    must((*root).childCount == children + 1 && (*probe).kind == Fs::Vfs::FILE && (*probe).size == 0 && (*probe).backing == Fs::Vfs::EXT2
+      && (*probe).inode >= (*fs).firstInode, "a created node is not an empty disk file with an inode");
+
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && (*inode).mode == 0x81A4 && (*inode).linksCount == 1
+      && (*inode).size == 0 && (*inode).sectors == 0, "the inode of a created file is wrong");
+
+    let mut number: u64 = 0;
+
+    must(Ext2::Reader::readInode(fs, (*root).inode, directory) == Ext2::Reader::OK
+      && Ext2::Directory::lookup(fs, directory as *Ext2::Inode, PROBE as *u8, 5, &mut number as *mut u64) == Ext2::Reader::OK
+      && number == (*probe).inode, "the disk has no record for a created file");
+
+    expect(Fs::Vfs::create(root, PROBE as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut again as *mut *mut Fs::Node), Fs::Vfs::EXISTS, "create of an existing name");
+    expect(Fs::Vfs::create(root, PROBE as *u8, 5, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut again as *mut *mut Fs::Node), Fs::Vfs::EXISTS, "mkdir of an existing name");
+
+    let name: *mut u8 = &mut MountTestState::longName as *mut u8;
+
+    Lib::Mem::fill(name, 0x6E, 256);
+    expect(Fs::Vfs::create(root, name as *u8, 256, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut again as *mut *mut Fs::Node), Fs::Vfs::NAME_TOO_LONG, "create of a name of 256 bytes");
+    expect(Fs::Vfs::create(root, "bad/name" as *u8, 8, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut again as *mut *mut Fs::Node), Fs::Vfs::INVALID, "create of a name with a slash");
+    must((*root).childCount == children + 1, "a refused create changed the tree");
+
+    return probe;
+  }
+
+  /// A write is dirty and allocated but not on the disk until a sync; a sync
+  /// of a failing disk is `IO` and keeps the page dirty.
+  function checkWriteAndSync(disk: u64, fs: *Ext2::FileSystem, probe: *mut Fs::Node, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let pattern: *mut u8 = &mut MountTestState::pattern as *mut u8;
+    let mut block: u64 = 0;
+
+    expect(Fs::Vfs::write(probe, 0, pattern as *u8, PAGE), Fs::Vfs::OK, "write of a page");
+    must((*probe).size == PAGE && (*probe).dirtyPages == 1 && Fs::Vfs::isDirty(probe, 0), "a written page is not dirty or the size is wrong");
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && (*inode).size == PAGE && (*inode).sectors == 8,
+      "the inode does not have the size and the block of the write");
+    must(Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, 0, &mut block as *mut u64) == Ext2::Reader::OK && block != 0, "the write allocated no block");
+
+    readRaw(disk, block, frame);
+    must(!sameBytes(rawBytes() as *u8, pattern as *u8, PAGE), "the block holds the bytes before any sync");
+
+    Virtio::Block::markBroken(disk, true);
+
+    let failed: u64 = Fs::Vfs::syncNode(probe);
+
+    Virtio::Block::markBroken(disk, false);
+
+    expect(failed, Fs::Vfs::IO, "sync of a failing disk");
+    must((*probe).dirtyPages == 1 && Fs::Vfs::isDirty(probe, 0), "a failed sync cleared the dirty mark");
+
+    expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync");
+    must((*probe).dirtyPages == 0, "a sync left the page dirty");
+    readRaw(disk, block, frame);
+    must(sameBytes(rawBytes() as *u8, pattern as *u8, PAGE), "the block does not hold the bytes after the sync");
+
+    // A rewrite of the block changes no metadata: the sync has file data
+    // only, and must still send a FLUSH of its own.
+    let flushes: u64 = Ext2::Writer::flushCount();
+
+    expect(Fs::Vfs::write(probe, 0, pattern as *u8, PAGE), Fs::Vfs::OK, "rewrite of the page");
+    expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync of data only");
+    must(Ext2::Writer::flushCount() == flushes + 1, "a sync of file data only sent no FLUSH");
+    expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync of nothing");
+    must(Ext2::Writer::flushCount() == flushes + 1, "a sync with nothing to write sent a FLUSH");
+  }
+
+  /// `truncate` cuts the cached page's tail and drops the later pages.
+  function checkTruncate(disk: u64, fs: *Ext2::FileSystem, probe: *mut Fs::Node, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let buffer: *mut u8 = &mut MountTestState::chunk as *mut u8;
+    let mut block: u64 = 0;
+    let mut copied: u64 = 0;
+
+    // Three pages, all dirty, page 0 with a byte pattern that differs from
+    // the one on the disk: its dirty copy is what a bad truncate would write
+    // back with the cut tail.
+    Lib::Mem::fill(buffer, 0xAA, PAGE);
+    expect(Fs::Vfs::write(probe, 0, buffer as *u8, PAGE), Fs::Vfs::OK, "rewrite of page 0");
+    expect(Fs::Vfs::write(probe, PAGE, buffer as *u8, PAGE), Fs::Vfs::OK, "write of page 1");
+    expect(Fs::Vfs::write(probe, 2 * PAGE, buffer as *u8, 500), Fs::Vfs::OK, "write of page 2");
+    must((*probe).size == 2 * PAGE + 500 && (*probe).dirtyPages == 3, "three pages are not dirty");
+
+    let freeFrames: u64 = Mm::Pmm::freeFrameCount();
+
+    expect(Fs::Vfs::truncate(probe, 100), Fs::Vfs::OK, "truncate to 100");
+    must((*probe).size == 100 && Fs::Vfs::cachedFrame(probe, 1) == 0 && Fs::Vfs::cachedFrame(probe, 2) == 0 && Fs::Vfs::cachedFrame(probe, 0) != 0,
+      "truncate kept the pages past the end or dropped the first");
+    must((*probe).dirtyPages == 1 && Fs::Vfs::isDirty(probe, 0), "the dirty marks do not follow the pages");
+    must(Mm::Pmm::freeFrameCount() == freeFrames + 2, "the pages past the end did not give their frames back");
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && (*inode).size == 100 && (*inode).sectors == 8,
+      "the inode does not follow the truncation");
+
+    // The cached tail is zero before anything is written back.
+    expect(Fs::Vfs::read(probe, 0, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read after truncate");
+    must(copied == 100, "a read after truncate is not 100 bytes");
+    must(tailIsZero(Boot::Hhdm::toVirtual(Fs::Vfs::cachedFrame(probe, 0)) as *u8, 100), "the cached page kept bytes past the new end");
+
+    expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync after truncate");
+    must(Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, 0, &mut block as *mut u64) == Ext2::Reader::OK && block != 0, "the first block is gone");
+    readRaw(disk, block, frame);
+    must(*rawBytes() == 0xAA && *(rawBytes() + 99) == 0xAA && tailIsZero(rawBytes() as *u8, 100), "the block on the disk holds bytes past the end of the file");
+
+    // Growing again reads zeros, not what was cut.
+    expect(Fs::Vfs::truncate(probe, PAGE + 10), Fs::Vfs::OK, "truncate up");
+    expect(Fs::Vfs::read(probe, 0, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read after growing");
+    must(copied == PAGE && *buffer == 0xAA && *(buffer + 99) == 0xAA && tailIsZero(buffer as *u8, 100), "growing a file did not read zeros past the old end");
+    expect(Fs::Vfs::read(probe, PAGE, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read of the grown part");
+    must(copied == 10 && *buffer == 0 && *(buffer + 9) == 0, "the part a file grew by does not read as zeros");
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && (*inode).size == PAGE + 10 && (*inode).sectors == 8,
+      "the inode does not follow the growth, or growing allocated a block");
+  }
+
+  /// A page a memory region maps stays in the cache when the file is cut, as
+  /// a zero page, and the next write reaches the same frame.
+  function checkMappedPage(probe: *mut Fs::Node): void {
+    let buffer: *mut u8 = &mut MountTestState::chunk as *mut u8;
+
+    Lib::Mem::fill(buffer, 0x55, PAGE);
+    expect(Fs::Vfs::write(probe, PAGE, buffer as *u8, PAGE), Fs::Vfs::OK, "write of page 1 again");
+
+    let mapped: u64 = Fs::Vfs::cachedFrame(probe, 1);
+
+    must(mapped != 0 && Fs::Vfs::isDirty(probe, 1), "page 1 is not cached and dirty");
+    Mm::Pmm::reference(mapped);
+    expect(Fs::Vfs::truncate(probe, PAGE), Fs::Vfs::OK, "truncate to a page");
+    must(Fs::Vfs::cachedFrame(probe, 1) == mapped && !Fs::Vfs::isDirty(probe, 1) && Mm::Pmm::referenceCount(mapped) == 2,
+      "a mapped page left the cache or stayed dirty");
+    must(tailIsZero(Boot::Hhdm::toVirtual(mapped) as *u8, 0), "a mapped page past the end was not zeroed");
+
+    expect(Fs::Vfs::write(probe, PAGE, buffer as *u8, 10), Fs::Vfs::OK, "write after the cut");
+    must(Fs::Vfs::cachedFrame(probe, 1) == mapped && Fs::Vfs::isDirty(probe, 1), "the write did not reuse the mapped frame");
+    Mm::Pmm::freeFrame(mapped);
+  }
+
+  /// A write past the end leaves holes: no block, zeros.
+  function checkHoles(fs: *Ext2::FileSystem, probe: *mut Fs::Node): void {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let buffer: *mut u8 = &mut MountTestState::chunk as *mut u8;
+    let mut block: u64 = 1;
+    let mut copied: u64 = 0;
+
+    expect(Fs::Vfs::truncate(probe, 0), Fs::Vfs::OK, "truncate to 0");
+    must((*probe).size == 0 && (*probe).dirtyPages == 0, "truncate to 0 left size or dirty pages");
+    expect(Fs::Vfs::write(probe, 3 * PAGE + 10, "end" as *u8, 3), Fs::Vfs::OK, "write past the end");
+    must((*probe).size == 3 * PAGE + 13, "a write past the end has the wrong size");
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && (*inode).size == 3 * PAGE + 13 && (*inode).sectors == 8,
+      "a write past the end allocated more than its block");
+
+    let mut page: u64 = 0;
+
+    while (page < 3) {
+      block = 1;
+      must(Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, page, &mut block as *mut u64) == Ext2::Reader::OK && block == 0, "a hole has a block");
+      page += 1;
+    }
+
+    Lib::Mem::fill(buffer, 0x77, PAGE);
+    expect(Fs::Vfs::read(probe, PAGE, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read of a hole");
+    must(copied == PAGE && tailIsZero(buffer as *u8, 0), "a hole does not read as zeros");
+    expect(Fs::Vfs::read(probe, 3 * PAGE, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read of the last page");
+    must(copied == 13 && *(buffer + 10) == 0x65 && *(buffer + 12) == 0x64 && *(buffer + 5) == 0, "the bytes written past the end are wrong");
+    expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync of the sparse file");
+  }
+
+  /// D7: a file with a second name is not writable; the name is removed and
+  /// the file is again.
+  function checkTwin(root: *mut Fs::Node, fs: *Ext2::FileSystem, probe: *mut Fs::Node): void {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let directory: *mut Ext2::Inode = &mut MountTestState::root as *mut Ext2::Inode;
+    let size: u64 = (*probe).size;
+    let writer: *Ext2::FileSystem = fs;
+    let number: u64 = (*probe).inode;
+
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && Ext2::Reader::readInode(fs, (*root).inode, directory) == Ext2::Reader::OK,
+      "a read of the probe's inodes failed");
+    must(Ext2::Writer::addEntry(writer, directory, TWIN as *u8, 4, (*probe).inode, Ext2::Reader::FILE_TYPE_FILE) == Ext2::Writer::OK, "addEntry of the twin failed");
+    (*inode).linksCount = 2;
+    must(Ext2::Writer::writeInode(writer, inode as *Ext2::Inode, false) == Ext2::Writer::OK, "the link count was not written");
+    (*root).size = (*directory).size;
+
+    expect(Fs::Vfs::write(probe, 0, "z" as *u8, 1), Fs::Vfs::READ_ONLY, "write to a file with two names");
+    expect(Fs::Vfs::truncate(probe, 0), Fs::Vfs::READ_ONLY, "truncate of a file with two names");
+    must((*probe).size == size, "a refused write or truncate changed the size");
+
+    // Unlinking one name works and leaves the file, writable again.
+    expect(Fs::Vfs::remove(probe), Fs::Vfs::OK, "remove of one of two names");
+    must(Ext2::Reader::readInode(fs, number, inode) == Ext2::Reader::OK && (*inode).linksCount == 1 && (*inode).deleteTime == 0,
+      "unlinking one of two names did not keep the inode");
+
+    // The other name has no node: take its inode back through the writer.
+    must(Ext2::Reader::readInode(fs, (*root).inode, directory) == Ext2::Reader::OK, "the root's inode did not read");
+    must(Ext2::Writer::unlinkFile(writer, directory, TWIN as *u8, 4, Fs::Vfs::NO_CLOCK) == Ext2::Writer::OK, "unlink of the twin failed");
+    (*root).size = (*directory).size;
+  }
+
+  /// `mkdir` and `remove` agree with the disk.
+  function checkTree(root: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let directory: *mut Ext2::Inode = &mut MountTestState::root as *mut Ext2::Inode;
+    let mut folder: *mut Fs::Node = null;
+    let mut inner: *mut Fs::Node = null;
+    let mut file: *mut Fs::Node = null;
+    let mut number: u64 = 0;
+    let children: u64 = (*root).childCount;
+
+    expect(Fs::Vfs::create(root, "folder" as *u8, 6, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut folder as *mut *mut Fs::Node), Fs::Vfs::OK, "mkdir");
+    must((*folder).kind == Fs::Vfs::DIRECTORY && (*folder).size == PAGE && (*folder).childCount == 0, "a made directory is wrong");
+    expect(Fs::Vfs::create(folder, "inner" as *u8, 5, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut inner as *mut *mut Fs::Node), Fs::Vfs::OK, "mkdir inside");
+    expect(Fs::Vfs::create(inner, "file" as *u8, 4, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut file as *mut *mut Fs::Node), Fs::Vfs::OK, "create inside");
+    expect(Fs::Vfs::write(file, 0, "data" as *u8, 4), Fs::Vfs::OK, "write inside");
+
+    expect(Fs::Vfs::remove(inner), Fs::Vfs::NOT_EMPTY, "remove of a directory with a file");
+    expect(Fs::Vfs::remove(folder), Fs::Vfs::NOT_EMPTY, "remove of a directory with a directory");
+    must(Ext2::Reader::readInode(fs, (*root).inode, directory) == Ext2::Reader::OK
+      && Ext2::Directory::lookup(fs, directory as *Ext2::Inode, "folder" as *u8, 6, &mut number as *mut u64) == Ext2::Reader::OK && number == (*folder).inode,
+      "a refused remove changed the disk");
+
+    expect(Fs::Vfs::remove(file), Fs::Vfs::OK, "remove of the file");
+    expect(Fs::Vfs::remove(inner), Fs::Vfs::OK, "remove of the inner directory");
+    expect(Fs::Vfs::remove(folder), Fs::Vfs::OK, "remove of the directory");
+    must((*root).childCount == children, "the tree does not have the children it started with");
+    must(Ext2::Reader::readInode(fs, (*root).inode, directory) == Ext2::Reader::OK
+      && Ext2::Directory::lookup(fs, directory as *Ext2::Inode, "folder" as *u8, 6, &mut number as *mut u64) == Ext2::Reader::NOT_FOUND,
+      "the disk still has a removed directory");
+  }
+
+  /// The same rules through descriptors, which take the VFS lock themselves:
+  /// `Fs::Files::write`, `sync`, `syncAll` and `truncate` reach the
+  /// disk file's pages and marks, and the file goes with `Fs::Files::remove`.
+  function checkDescriptors(): void {
+    let path: str = "/disk/descriptor";
+    let mut descriptor: u64 = 0;
+    let mut done: u64 = 0;
+    let mut node: *mut Fs::Node = null;
+
+    expect(Fs::Files::open(TABLE, Fs::Vfs::root(), path as *u8, 16, Fs::Files::READ | Fs::Files::WRITE | Fs::Files::CREATE | Fs::Files::EXCLUSIVE,
+      Fs::Vfs::FILE_MODE, &mut descriptor as *mut u64), Fs::Vfs::OK, "open with CREATE");
+    expect(Fs::Files::write(TABLE, descriptor, "abc" as *u8, 3, &mut done as *mut u64), Fs::Vfs::OK, "write through a descriptor");
+    must(done == 3, "a write through a descriptor is short");
+
+    Fs::Vfs::lock();
+    node = find("/disk/descriptor");
+    must((*node).size == 3 && (*node).dirtyPages == 1, "a write through a descriptor did not dirty the page");
+    Fs::Vfs::unlock();
+
+    expect(Fs::Files::sync(TABLE, descriptor), Fs::Vfs::OK, "fsync");
+    expect(Fs::Files::sync(TABLE, 9), Fs::Files::BAD_DESCRIPTOR, "fsync of a descriptor that is not open");
+
+    Fs::Vfs::lock();
+    must((*node).dirtyPages == 0, "fsync left the page dirty");
+    Fs::Vfs::unlock();
+
+    expect(Fs::Files::write(TABLE, descriptor, "d" as *u8, 1, &mut done as *mut u64), Fs::Vfs::OK, "second write");
+    Fs::Vfs::lock();
+    must((*node).size == 4 && (*node).dirtyPages == 1, "the second write did not dirty the page");
+    Fs::Vfs::unlock();
+    expect(Fs::Files::syncAll(), Fs::Vfs::OK, "sync of everything");
+    Fs::Vfs::lock();
+    must((*node).dirtyPages == 0, "sync of everything left the page dirty");
+    Fs::Vfs::unlock();
+
+    expect(Fs::Files::truncate(TABLE, descriptor, 1), Fs::Vfs::OK, "ftruncate");
+    Fs::Vfs::lock();
+    must((*node).size == 1, "ftruncate did not cut the file");
+    Fs::Vfs::unlock();
+    expect(Fs::Files::truncate(TABLE, 9, 1), Fs::Files::BAD_DESCRIPTOR, "ftruncate of a descriptor that is not open");
+
+    expect(Fs::Files::close(TABLE, descriptor), Fs::Vfs::OK, "close");
+    expect(Fs::Files::remove(Fs::Vfs::root(), path as *u8, 16, false), Fs::Vfs::OK, "remove of the descriptor file");
+    Fs::Files::closeAll(TABLE);
+    expect(Fs::Files::syncAll(), Fs::Vfs::OK, "the last sync");
+  }
+
   /// Panics with `what` unless `status` is `wanted`.
   function expect(status: u64, wanted: u64, what: str): void {
     if (status != wanted) {
@@ -171,7 +569,16 @@ namespace Tests::Mount {
       Drivers::Console::write(what);
       Drivers::Console::write(" gave ");
       Drivers::Console::writeLine(Fs::Vfs::describe(status));
-      @panic("mount self-test: a change under /disk was not refused as expected");
+      @panic("mount self-test: a change under /disk did not give the expected status");
+    }
+  }
+
+  /// Panics after printing `what` unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("mount self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("mount self-test: a rule of the read-write mount does not hold");
     }
   }
 
@@ -222,5 +629,73 @@ namespace Tests::Mount {
     }
 
     return count;
+  }
+
+  /// Reads disk block `block` into `frame` and copies it to the test's raw
+  /// buffer, straight from the disk (not through the block cache or the
+  /// page cache).
+  function readRaw(disk: u64, block: u64, frame: u64): void {
+    if (Virtio::Block::read(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("mount self-test: a raw block read failed");
+    }
+
+    Lib::Mem::copy(rawBytes(), Boot::Hhdm::toVirtual(frame) as *u8, PAGE);
+  }
+
+  /// The raw buffer.
+  function rawBytes(): *mut u8 {
+    return &mut MountTestState::raw as *mut u8;
+  }
+
+  /// The `s_state` word of the superblock, read straight from the disk.
+  function rawState(disk: u64, frame: u64): u64 {
+    readRaw(disk, 0, frame);
+
+    return (*(rawBytes() + 1024 + 58) as u64) | ((*(rawBytes() + 1024 + 59) as u64) << 8);
+  }
+
+  /// True when the `PAGE` bytes at `left` and `right` are the same.
+  function sameBytes(left: *u8, right: *u8, length: u64): boolean {
+    return Lib::Mem::compare(left, right, length) == 0;
+  }
+
+  /// True when the bytes of the page at `bytes` from `start` to its end are 0.
+  function tailIsZero(bytes: *u8, start: u64): boolean {
+    let mut index: u64 = start;
+
+    while (index < PAGE) {
+      if (*(bytes + index) != 0) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// The superblock's free block count, read through the block cache.
+  function freeBlockCount(fs: *Ext2::FileSystem): u64 {
+    return superblockWord(fs, 12);
+  }
+
+  /// The superblock's free inode count.
+  function freeInodeCount(fs: *Ext2::FileSystem): u64 {
+    return superblockWord(fs, 16);
+  }
+
+  /// A 32-bit field of the superblock, `offset` bytes in.
+  function superblockWord(fs: *Ext2::FileSystem, offset: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("mount self-test: the superblock did not read");
+    }
+
+    let value: u64 = Ext2::Reader::read32(Dev::Blocks::data(entry) as *u8, Ext2::Reader::SUPERBLOCK_OFFSET + offset);
+
+    Dev::Blocks::release(entry);
+
+    return value;
   }
 }
