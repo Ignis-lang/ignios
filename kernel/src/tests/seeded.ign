@@ -12,7 +12,7 @@
 //! offset 104 of the superblock (byte 1128 of the disk). `isSeeded` reads
 //! sector 2 straight through `Virtio::Block`, without the block cache, and
 //! compares them. A disk that cannot be read, that is too small, or whose
-//! bytes differ is not the seeded image. `Tests::Blocks`, `Tests::Ext2`,
+//! bytes differ is not the seeded image. `Tests::Blocks`, `Tests::Ext2`, `Tests::Writer`,
 //! `Tests::Mount` and `Tests::User`'s disk run skip with a line ending in
 //! `the data disk is not the seeded image` when it returns false.
 

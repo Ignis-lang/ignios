@@ -1,27 +1,31 @@
 //!
 //! # Ext2
 //!
-//! A read-only ext2 reader over `Dev::Blocks` (storage phase S4).
+//! An ext2 reader (storage phase S4) and writer (phase S5) over `Dev::Blocks`.
 //!
 //! ## Public API
 //!
 //! | Name               | File            | Purpose                                                          |
 //! |--------------------|-----------------|------------------------------------------------------------------|
 //! | `Ext2::FileSystem` | `reader.ign`    | a mounted file system: disk, sizes, group table, flags, reason   |
-//! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the reader uses                           |
+//! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the kernel models                         |
 //! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
+//! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync`, block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
 //!
 //! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype`
-//! incompatible feature are accepted. Every mount is read-only in S4; the
-//! record says why it would stay read-only later (`readOnlyReason`).
+//! incompatible feature are accepted. A mount is read-write (`readOnly`
+//! false) unless `readOnlyReason` is a journal or an unknown read-only
+//! compatible feature; `Ext2::Writer` changes only such a mount, and the
+//! VFS still refuses every change to `/disk` until phase S5 connects it.
 //!
 //! ## Block Paths
 //!
 //! The superblock, group descriptors, inode table, indirect and directory
-//! blocks are read through `Dev::Blocks` (decision D5). File data is not:
-//! `readFileBlock` reads one block straight into a caller's frame with one
-//! `Virtio::Block` request.
+//! blocks are read and, by the writer, changed through `Dev::Blocks`. File
+//! data is not: `readFileBlock` reads one block straight into a caller's
+//! frame with one `Virtio::Block` request, and file blocks are written the
+//! same way.
 //!
 //! ## Dependencies
 //!
@@ -29,6 +33,7 @@
 //! |----------|------------------------------------------|
 //! | `Dev`    | metadata blocks through the block cache  |
 //! | `Virtio` | file blocks into a caller's frame, disk size |
+//! | `Mm`     | a frame to zero the tail of a truncated block |
 //! | `Boot`   | direct-map pointers to frames            |
 //! | `Lib`    | `fill` and `copy`                        |
 //!
@@ -36,7 +41,9 @@
 
 import _ from "./reader";
 import _ from "./directory";
+import _ from "./writer";
 
-/// Aggregate namespace of the ext2 reader. The files above contribute
-/// `Ext2::Reader`, `Ext2::Directory` and the records.
+/// Aggregate namespace of the ext2 reader and writer. The files above
+/// contribute `Ext2::Reader`, `Ext2::Directory`, `Ext2::Writer` and the
+/// records.
 export namespace Ext2 {}

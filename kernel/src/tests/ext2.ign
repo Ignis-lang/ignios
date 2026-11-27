@@ -7,7 +7,7 @@
 //!
 //! The data disk is found by its serial `data` and only read. The test:
 //!
-//! - mounts it: read-only, 4 KiB blocks, no read-only reason;
+//! - mounts it: read-write (no read-only reason), 4 KiB blocks;
 //! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
 //!   `dir`, `big`, `huge` and `empty`, each once, with its file type;
 //! - reads `hello.txt` ("Hello from the disk.\n", size 21, zeros after) and
@@ -96,7 +96,7 @@ namespace Tests::Ext2 {
       @panic("ext2 self-test: the data disk did not mount");
     }
 
-    if (!(*fs).readOnly || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
+    if ((*fs).readOnly || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
       || (*fs).readOnlyReason != Ext2::Reader::REASON_NONE) {
       @panic("ext2 self-test: the mounted record is wrong");
     }

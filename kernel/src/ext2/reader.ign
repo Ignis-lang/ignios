@@ -23,9 +23,10 @@
 //!   compat: HAS_JOURNAL (0x4) leaves it read-only; other bits are ignored
 //! ```
 //!
-//! In S4 `readOnly` is always true; `readOnlyReason` says what would keep
-//! the mount read-only once writes exist (`REASON_NONE` when nothing would).
-//! Reasons are `REASON_*` codes; `describe` gives their text.
+//! `readOnlyReason` says what keeps the mount read-only (`REASON_NONE` when
+//! nothing does), and `readOnly` is true exactly then: `Ext2::Writer` writes
+//! only a mount that left it false. Reasons are `REASON_*` codes; `describe`
+//! gives their text.
 //!
 //! ## Inodes
 //!
@@ -33,7 +34,8 @@
 //! table of group `(n - 1) / inodes_per_group`, 128 bytes each:
 //!
 //! ```text
-//!   0 i_mode   4 i_size   26 i_links_count   32 i_flags
+//!   0 i_mode   4 i_size   8 i_atime   12 i_ctime   16 i_mtime   20 i_dtime
+//!   26 i_links_count   28 i_blocks   32 i_flags
 //!   40 i_block[15]   108 i_dir_acl (i_size_high of a regular file)
 //! ```
 //!
@@ -87,12 +89,12 @@ namespace Ext2 {
     public featureIncompat: u64;
     public featureReadOnlyCompat: u64;
 
-    /// Always true in S4.
+    /// True when the mount must not be written: `readOnlyReason` is not
+    /// `REASON_NONE`, and any mount the checks refused.
     public readOnly: boolean;
 
-    /// Why the mount would be read-only even with writes:
-    /// `Ext2::Reader::REASON_JOURNAL`, `REASON_RO_COMPAT_OTHER` or
-    /// `REASON_NONE`.
+    /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL`,
+    /// `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
     public readOnlyReason: u64;
 
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
@@ -114,6 +116,16 @@ namespace Ext2 {
 
     public linksCount: u64;
     public flags: u64;
+
+    /// `i_blocks`: 512-byte sectors of data and indirect blocks.
+    public sectors: u64;
+
+    /// `i_atime`, `i_ctime`, `i_mtime` and `i_dtime`, seconds (0 when the
+    /// kernel has no clock; `deleteTime` is non-zero on a freed inode).
+    public accessTime: u64;
+    public changeTime: u64;
+    public modifyTime: u64;
+    public deleteTime: u64;
 
     /// `i_block`: 12 direct, single, double and triple indirect.
     public blocks: u32[15];
@@ -221,7 +233,8 @@ namespace Ext2::Reader {
   const SUPERBLOCK_OFFSET: u64 = 1024;
 
   /// Mounts the ext2 file system of `disk` into `*fs`. Returns `OK`, or a
-  /// status with `(*fs).reason` set. Every mount is read-only (S4).
+  /// status with `(*fs).reason` set. The mount is read-write (`readOnly`
+  /// false) unless `readOnlyReason` says otherwise.
   function mount(disk: u64, fs: *mut Ext2::FileSystem): u64 {
     clear(fs);
     (*fs).disk = disk;
@@ -364,12 +377,14 @@ namespace Ext2::Reader {
     (*fs).featureCompat = compat;
     (*fs).featureIncompat = incompat;
     (*fs).featureReadOnlyCompat = readOnlyCompat;
-    (*fs).readOnly = true;
+    (*fs).readOnly = false;
 
     if ((compat & COMPAT_HAS_JOURNAL) != 0) {
       (*fs).readOnlyReason = REASON_JOURNAL;
+      (*fs).readOnly = true;
     } else if ((readOnlyCompat & ~RO_COMPAT_SPARSE_SUPER) != 0) {
       (*fs).readOnlyReason = REASON_RO_COMPAT_OTHER;
+      (*fs).readOnly = true;
     }
 
     return OK;
@@ -510,6 +525,11 @@ namespace Ext2::Reader {
     (*inode).size = size;
     (*inode).linksCount = read16(bytes, 26);
     (*inode).flags = read32(bytes, 32);
+    (*inode).sectors = read32(bytes, 28);
+    (*inode).accessTime = read32(bytes, 8);
+    (*inode).changeTime = read32(bytes, 12);
+    (*inode).modifyTime = read32(bytes, 16);
+    (*inode).deleteTime = read32(bytes, 20);
 
     let mut slot: u64 = 0;
 

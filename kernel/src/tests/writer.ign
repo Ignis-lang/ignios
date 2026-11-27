@@ -1,0 +1,1423 @@
+//!
+//! # Ext2 Writer Self-Test
+//!
+//! Checks `Ext2::Writer` on the seeded data disk and on a small multi-group
+//! layout built on the scratch disk.
+//!
+//! ## Overview
+//!
+//! On the data disk (scripts/mkdiskroot.py), which `Tests::Ext2` has
+//! already read, the test mounts it read-write and:
+//!
+//! - refuses `begin` on a mount marked read-only, then runs `begin` and
+//!   reads the superblock straight from the disk (not through the cache):
+//!   state not valid, one more mount;
+//! - allocates 5 blocks and frees them, then 3 inodes (the last a
+//!   directory), checking after every call the superblock and group
+//!   counts, the bitmap bit and that a double free, a free of the
+//!   superblock, of a block past the end and of a reserved inode are
+//!   refused and change nothing;
+//! - allocates an inode, writes it, sets owner, generation and ACL bytes the
+//!   kernel does not model and checks that `writeInode` keeps them and that
+//!   a `fresh` write zeroes them;
+//! - maps file blocks 0 to 2100 and the far block 6159 of that inode through
+//!   the direct, single indirect and double indirect ranges (2102 data
+//!   blocks and 5 indirect blocks, 2107 in all), writes file data to a spread
+//!   of those blocks straight to the disk, reads them back through
+//!   `readFileBlock` and checks `i_blocks` against the blocks the bitmap lost;
+//! - truncates it in steps (to 5000, 2060 blocks and 100 bytes, 1036 blocks,
+//!   13 blocks and 1 byte, 12 blocks, 5 bytes, 0), checking at each step the
+//!   blocks freed, `i_blocks`, which indirect blocks stay and, for the sizes
+//!   inside a block, that growing again reads zeros after the old end;
+//! - destroys the inode (`i_dtime` at least `s_inodes_count`, link count 0,
+//!   bit freed);
+//! - frees an indirect block that the cache holds dirty, allocates it again as
+//!   a data block written straight to the disk and syncs: the data survives;
+//! - fills the block bitmap by hand but for the last two free blocks and
+//!   checks that a `mapBlock` that needs three blocks fails with `NO_SPACE`
+//!   and changes nothing, that one that needs two succeeds, and that the next
+//!   one and `allocateBlock` fail; then restores the bitmap and the counts;
+//! - checks after each part that every group's free counts and the
+//!   superblock's equal what its bitmaps say and that the bits past the last
+//!   block are still set, ends with `syncAndMarkValid` (state valid on the
+//!   disk) and leaves the image as `e2fsck -fn` accepts it, with the seeded
+//!   files untouched.
+//!
+//! On the scratch disk the test writes a 250-block layout of 4 groups of 64
+//! blocks and 32 inodes (the last group has 58 blocks) and checks the
+//! allocators across groups: the goal's group first and then the following
+//! ones wrapping, every one of the 236 free blocks and 118 usable inodes
+//! exactly once and never a block past the end or an inode below 11 (the
+//! padding bits of the last group and the reserved inode bits of group 0 are
+//! left clear, which mke2fs would not), `NO_SPACE` after them,
+//! `bg_used_dirs_count`, and an inode written and read back in the last
+//! group.
+//!
+//! It panics on the first violation. Without a data disk (`make DISK=0`) or
+//! with one that is not the seeded image (`Tests::Seeded`, decision D10) it
+//! says so and passes.
+//!
+//! ```text
+//!   writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups
+//!   writer: self-test skipped, no data disk
+//!   writer: self-test skipped, the data disk is not the seeded image
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+import _ from "./seeded";
+
+/// The test's file systems, inodes and block lists.
+record WriterTestState {
+  static mut fs: Ext2::FileSystem;
+  static mut other: Ext2::FileSystem;
+  static mut inode: Ext2::Inode;
+  static mut readBack: Ext2::Inode;
+
+  /// Blocks or inodes the test allocated and must free.
+  static mut numbers: u64[8];
+
+  /// 1 per block or inode number already returned.
+  static mut seen: u8[256];
+}
+
+namespace Tests::Writer {
+  const DATA_SERIAL: str = "data";
+  const SCRATCH_SERIAL: str = "scratch";
+
+  /// Superblock fields, as `Ext2::Writer` names them.
+  const SB_FREE_BLOCKS: u64 = 12;
+  const SB_FREE_INODES: u64 = 16;
+
+  /// Group descriptor fields.
+  const GD_BLOCK_BITMAP: u64 = 0;
+  const GD_INODE_BITMAP: u64 = 4;
+  const GD_INODE_TABLE: u64 = 8;
+  const GD_FREE_BLOCKS: u64 = 12;
+  const GD_FREE_INODES: u64 = 14;
+  const GD_USED_DIRECTORIES: u64 = 16;
+
+  /// `i_mode` of a new regular file, and of a directory.
+  const FILE_MODE: u64 = 0x81A4;
+  const DIRECTORY_MODE: u64 = 0x41ED;
+
+  /// The far file block of the sparse mapping: the sixth middle block.
+  const FAR_BLOCK: u64 = 6159;
+
+  /// Runs the checks with interrupts on (the driver sleeps on its interrupt),
+  /// and turns them off again. Panics on the first violation.
+  function run(): void {
+    let disk: u64 = findDisk(DATA_SERIAL);
+
+    if (disk == Virtio::Block::count()) {
+      Drivers::Console::writeLine("writer: self-test skipped, no data disk");
+      return;
+    }
+
+    if (!Tests::Seeded::isSeeded(disk)) {
+      Drivers::Console::writeLine("writer: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let cachedBefore: u64 = Dev::Blocks::cachedCount();
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("writer self-test: no frame");
+    }
+
+    checkDataDisk(disk, frame);
+
+    let scratch: u64 = findDisk(SCRATCH_SERIAL);
+
+    if (scratch != Virtio::Block::count()) {
+      checkLayout(scratch, frame);
+    }
+
+    Mm::Pmm::freeFrame(frame);
+
+    if (Dev::Blocks::forget(disk) != 0 || Dev::Blocks::forget(scratch) != 0) {
+      @panic("writer self-test: a block cache entry is still referenced");
+    }
+
+    if (Dev::Blocks::cachedCount() != cachedBefore || Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("writer self-test: frames leaked");
+    }
+
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups");
+  }
+
+  /// The checks on the seeded data disk.
+  function checkDataDisk(disk: u64, frame: u64): void {
+    let fs: *mut Ext2::FileSystem = &mut WriterTestState::fs as *mut Ext2::FileSystem;
+
+    if (Ext2::Reader::mount(disk, fs) != Ext2::Reader::OK || (*fs).readOnly
+      || (*fs).readOnlyReason != Ext2::Reader::REASON_NONE) {
+      @panic("writer self-test: the data disk did not mount read-write");
+    }
+
+    let mounts: u64 = rawMountCount(disk, frame);
+
+    if (rawState(disk, frame) != 1) {
+      @panic("writer self-test: the seeded image is not marked valid");
+    }
+
+    // A mount marked read-only is refused and writes nothing.
+    let other: *mut Ext2::FileSystem = &mut WriterTestState::other as *mut Ext2::FileSystem;
+
+    if (Ext2::Reader::mount(disk, other) != Ext2::Reader::OK) {
+      @panic("writer self-test: the data disk did not mount twice");
+    }
+
+    (*other).readOnly = true;
+
+    if (Ext2::Writer::begin(other as *Ext2::FileSystem, 0) != Ext2::Writer::READ_ONLY
+      || rawMountCount(disk, frame) != mounts || rawState(disk, frame) != 1) {
+      @panic("writer self-test: begin on a read-only mount was not refused or wrote");
+    }
+
+    if (Ext2::Writer::begin(fs as *Ext2::FileSystem, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: begin failed");
+    }
+
+    if (rawState(disk, frame) != 0 || rawMountCount(disk, frame) != mounts + 1) {
+      @panic("writer self-test: begin did not write the state and the mount count to the disk");
+    }
+
+    let view: *Ext2::FileSystem = fs as *Ext2::FileSystem;
+    let startBlocks: u64 = superblockField(view, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(view, SB_FREE_INODES);
+
+    checkCounts(view, true);
+    checkAllocators(view);
+    checkCounts(view, true);
+    checkInodeFields(view);
+    checkFile(view, frame);
+    checkCounts(view, true);
+    checkReuse(view, frame);
+    checkCounts(view, true);
+    checkNoSpace(view);
+    checkCounts(view, true);
+
+    if (superblockField(view, SB_FREE_BLOCKS) != startBlocks || superblockField(view, SB_FREE_INODES) != startInodes) {
+      @panic("writer self-test: the free counts did not come back to their start");
+    }
+
+    if (Ext2::Writer::syncAndMarkValid(view, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: the final sync failed");
+    }
+
+    if (rawState(disk, frame) != 1 || rawMountCount(disk, frame) != mounts + 1) {
+      @panic("writer self-test: the final sync did not mark the image valid");
+    }
+  }
+
+  /// Blocks and inodes: allocate, free, refusals.
+  function checkAllocators(fs: *Ext2::FileSystem): void {
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let tableEnd: u64 = descriptor32(fs, 0, GD_INODE_TABLE) + (*fs).inodesPerGroup * (*fs).inodeSize / Ext2::Reader::BLOCK_SIZE;
+    let mut index: u64 = 0;
+
+    while (index < 5) {
+      let mut block: u64 = 0;
+
+      if (Ext2::Writer::allocateBlock(fs, 0, &mut block as *mut u64) != Ext2::Writer::OK) {
+        @panic("writer self-test: allocateBlock failed");
+      }
+
+      if (tableEnd > block || block >= (*fs).blocksCount || isUsed(fs, GD_BLOCK_BITMAP, block) == false) {
+        @panic("writer self-test: allocateBlock returned a metadata block, one past the end or one left free");
+      }
+
+      let mut earlier: u64 = 0;
+
+      while (index > earlier) {
+        if (WriterTestState::numbers[earlier] == block) {
+          @panic("writer self-test: allocateBlock returned a block twice");
+        }
+
+        earlier += 1;
+      }
+
+      WriterTestState::numbers[index] = block;
+      index += 1;
+
+      if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks - index || descriptor16(fs, 0, GD_FREE_BLOCKS) != superblockField(fs, SB_FREE_BLOCKS)) {
+        @panic("writer self-test: allocateBlock did not count the block");
+      }
+    }
+
+    while (index > 0) {
+      index -= 1;
+
+      if (Ext2::Writer::freeBlock(fs, WriterTestState::numbers[index]) != Ext2::Writer::OK
+        || isUsed(fs, GD_BLOCK_BITMAP, WriterTestState::numbers[index])) {
+        @panic("writer self-test: freeBlock failed or left the bit set");
+      }
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks) {
+      @panic("writer self-test: freeBlock did not count the blocks back");
+    }
+
+    // The bit is clear again: first fit gives the first block back.
+    let mut again: u64 = 0;
+
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut again as *mut u64) != Ext2::Writer::OK || again != WriterTestState::numbers[0]) {
+      @panic("writer self-test: a freed block was not the first one allocated again");
+    }
+
+    if (Ext2::Writer::freeBlock(fs, again) != Ext2::Writer::OK) {
+      @panic("writer self-test: freeing the block again failed");
+    }
+
+    if (Ext2::Writer::freeBlock(fs, again) != Ext2::Writer::CORRUPT || Ext2::Writer::freeBlock(fs, 0) != Ext2::Writer::CORRUPT
+      || Ext2::Writer::freeBlock(fs, 1) != Ext2::Writer::CORRUPT
+      || Ext2::Writer::freeBlock(fs, (*fs).blocksCount) != Ext2::Writer::CORRUPT) {
+      @panic("writer self-test: freeBlock did not refuse a double free, the superblock or a block past the end");
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks) {
+      @panic("writer self-test: a refused freeBlock changed the count");
+    }
+
+    let startDirectories: u64 = descriptor16(fs, 0, GD_USED_DIRECTORIES);
+
+    index = 0;
+
+    while (index < 3) {
+      let mut number: u64 = 0;
+
+      if (Ext2::Writer::allocateInode(fs, 2, index == 2, &mut number as *mut u64) != Ext2::Writer::OK) {
+        @panic("writer self-test: allocateInode failed");
+      }
+
+      if ((*fs).firstInode > number || number > (*fs).inodesCount || !isUsed(fs, GD_INODE_BITMAP, number - 1)) {
+        @panic("writer self-test: allocateInode returned a reserved inode, one past the count or one left free");
+      }
+
+      if (index > 0 && number != WriterTestState::numbers[index - 1] + 1) {
+        @panic("writer self-test: allocateInode did not return the first free inode");
+      }
+
+      WriterTestState::numbers[index] = number;
+      index += 1;
+
+      if (superblockField(fs, SB_FREE_INODES) != startInodes - index || descriptor16(fs, 0, GD_FREE_INODES) != superblockField(fs, SB_FREE_INODES)) {
+        @panic("writer self-test: allocateInode did not count the inode");
+      }
+    }
+
+    if (descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories + 1) {
+      @panic("writer self-test: a directory inode was not counted in bg_used_dirs_count");
+    }
+
+    while (index > 0) {
+      index -= 1;
+
+      if (Ext2::Writer::freeInode(fs, WriterTestState::numbers[index], index == 2) != Ext2::Writer::OK
+        || isUsed(fs, GD_INODE_BITMAP, WriterTestState::numbers[index] - 1)) {
+        @panic("writer self-test: freeInode failed or left the bit set");
+      }
+    }
+
+    if (superblockField(fs, SB_FREE_INODES) != startInodes || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories) {
+      @panic("writer self-test: freeInode did not count back");
+    }
+
+    if (Ext2::Writer::freeInode(fs, WriterTestState::numbers[0], false) != Ext2::Writer::CORRUPT
+      || Ext2::Writer::freeInode(fs, Ext2::Reader::ROOT_INODE, false) != Ext2::Writer::BAD_INODE
+      || Ext2::Writer::freeInode(fs, (*fs).inodesCount + 1, false) != Ext2::Writer::BAD_INODE) {
+      @panic("writer self-test: freeInode did not refuse a double free, a reserved inode or one past the count");
+    }
+
+    if (superblockField(fs, SB_FREE_INODES) != startInodes || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories) {
+      @panic("writer self-test: a refused freeInode changed a count");
+    }
+  }
+
+  /// `writeInode` keeps the bytes the kernel does not model, and `fresh`
+  /// zeroes them; the fields it does model round trip, with the size above
+  /// 32 bits in `i_size_high` of a file.
+  function checkInodeFields(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateInode failed");
+    }
+
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+
+    pokeSlot16(fs, number, 2, 0x1234);
+    pokeSlot16(fs, number, 24, 0x5678);
+    pokeSlot32(fs, number, 36, 0x0BADF00D);
+    pokeSlot32(fs, number, 100, 0xC0FFEE11);
+    pokeSlot32(fs, number, 104, 0x00000012);
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    if (peekSlot(fs, number, 2, 2) != 0 || peekSlot(fs, number, 24, 2) != 0 || peekSlot(fs, number, 36, 4) != 0
+      || peekSlot(fs, number, 100, 4) != 0 || peekSlot(fs, number, 104, 4) != 0) {
+      @panic("writer self-test: a fresh writeInode did not zero the slot");
+    }
+
+    pokeSlot16(fs, number, 2, 0x1234);
+    pokeSlot16(fs, number, 24, 0x5678);
+    pokeSlot32(fs, number, 36, 0x0BADF00D);
+    pokeSlot32(fs, number, 100, 0xC0FFEE11);
+    pokeSlot32(fs, number, 104, 0x00000012);
+
+    (*inode).size = 0x100002345;
+    (*inode).linksCount = 3;
+    (*inode).flags = 0x80;
+    (*inode).sectors = 0x1234;
+    (*inode).accessTime = 11;
+    (*inode).changeTime = 22;
+    (*inode).modifyTime = 33;
+    (*inode).deleteTime = 44;
+    (*inode).blocks[0] = 100;
+    (*inode).blocks[11] = 111;
+    (*inode).blocks[12] = 112;
+    (*inode).blocks[13] = 113;
+    (*inode).blocks[14] = 114;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::OK
+      || Ext2::Reader::readInode(fs, number, readBack) != Ext2::Reader::OK) {
+      @panic("writer self-test: writeInode or readInode failed");
+    }
+
+    if ((*readBack).mode != FILE_MODE || (*readBack).size != 0x100002345 || (*readBack).linksCount != 3
+      || (*readBack).flags != 0x80 || (*readBack).sectors != 0x1234 || (*readBack).accessTime != 11
+      || (*readBack).changeTime != 22 || (*readBack).modifyTime != 33 || (*readBack).deleteTime != 44
+      || (*readBack).blocks[0] != 100 || (*readBack).blocks[11] != 111 || (*readBack).blocks[12] != 112
+      || (*readBack).blocks[13] != 113 || (*readBack).blocks[14] != 114) {
+      @panic("writer self-test: an inode field did not round trip");
+    }
+
+    if (peekSlot(fs, number, 2, 2) != 0x1234 || peekSlot(fs, number, 24, 2) != 0x5678
+      || peekSlot(fs, number, 36, 4) != 0x0BADF00D || peekSlot(fs, number, 100, 4) != 0xC0FFEE11
+      || peekSlot(fs, number, 104, 4) != 0x12) {
+      @panic("writer self-test: writeInode lost a field the kernel does not model");
+    }
+
+    // A size that does not fit 32 bits is only for a regular file, and
+    // nothing is past the block map.
+    (*inode).mode = DIRECTORY_MODE;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::TOO_LARGE) {
+      @panic("writer self-test: a directory of more than 4 GiB was not refused");
+    }
+
+    (*inode).mode = FILE_MODE;
+    (*inode).size = Ext2::Reader::MAX_FILE_SIZE + 1;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::TOO_LARGE) {
+      @panic("writer self-test: a size past the block map was not refused");
+    }
+
+    // The slot goes back to zeros, then the inode is destroyed.
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK
+      || Ext2::Writer::destroyInode(fs, inode, false, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: the inode was not destroyed");
+    }
+  }
+
+  /// A scratch file grows through the direct, single and double indirect
+  /// ranges with data in its blocks, shrinks in steps and is destroyed.
+  function checkFile(fs: *Ext2::FileSystem, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateInode failed");
+    }
+
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    // Junk the kernel does not model survives the whole life of the inode.
+    pokeSlot16(fs, number, 2, 0x4321);
+    pokeSlot32(fs, number, 100, 0x0A0B0C0D);
+
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock <= 2100) {
+      mapAndWrite(fs, inode, fileBlock, frame);
+      fileBlock += 1;
+    }
+
+    mapAndWrite(fs, inode, FAR_BLOCK, frame);
+
+    // Mapping a block again changes nothing.
+    let mut again: u64 = 0;
+    let mut first: u64 = 0;
+    let beforeAgain: u64 = superblockField(fs, SB_FREE_BLOCKS);
+
+    if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, 12, &mut first as *mut u64) != Ext2::Reader::OK
+      || Ext2::Writer::mapBlock(fs, inode, 12, &mut again as *mut u64) != Ext2::Writer::OK || again != first
+      || superblockField(fs, SB_FREE_BLOCKS) != beforeAgain) {
+      @panic("writer self-test: mapping a mapped block allocated or moved it");
+    }
+
+    (*inode).size = (FAR_BLOCK + 1) * Ext2::Reader::BLOCK_SIZE;
+    (*inode).modifyTime = 5;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    // 2101 + 1 data blocks, the single indirect block, the top block and
+    // three middle blocks (0, 1 and 5).
+    expectFile(fs, inode, startBlocks, 2107);
+
+    if ((*inode).blocks[12] == 0 || (*inode).blocks[13] == 0) {
+      @panic("writer self-test: the indirect blocks are not in i_block");
+    }
+
+    checkData(fs, inode, frame, 0, 4096);
+    checkData(fs, inode, frame, 5, 4096);
+    checkData(fs, inode, frame, 11, 4096);
+    checkData(fs, inode, frame, 12, 4096);
+    checkData(fs, inode, frame, 13, 4096);
+    checkData(fs, inode, frame, 1035, 4096);
+    checkData(fs, inode, frame, 1036, 4096);
+    checkData(fs, inode, frame, 1037, 4096);
+    checkData(fs, inode, frame, 2059, 4096);
+    checkData(fs, inode, frame, 2060, 4096);
+    checkData(fs, inode, frame, 2100, 4096);
+    checkData(fs, inode, frame, FAR_BLOCK, 4096);
+
+    // The holes between block 2100 and the far block read as zeros.
+    checkHole(fs, inode, frame, 3000);
+    checkHole(fs, inode, frame, 5000);
+    checkHole(fs, inode, frame, FAR_BLOCK - 1);
+
+    // Step 1: the far block and its middle block go.
+    truncateTo(fs, inode, bytesIn(5000));
+    expectFile(fs, inode, startBlocks, 2105);
+    expectHole(fs, inode, FAR_BLOCK);
+    checkData(fs, inode, frame, 2100, 4096);
+
+    // Step 2: inside block 2060; the tail of the block is zeroed on the disk.
+    truncateTo(fs, inode, bytesIn(2060) + 100);
+    expectFile(fs, inode, startBlocks, 2065);
+    expectHole(fs, inode, 2061);
+    checkData(fs, inode, frame, 2060, 100);
+
+    truncateTo(fs, inode, bytesIn(2061));
+    expectFile(fs, inode, startBlocks, 2065);
+    checkData(fs, inode, frame, 2060, 100);
+
+    // Step 3: the whole double indirect range goes, with its middle blocks
+    // and the top block.
+    truncateTo(fs, inode, bytesIn(1036));
+    expectFile(fs, inode, startBlocks, 1037);
+
+    if ((*inode).blocks[13] != 0 || (*inode).blocks[12] == 0) {
+      @panic("writer self-test: the double indirect block was not freed alone");
+    }
+
+    checkData(fs, inode, frame, 1035, 4096);
+
+    // Step 4: 13 blocks and a byte; the single indirect block stays with its
+    // first two entries.
+    truncateTo(fs, inode, bytesIn(13) + 1);
+    expectFile(fs, inode, startBlocks, 15);
+    expectHole(fs, inode, 14);
+
+    if ((*inode).blocks[12] == 0) {
+      @panic("writer self-test: the single indirect block went too early");
+    }
+
+    truncateTo(fs, inode, bytesIn(14));
+    expectFile(fs, inode, startBlocks, 15);
+    checkData(fs, inode, frame, 13, 1);
+
+    // Step 5: 12 blocks; the single indirect block goes.
+    truncateTo(fs, inode, bytesIn(12));
+    expectFile(fs, inode, startBlocks, 12);
+
+    if ((*inode).blocks[12] != 0) {
+      @panic("writer self-test: the single indirect block was not freed");
+    }
+
+    // Step 6: 5 bytes; one block stays with its tail zeroed.
+    truncateTo(fs, inode, 5);
+    expectFile(fs, inode, startBlocks, 1);
+    truncateTo(fs, inode, 4096);
+    checkData(fs, inode, frame, 0, 5);
+
+    // Step 7: everything.
+    truncateTo(fs, inode, 0);
+    expectFile(fs, inode, startBlocks, 0);
+
+    if (peekSlot(fs, number, 2, 2) != 0x4321 || peekSlot(fs, number, 100, 4) != 0x0A0B0C0D) {
+      @panic("writer self-test: a field the kernel does not model was lost while the file changed");
+    }
+
+    pokeSlot16(fs, number, 2, 0);
+    pokeSlot32(fs, number, 100, 0);
+
+    (*inode).modifyTime = 6;
+
+    if (Ext2::Writer::destroyInode(fs, inode, false, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: destroyInode failed");
+    }
+
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, number, readBack) != Ext2::Reader::OK || (*readBack).deleteTime < (*fs).inodesCount
+      || (*readBack).linksCount != 0 || (*readBack).sectors != 0 || (*readBack).size != 0
+      || isUsed(fs, GD_INODE_BITMAP, number - 1)) {
+      @panic("writer self-test: a destroyed inode keeps links, size, blocks, has a dtime e2fsck reads as an orphan link, or keeps its bit");
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks || superblockField(fs, SB_FREE_INODES) != startInodes) {
+      @panic("writer self-test: the scratch file did not give back every block and inode");
+    }
+  }
+
+  /// A freed indirect block, which the cache held dirty, is allocated again
+  /// as a data block written straight to the disk: a sync must not write the
+  /// old cache entry over it.
+  function checkReuse(fs: *Ext2::FileSystem, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateInode failed");
+    }
+
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    // File block 12 allocates the single indirect block, then its data
+    // block; the indirect block is the lower one.
+    let mut data: u64 = 0;
+
+    if (Ext2::Writer::mapBlock(fs, inode, Ext2::Reader::SINGLE_START, &mut data as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: mapBlock failed");
+    }
+
+    let indirect: u64 = (*inode).blocks[12] as u64;
+
+    if (indirect == 0 || indirect >= data) {
+      @panic("writer self-test: the single indirect block is not the first one allocated");
+    }
+
+    truncateTo(fs, inode, 0);
+
+    let mut block: u64 = 0;
+
+    if (Ext2::Writer::mapBlock(fs, inode, 0, &mut block as *mut u64) != Ext2::Writer::OK || block != indirect) {
+      @panic("writer self-test: the freed indirect block was not the first free block");
+    }
+
+    fillPattern(frame, 0);
+
+    if (Virtio::Block::write((*fs).disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("writer self-test: writing file data failed");
+    }
+
+    (*inode).size = Ext2::Reader::BLOCK_SIZE;
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::OK
+      || Ext2::Writer::sync(fs) != Ext2::Writer::OK) {
+      @panic("writer self-test: the sync failed");
+    }
+
+    checkData(fs, inode, frame, 0, 4096);
+
+    if (Ext2::Writer::destroyInode(fs, inode, false, 0) != Ext2::Writer::OK || superblockField(fs, SB_FREE_BLOCKS) != startBlocks) {
+      @panic("writer self-test: destroyInode did not free the reused block");
+    }
+  }
+
+  /// Maps file block `fileBlock`, which must be a hole, and fills its disk
+  /// block with the pattern of its file block for the blocks `wantsData`
+  /// names.
+  function mapAndWrite(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, frame: u64): void {
+    let mut block: u64 = 0;
+
+    if (Ext2::Writer::mapBlock(fs, inode, fileBlock, &mut block as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: mapBlock failed");
+    }
+
+    if (block == 0 || block >= (*fs).blocksCount || !isUsed(fs, GD_BLOCK_BITMAP, block)) {
+      @panic("writer self-test: mapBlock returned no block, one past the end or one left free");
+    }
+
+    if (wantsData(fileBlock)) {
+      fillPattern(frame, fileBlock);
+
+      if (Virtio::Block::write((*fs).disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+        @panic("writer self-test: writing file data failed");
+      }
+    }
+  }
+
+  /// The file blocks that get data.
+  function wantsData(fileBlock: u64): boolean {
+    return fileBlock == 0 || fileBlock == 5 || fileBlock == 11 || fileBlock == 12 || fileBlock == 13
+      || fileBlock == 1035 || fileBlock == 1036 || fileBlock == 1037 || fileBlock == 2059 || fileBlock == 2060
+      || fileBlock == 2100 || fileBlock == FAR_BLOCK;
+  }
+
+  /// Byte `index` of file block `fileBlock` of the scratch file.
+  function patternByte(fileBlock: u64, index: u64): u8 {
+    return ((fileBlock * 131 + index * 7 + 3) & 255) as u8;
+  }
+
+  /// Fills `frame` with the pattern of `fileBlock`.
+  function fillPattern(frame: u64, fileBlock: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+    let mut index: u64 = 0;
+
+    while (index < Ext2::Reader::BLOCK_SIZE) {
+      *(bytes + index) = patternByte(fileBlock, index);
+      index += 1;
+    }
+  }
+
+  /// Reads file block `fileBlock` through the reader: the first `valid`
+  /// bytes are the pattern and the rest zeros.
+  function checkData(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, frame: u64, fileBlock: u64, valid: u64): void {
+    if (Ext2::Reader::readFileBlock(fs, inode as *Ext2::Inode, fileBlock, frame) != Ext2::Reader::OK) {
+      @panic("writer self-test: the file block did not read");
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let mut index: u64 = 0;
+
+    while (index < Ext2::Reader::BLOCK_SIZE) {
+      let wanted: u8 = index < valid ? patternByte(fileBlock, index) : 0;
+
+      if (*(bytes + index) != wanted) {
+        @panic("writer self-test: the file data differs from what was written, or the tail is not zero");
+      }
+
+      index += 1;
+    }
+  }
+
+  /// File block `fileBlock` is a hole that reads as zeros.
+  function checkHole(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, frame: u64, fileBlock: u64): void {
+    expectHole(fs, inode, fileBlock);
+    checkData(fs, inode, frame, fileBlock, 0);
+  }
+
+  /// The reader maps `fileBlock` to block 0.
+  function expectHole(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64): void {
+    let mut block: u64 = 1;
+
+    if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) != Ext2::Reader::OK || block != 0) {
+      @panic("writer self-test: a file block that should be a hole is mapped");
+    }
+  }
+
+  /// The size of `blocks` whole blocks.
+  function bytesIn(blocks: u64): u64 {
+    return blocks * Ext2::Reader::BLOCK_SIZE;
+  }
+
+  /// Truncates `*inode` to `size`.
+  function truncateTo(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): void {
+    if (Ext2::Writer::truncate(fs, inode, size) != Ext2::Writer::OK) {
+      @panic("writer self-test: truncate failed");
+    }
+  }
+
+  /// The file holds `blocks` blocks: that many left the bitmaps since
+  /// `startBlocks` free ones, `i_blocks` says so, and the inode on the disk
+  /// equals the record.
+  function expectFile(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, startBlocks: u64, blocks: u64): void {
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+
+    if (startBlocks - superblockField(fs, SB_FREE_BLOCKS) != blocks) {
+      @panic("writer self-test: the file does not hold the blocks it should");
+    }
+
+    if ((*inode).sectors != blocks * 8) {
+      @panic("writer self-test: i_blocks is not 8 sectors per block");
+    }
+
+    if (Ext2::Reader::readInode(fs, (*inode).number, readBack) != Ext2::Reader::OK || (*readBack).sectors != (*inode).sectors
+      || (*readBack).size != (*inode).size || (*readBack).blocks[12] != (*inode).blocks[12]
+      || (*readBack).blocks[13] != (*inode).blocks[13] || (*readBack).blocks[0] != (*inode).blocks[0]) {
+      @panic("writer self-test: the inode on the disk is not the record");
+    }
+
+    checkCounts(fs, true);
+  }
+
+  /// `mapBlock` with no space left: the block bitmap of the one group is
+  /// filled by hand but for its last two free blocks, and restored after.
+  function checkNoSpace(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+    let saved: u64 = Mm::Pmm::allocateFrame();
+
+    if (saved == Mm::Pmm::NO_FRAME) {
+      @panic("writer self-test: no frame");
+    }
+
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startGroup: u64 = descriptor16(fs, 0, GD_FREE_BLOCKS);
+
+    fillBitmap(fs, saved);
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != 2 || descriptor16(fs, 0, GD_FREE_BLOCKS) != 2) {
+      @panic("writer self-test: the disk does not have two blocks left");
+    }
+
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateInode failed");
+    }
+
+    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+
+    if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
+      @panic("writer self-test: writeInode failed");
+    }
+
+    // The double indirect range needs the top block, a middle block and the
+    // data block: three. Nothing may stay allocated.
+    let mut block: u64 = 0;
+
+    if (Ext2::Writer::mapBlock(fs, inode, Ext2::Reader::DOUBLE_START + 7, &mut block as *mut u64) != Ext2::Writer::NO_SPACE) {
+      @panic("writer self-test: mapBlock without enough blocks was not NO_SPACE");
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != 2 || (*inode).blocks[13] != 0 || (*inode).sectors != 0
+      || Ext2::Reader::readInode(fs, number, readBack) != Ext2::Reader::OK || (*readBack).blocks[13] != 0
+      || (*readBack).sectors != 0) {
+      @panic("writer self-test: a failed mapBlock left a block, a pointer or i_blocks behind");
+    }
+
+    checkCounts(fs, true);
+
+    // The single indirect range needs two.
+    if (Ext2::Writer::mapBlock(fs, inode, 20, &mut block as *mut u64) != Ext2::Writer::OK
+      || superblockField(fs, SB_FREE_BLOCKS) != 0 || (*inode).sectors != 16 || (*inode).blocks[12] == 0) {
+      @panic("writer self-test: mapBlock with exactly enough blocks failed");
+    }
+
+    if (Ext2::Writer::mapBlock(fs, inode, 3, &mut block as *mut u64) != Ext2::Writer::NO_SPACE
+      || superblockField(fs, SB_FREE_BLOCKS) != 0 || (*inode).blocks[3] != 0 || (*inode).sectors != 16) {
+      @panic("writer self-test: mapBlock on a full disk was not NO_SPACE or changed the inode");
+    }
+
+    let mut taken: u64 = 0;
+
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut taken as *mut u64) != Ext2::Writer::NO_SPACE) {
+      @panic("writer self-test: allocateBlock on a full disk was not NO_SPACE");
+    }
+
+    checkCounts(fs, true);
+
+    // The file has size 0 and a block map: destroying it frees both blocks.
+    if (Ext2::Writer::destroyInode(fs, inode, false, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: destroyInode failed");
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != 2) {
+      @panic("writer self-test: destroyInode did not give the two blocks back");
+    }
+
+    restoreBitmap(fs, saved, startBlocks, startGroup);
+    Mm::Pmm::freeFrame(saved);
+  }
+
+  /// Copies the block bitmap of group 0 to `saved`, then sets every clear
+  /// bit but the last two, and sets the free counts to 2.
+  function fillBitmap(fs: *Ext2::FileSystem, saved: u64): void {
+    if ((*fs).groupCount != 1) {
+      @panic("writer self-test: the filled bitmap needs a one-group image");
+    }
+
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, descriptor32(fs, 0, GD_BLOCK_BITMAP), &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: a bitmap did not read");
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+
+    Lib::Mem::copy(Boot::Hhdm::toVirtual(saved), bytes as *u8, Ext2::Reader::BLOCK_SIZE);
+
+    let mut spared: u64 = 0;
+    let mut bit: u64 = (*fs).blocksCount;
+
+    while (bit > 0) {
+      bit -= 1;
+
+      if (!Ext2::Writer::bitIsSet(bytes as *u8, bit)) {
+        if (spared < 2) {
+          spared += 1;
+        } else {
+          Ext2::Writer::setBit(bytes, bit);
+        }
+      }
+    }
+
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+    setCounts(fs, 2, 2);
+  }
+
+  /// Puts back the bitmap `saved` and the free block counts.
+  function restoreBitmap(fs: *Ext2::FileSystem, saved: u64, superblockCount: u64, groupCount: u64): void {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, descriptor32(fs, 0, GD_BLOCK_BITMAP), &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: a bitmap did not read");
+    }
+
+    Lib::Mem::copy(Dev::Blocks::data(entry), Boot::Hhdm::toVirtual(saved) as *u8, Ext2::Reader::BLOCK_SIZE);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+    setCounts(fs, superblockCount, groupCount);
+  }
+
+  /// Sets the superblock's and group 0's free block counts.
+  function setCounts(fs: *Ext2::FileSystem, superblockCount: u64, groupCount: u64): void {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: the superblock did not read");
+    }
+
+    Ext2::Writer::write32(Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET, SB_FREE_BLOCKS, superblockCount);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    if (Dev::Blocks::get((*fs).disk, (*fs).groupTableBlock, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: the group descriptors did not read");
+    }
+
+    Ext2::Writer::write16(Dev::Blocks::data(entry), GD_FREE_BLOCKS, groupCount);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+  }
+
+  /// A 250-block layout of 4 groups on the scratch disk.
+  function checkLayout(disk: u64, frame: u64): void {
+    buildLayout(disk, frame);
+
+    let fs: *mut Ext2::FileSystem = &mut WriterTestState::fs as *mut Ext2::FileSystem;
+
+    if (Ext2::Reader::mount(disk, fs) != Ext2::Reader::OK || (*fs).readOnly || (*fs).groupCount != 4
+      || (*fs).blocksCount != 250 || (*fs).inodesCount != 128) {
+      @panic("writer self-test: the scratch layout did not mount");
+    }
+
+    let view: *Ext2::FileSystem = fs as *Ext2::FileSystem;
+
+    if (Ext2::Writer::begin(view, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: begin failed on the scratch layout");
+    }
+
+    checkCounts(view, false);
+
+    // Blocks: the goal's group first.
+    let mut block: u64 = 0;
+
+    clearSeen();
+
+    if (Ext2::Writer::allocateBlock(view, 130, &mut block as *mut u64) != Ext2::Writer::OK || block != 131) {
+      @panic("writer self-test: a block with a goal in group 2 was not the first free block of group 2");
+    }
+
+    see(block);
+
+    if (descriptor16(view, 2, GD_FREE_BLOCKS) != 60 || superblockField(view, SB_FREE_BLOCKS) != 235) {
+      @panic("writer self-test: the group and superblock counts did not follow an allocation in group 2");
+    }
+
+    // A goal past the end starts at group 0.
+    if (Ext2::Writer::allocateBlock(view, 100000, &mut block as *mut u64) != Ext2::Writer::OK || block != 5) {
+      @panic("writer self-test: a goal past the end did not start at group 0");
+    }
+
+    see(block);
+
+    // Every other free block exactly once, group 3 first and then wrapping.
+    let mut count: u64 = 2;
+    let mut result: u64 = Ext2::Writer::OK;
+
+    while (true) {
+      result = Ext2::Writer::allocateBlock(view, 192, &mut block as *mut u64);
+
+      if (result != Ext2::Writer::OK) {
+        break;
+      }
+
+      if (count == 2 && block != 195) {
+        @panic("writer self-test: the first block of group 3 was not 195");
+      }
+
+      if (count == 2 + 55 && block != 6) {
+        @panic("writer self-test: after group 3 the allocator did not wrap to group 0");
+      }
+
+      if (block >= 250) {
+        @panic("writer self-test: allocateBlock returned a block past the end of the last group");
+      }
+
+      see(block);
+      count += 1;
+    }
+
+    if (result != Ext2::Writer::NO_SPACE || count != 236) {
+      @panic("writer self-test: the layout did not give exactly 236 blocks and then NO_SPACE");
+    }
+
+    if (superblockField(view, SB_FREE_BLOCKS) != 0) {
+      @panic("writer self-test: the free block count is not 0 on a full layout");
+    }
+
+    checkCounts(view, false);
+
+    if (Ext2::Writer::freeBlock(view, 100) != Ext2::Writer::OK || descriptor16(view, 1, GD_FREE_BLOCKS) != 1
+      || Ext2::Writer::allocateBlock(view, 70, &mut block as *mut u64) != Ext2::Writer::OK || block != 100) {
+      @panic("writer self-test: a block freed in group 1 was not allocated again from it");
+    }
+
+    // Free two blocks of the last group for the inode below.
+    if (Ext2::Writer::freeBlock(view, 200) != Ext2::Writer::OK || Ext2::Writer::freeBlock(view, 201) != Ext2::Writer::OK) {
+      @panic("writer self-test: freeBlock failed in the last group");
+    }
+
+    checkCounts(view, false);
+
+    // Inodes.
+    let mut number: u64 = 0;
+
+    clearSeen();
+
+    if (Ext2::Writer::allocateInode(view, 70, false, &mut number as *mut u64) != Ext2::Writer::OK || number != 65) {
+      @panic("writer self-test: an inode near 70 was not the first of group 2");
+    }
+
+    see(number);
+
+    if (Ext2::Writer::allocateInode(view, 0, true, &mut number as *mut u64) != Ext2::Writer::OK || number != 11
+      || descriptor16(view, 0, GD_USED_DIRECTORIES) != 1) {
+      @panic("writer self-test: a directory inode was not 11 in group 0 or not counted");
+    }
+
+    see(number);
+
+    if (Ext2::Writer::allocateInode(view, 128, false, &mut number as *mut u64) != Ext2::Writer::OK || number != 97) {
+      @panic("writer self-test: an inode near 128 was not the first of group 3");
+    }
+
+    see(number);
+
+    if (Ext2::Writer::allocateInode(view, 129, false, &mut number as *mut u64) != Ext2::Writer::OK || number != 12) {
+      @panic("writer self-test: an inode past the count did not start at group 0");
+    }
+
+    see(number);
+    count = 4;
+
+    while (true) {
+      result = Ext2::Writer::allocateInode(view, 64, false, &mut number as *mut u64);
+
+      if (result != Ext2::Writer::OK) {
+        break;
+      }
+
+      if (11 > number || number > 128) {
+        @panic("writer self-test: allocateInode returned an inode out of range");
+      }
+
+      see(number);
+      count += 1;
+    }
+
+    if (result != Ext2::Writer::NO_SPACE || count != 118 || superblockField(view, SB_FREE_INODES) != 10) {
+      @panic("writer self-test: the layout did not give exactly 118 inodes and then NO_SPACE, with the 10 reserved ones left");
+    }
+
+    checkCounts(view, false);
+
+    // An inode and a file in the last group.
+    let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
+    let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
+
+    Ext2::Writer::newInode(inode, 100, FILE_MODE, 7);
+
+    if (Ext2::Writer::writeInode(view, inode as *Ext2::Inode, true) != Ext2::Writer::OK
+      || Ext2::Reader::readInode(view, 100, readBack) != Ext2::Reader::OK || (*readBack).mode != FILE_MODE
+      || (*readBack).modifyTime != 7 || (*readBack).linksCount != 1) {
+      @panic("writer self-test: an inode of the last group did not round trip");
+    }
+
+    if (Ext2::Writer::mapBlock(view, inode, 3, &mut block as *mut u64) != Ext2::Writer::OK || block != 200) {
+      @panic("writer self-test: a block of an inode of group 3 was not the first free block of group 3");
+    }
+
+    (*inode).size = bytesIn(4);
+
+    if (Ext2::Writer::truncate(view, inode, 0) != Ext2::Writer::OK || (*inode).blocks[3] != 0 || (*inode).sectors != 0
+      || superblockField(view, SB_FREE_BLOCKS) != 2) {
+      @panic("writer self-test: truncate in the last group did not free the block");
+    }
+
+    if (Ext2::Writer::freeInode(view, 11, true) != Ext2::Writer::OK || descriptor16(view, 0, GD_USED_DIRECTORIES) != 0
+      || Ext2::Writer::freeInode(view, 10, false) != Ext2::Writer::BAD_INODE) {
+      @panic("writer self-test: freeInode of the directory did not count back or inode 10 was not refused");
+    }
+
+    checkCounts(view, false);
+
+    if (Ext2::Writer::syncAndMarkValid(view, 0) != Ext2::Writer::OK) {
+      @panic("writer self-test: the sync of the scratch layout failed");
+    }
+  }
+
+  /// Writes the layout: block 0 (superblock), 1 (descriptors), and per
+  /// group the block bitmap, inode bitmap and one inode table block at
+  /// `group * 64` (group 0: 2, 3, 4).
+  function buildLayout(disk: u64, frame: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+
+    let superblock: *mut u8 = bytes + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    Ext2::Writer::write32(superblock, 0, 128);
+    Ext2::Writer::write32(superblock, 4, 250);
+    Ext2::Writer::write32(superblock, 12, 236);
+    Ext2::Writer::write32(superblock, 16, 128);
+    Ext2::Writer::write32(superblock, 20, 0);
+    Ext2::Writer::write32(superblock, 24, 2);
+    Ext2::Writer::write32(superblock, 32, 64);
+    Ext2::Writer::write32(superblock, 40, 32);
+    Ext2::Writer::write16(superblock, 56, 0xEF53);
+    Ext2::Writer::write16(superblock, 58, 1);
+    Ext2::Writer::write32(superblock, 76, 1);
+    Ext2::Writer::write32(superblock, 84, 11);
+    Ext2::Writer::write16(superblock, 88, 128);
+    Ext2::Writer::write32(superblock, 96, 2);
+    Ext2::Writer::write32(superblock, 100, 1);
+    putBlock(disk, 0, frame);
+
+    Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+
+    let mut group: u64 = 0;
+
+    while (group < 4) {
+      let descriptor: *mut u8 = bytes + group * 32;
+      let base: u64 = group == 0 ? 2 : group * 64;
+
+      Ext2::Writer::write32(descriptor, 0, base);
+      Ext2::Writer::write32(descriptor, 4, base + 1);
+      Ext2::Writer::write32(descriptor, 8, base + 2);
+      Ext2::Writer::write16(descriptor, 12, group == 0 ? 59 : group == 3 ? 55 : 61);
+      Ext2::Writer::write16(descriptor, 14, 32);
+      Ext2::Writer::write16(descriptor, 16, 0);
+      group += 1;
+    }
+
+    putBlock(disk, 1, frame);
+
+    group = 0;
+
+    while (group < 4) {
+      let base: u64 = group == 0 ? 2 : group * 64;
+      let used: u64 = group == 0 ? 5 : 3;
+      let mut bit: u64 = 0;
+
+      // The block bitmap: the metadata blocks. The 6 bits of the last group
+      // past block 249 stay clear, which mke2fs would not leave: the
+      // allocator must not trust them.
+      Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+
+      while (used > bit) {
+        Ext2::Writer::setBit(bytes, bit);
+        bit += 1;
+      }
+
+      putBlock(disk, base, frame);
+
+      // The inode bitmap: no bit set, not even for the reserved inodes 1 to
+      // 10, which mke2fs would set: the allocator must not trust it.
+      Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+      putBlock(disk, base + 1, frame);
+
+      // The inode table: no inode in use.
+      Lib::Mem::fill(bytes, 0, Ext2::Reader::BLOCK_SIZE);
+      putBlock(disk, base + 2, frame);
+
+      group += 1;
+    }
+  }
+
+  /// Writes `frame` to block `block` of `disk` directly.
+  function putBlock(disk: u64, block: u64, frame: u64): void {
+    if (Virtio::Block::write(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("writer self-test: a write to the scratch disk failed");
+    }
+  }
+
+  /// Forgets every number `see` recorded.
+  function clearSeen(): void {
+    let mut index: u64 = 0;
+
+    while (index < 256) {
+      WriterTestState::seen[index] = 0;
+      index += 1;
+    }
+  }
+
+  /// Records `value` (a block or inode number below 256) and panics when
+  /// it was already recorded.
+  function see(value: u64): void {
+    if (WriterTestState::seen[value] != 0) {
+      @panic("writer self-test: a block or inode number was returned twice");
+    }
+
+    WriterTestState::seen[value] = 1;
+  }
+
+  /// Every group's free counts equal the clear bits of its bitmaps, the
+  /// superblock's equal their sums, and with `padding` the bits past the last
+  /// block of the last group are set.
+  function checkCounts(fs: *Ext2::FileSystem, padding: boolean): void {
+    let mut group: u64 = 0;
+    let mut blocks: u64 = 0;
+    let mut inodes: u64 = 0;
+
+    while (group < (*fs).groupCount) {
+      let mut limit: u64 = (*fs).blocksCount - group * (*fs).blocksPerGroup;
+
+      if (limit > (*fs).blocksPerGroup) {
+        limit = (*fs).blocksPerGroup;
+      }
+
+      let clearBlocks: u64 = countClear(fs, group, GD_BLOCK_BITMAP, 0, limit);
+      let clearInodes: u64 = countClear(fs, group, GD_INODE_BITMAP, 0, (*fs).inodesPerGroup);
+
+      if (descriptor16(fs, group, GD_FREE_BLOCKS) != clearBlocks) {
+        @panic("writer self-test: a group's free block count differs from its bitmap");
+      }
+
+      if (descriptor16(fs, group, GD_FREE_INODES) != clearInodes) {
+        @panic("writer self-test: a group's free inode count differs from its bitmap");
+      }
+
+      if (padding && countClear(fs, group, GD_BLOCK_BITMAP, limit, (*fs).blocksPerGroup) != 0) {
+        @panic("writer self-test: a padding bit past the last block is clear");
+      }
+
+      blocks += clearBlocks;
+      inodes += clearInodes;
+      group += 1;
+    }
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != blocks) {
+      @panic("writer self-test: the superblock's free block count differs from the bitmaps");
+    }
+
+    if (superblockField(fs, SB_FREE_INODES) != inodes) {
+      @panic("writer self-test: the superblock's free inode count differs from the bitmaps");
+    }
+  }
+
+  /// The clear bits in `[start, limit)` of the bitmap the descriptor field
+  /// `offset` of `group` names.
+  function countClear(fs: *Ext2::FileSystem, group: u64, offset: u64, start: u64, limit: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, descriptor32(fs, group, offset), &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: a bitmap did not read");
+    }
+
+    let bytes: *u8 = Dev::Blocks::data(entry) as *u8;
+    let mut bit: u64 = start;
+    let mut clear: u64 = 0;
+
+    while (bit < limit) {
+      if ((((*(bytes + bit / 8) as u64) >> (bit % 8)) & 1) == 0) {
+        clear += 1;
+      }
+
+      bit += 1;
+    }
+
+    Dev::Blocks::release(entry);
+
+    return clear;
+  }
+
+  /// True when bit `bit` (a block number for the block bitmap, number - 1
+  /// for the inode bitmap) of group 0's bitmap `offset`, or of the group it
+  /// falls in, is set.
+  function isUsed(fs: *Ext2::FileSystem, offset: u64, bit: u64): boolean {
+    let perGroup: u64 = offset == GD_BLOCK_BITMAP ? (*fs).blocksPerGroup : (*fs).inodesPerGroup;
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, descriptor32(fs, bit / perGroup, offset), &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: a bitmap did not read");
+    }
+
+    let local: u64 = bit % perGroup;
+    let used: boolean = (((*(Dev::Blocks::data(entry) as *u8 + local / 8) as u64) >> (local % 8)) & 1) != 0;
+
+    Dev::Blocks::release(entry);
+
+    return used;
+  }
+
+  /// The 32-bit superblock field at `offset`, through the cache.
+  function superblockField(fs: *Ext2::FileSystem, offset: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: the superblock did not read");
+    }
+
+    let value: u64 = Ext2::Reader::read32(Dev::Blocks::data(entry) as *u8, Ext2::Reader::SUPERBLOCK_OFFSET + offset);
+
+    Dev::Blocks::release(entry);
+
+    return value;
+  }
+
+  /// A 16-bit field of the descriptor of `group`.
+  function descriptor16(fs: *Ext2::FileSystem, group: u64, offset: u64): u64 {
+    return descriptorField(fs, group, offset, 2);
+  }
+
+  /// A 32-bit field of the descriptor of `group`.
+  function descriptor32(fs: *Ext2::FileSystem, group: u64, offset: u64): u64 {
+    return descriptorField(fs, group, offset, 4);
+  }
+
+  function descriptorField(fs: *Ext2::FileSystem, group: u64, offset: u64, width: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, (*fs).groupTableBlock, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("writer self-test: the group descriptors did not read");
+    }
+
+    let at: *u8 = (Dev::Blocks::data(entry) as *u8) + group * 32;
+    let value: u64 = width == 2 ? Ext2::Reader::read16(at, offset) : Ext2::Reader::read32(at, offset);
+
+    Dev::Blocks::release(entry);
+
+    return value;
+  }
+
+  /// The `width` bytes (2 or 4) at `offset` of the slot of inode `number`.
+  function peekSlot(fs: *Ext2::FileSystem, number: u64, offset: u64, width: u64): u64 {
+    let mut entry: u64 = 0;
+    let at: *mut u8 = slotOf(fs, number, &mut entry as *mut u64);
+    let value: u64 = width == 2 ? Ext2::Reader::read16(at as *u8, offset) : Ext2::Reader::read32(at as *u8, offset);
+
+    Dev::Blocks::release(entry);
+
+    return value;
+  }
+
+  /// Stores a 16-bit value at `offset` of the slot of inode `number`.
+  function pokeSlot16(fs: *Ext2::FileSystem, number: u64, offset: u64, value: u64): void {
+    let mut entry: u64 = 0;
+    let at: *mut u8 = slotOf(fs, number, &mut entry as *mut u64);
+
+    Ext2::Writer::write16(at, offset, value);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+  }
+
+  /// Stores a 32-bit value at `offset` of the slot of inode `number`.
+  function pokeSlot32(fs: *Ext2::FileSystem, number: u64, offset: u64, value: u64): void {
+    let mut entry: u64 = 0;
+    let at: *mut u8 = slotOf(fs, number, &mut entry as *mut u64);
+
+    Ext2::Writer::write32(at, offset, value);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+  }
+
+  /// The slot of inode `number` in a referenced cache entry, put in `*entry`.
+  function slotOf(fs: *Ext2::FileSystem, number: u64, entry: *mut u64): *mut u8 {
+    let mut block: u64 = 0;
+    let mut offset: u64 = 0;
+
+    if (Ext2::Writer::locate(fs, number, &mut block as *mut u64, &mut offset as *mut u64) != Ext2::Writer::OK
+      || Dev::Blocks::get((*fs).disk, block, entry) != Dev::Blocks::OK) {
+      @panic("writer self-test: an inode slot did not read");
+    }
+
+    return Dev::Blocks::data(*entry) + offset;
+  }
+
+  /// `s_state` bit 0 as the disk holds it (a direct read of sector 2).
+  function rawState(disk: u64, frame: u64): u64 {
+    return rawSuperblock(disk, frame, 58, 2) & 1;
+  }
+
+  /// `s_mnt_count` as the disk holds it.
+  function rawMountCount(disk: u64, frame: u64): u64 {
+    return rawSuperblock(disk, frame, 52, 2);
+  }
+
+  /// The `width` bytes at `offset` of the superblock, read from sector 2
+  /// without the cache.
+  function rawSuperblock(disk: u64, frame: u64, offset: u64, width: u64): u64 {
+    if (Virtio::Block::read(disk, 2, 1, frame) != Virtio::Block::OK) {
+      @panic("writer self-test: the superblock sector did not read");
+    }
+
+    let at: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+
+    return width == 2 ? Ext2::Reader::read16(at, offset) : Ext2::Reader::read32(at, offset);
+  }
+
+  /// The disk whose serial is `serial`, or `Virtio::Block::count()`.
+  function findDisk(serial: str): u64 {
+    let mut disk: u64 = 0;
+
+    while (disk < Virtio::Block::count()) {
+      if (Virtio::Block::serialIs(disk, serial)) {
+        return disk;
+      }
+
+      disk += 1;
+    }
+
+    return disk;
+  }
+}

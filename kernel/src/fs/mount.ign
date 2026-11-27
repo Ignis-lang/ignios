@@ -7,7 +7,8 @@
 //!
 //! `mountData` runs once at boot, after the ext2 self-test. It looks for the
 //! virtio-blk disk whose serial is `data`, mounts its ext2 file system
-//! (`Ext2::Reader::mount`, always read-only) and makes `/disk` its root
+//! (`Ext2::Reader::mount`; the VFS still refuses every change, it does not
+//! use `Ext2::Writer` yet) and makes `/disk` its root
 //! (`Fs::Vfs::mountExt2`): the directory is created in the initramfs tree,
 //! or an empty one the initramfs already has is used. The initramfs tree
 //! stays the root, so `/bin` works with or without a disk.

@@ -1,0 +1,1210 @@
+//!
+//! # Writer
+//!
+//! The on-disk changes of a read-write ext2 mount: superblock state, the
+//! block and inode allocators, inode writes, the block map of a file and
+//! truncation.
+//!
+//! ## Locking
+//!
+//! The writer takes no locks of its own. Every function runs with the VFS
+//! lock (`Lib::MutexRank::VFS`, 30) held by the caller, which is what
+//! serialises writers; the block cache's own mutex is taken inside each
+//! `Dev::Blocks` call. Two writers at once would interleave their reads and
+//! writes of the same bitmap block.
+//!
+//! ## Read-Write Mount
+//!
+//! `Ext2::Reader::mount` leaves `readOnly` false when `readOnlyReason` is
+//! `REASON_NONE`; `has_journal` or an unknown read-only-compatible feature
+//! keeps the mount read-only. Every function here that changes the disk but
+//! `begin`'s checks trusts the caller to have mounted read-write; `begin`
+//! refuses a read-only mount with `READ_ONLY`.
+//!
+//! `begin` writes the superblock state "not valid" to the disk at once,
+//! counts the mount (`s_mnt_count`, `s_mtime`) and so is the first write of
+//! a mount. `sync` writes every dirty block (`Dev::Blocks::sync`) and leaves
+//! the state not valid: that is what `sync`, `fsync` and `fdatasync` do.
+//! `syncAndMarkValid` is the sync of a shutdown or reboot: everything else
+//! first, then the state "valid", then the superblock again. Call it last:
+//! the writer does not mark the state not valid again after a change.
+//! `e2fsck -fn` returns 0 for a consistent image in either state.
+//!
+//! ## Counts
+//!
+//! The free block and free inode counts are kept in the superblock
+//! (`s_free_blocks_count`, `s_free_inodes_count`) and in the group
+//! descriptor (`bg_free_blocks_count`, `bg_free_inodes_count`,
+//! `bg_used_dirs_count`), in the same call that flips the bitmap bit. A
+//! count that would go below 0 or past 65535 is `CORRUPT` and changes
+//! nothing. The backup superblocks and descriptor copies are not updated.
+//!
+//! ## Allocators
+//!
+//! ```text
+//!   allocateBlock(fs, goal, &block)   first clear bit of the goal's group, then the
+//!                                     next groups (wrapping); NO_SPACE when none
+//!   freeBlock(fs, block)              clears the bit, drops the block from the cache
+//!   allocateInode(fs, near, directory, &number)
+//!                                     first clear bit from `s_first_ino`, starting at
+//!                                     the group of inode `near`; directories count in
+//!                                     `bg_used_dirs_count`
+//!   freeInode(fs, number, directory)
+//! ```
+//!
+//! The bits past the last block of the last group are never allocated. A
+//! block is bit `block % blocksPerGroup` of group `block / blocksPerGroup`
+//! (`s_first_data_block` is 0), an inode is bit `(number - 1) % inodesPerGroup`
+//! of group `(number - 1) / inodesPerGroup`. Freeing a block or inode whose
+//! bit is clear is `CORRUPT`, as is freeing the superblock or the group
+//! descriptor block or an inode below `s_first_ino`. `freeBlock` discards
+//! the block's cache entry, so a freed indirect or directory block is never
+//! written back over file data that reuses it.
+//!
+//! ## Inodes
+//!
+//! `writeInode` updates `i_mode`, `i_size` (and `i_dir_acl`, the high half,
+//! of a regular file), the times, `i_links_count`, `i_blocks`, `i_flags` and
+//! `i_block[15]` in the 128-byte slot and keeps every other byte (owner,
+//! generation, ACL fields). With `fresh` it zeroes the slot first: a new
+//! inode has no stale owner or blocks. `newInode` fills a record for a new
+//! inode (mode, one link, size 0, no blocks, times `now`, uid and gid 0 on
+//! disk). `destroyInode` truncates to 0, sets the link count to 0 and
+//! `i_dtime` (`now`, but never below `s_inodes_count`: a smaller value reads as
+//! an orphan list link to e2fsck, so a kernel with no clock gets the count)
+//! and frees the bit.
+//!
+//! ## Block Map
+//!
+//! `mapBlock` puts the disk block of a file block in `*block`, allocating it
+//! when it is a hole, with the single or double indirect block and the
+//! middle indirect block it needs. New indirect blocks are zeroed. The
+//! inode record is updated (`i_block`, `i_blocks`) and written when
+//! something was allocated; a failure frees what the call allocated, so
+//! `NO_SPACE` changes nothing. A newly allocated data block holds whatever
+//! the disk held: the caller writes the whole block (file data goes straight
+//! to the disk, not through `Dev::Blocks`).
+//!
+//! `truncate` sets the size. Lowering it frees the data blocks past the new
+//! end, the indirect blocks that become empty, zeroes the bytes of the new
+//! last block past the size on the disk (so a later growth reads zeros there;
+//! a caller that caches that block must zero its copy too) and keeps
+//! `i_blocks` equal to 512 sectors per allocated block. Raising it leaves
+//! holes. The inode is written, also after a failure, so the record and the
+//! disk agree on the blocks freed so far.
+//!
+//! `i_blocks` counts 512-byte sectors of data and indirect blocks: 8 per
+//! 4 KiB block.
+//!
+//! ## Order
+//!
+//! In memory a change follows the proposal's order: on create the data
+//! block, then the bitmap, then the inode; on unlink the reverse. The disk
+//! sees a sync's blocks in ascending block order (`Dev::Blocks::sync`),
+//! so the order matters only for what the cache has not written yet: a
+//! crash in the middle of a sync is not covered without a journal.
+//!
+//! ## Results
+//!
+//! `OK`, `IO`, `CORRUPT`, `BAD_INODE` and `TOO_LARGE` are the
+//! `Ext2::Reader` codes with their values; the writer adds `NO_SPACE` (no
+//! free block or inode), `READ_ONLY` and `NO_MEMORY` (no frame for the
+//! tail of a truncated block).
+
+import Boot from "@boot";
+import Dev from "@dev";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+namespace Ext2::Writer {
+  /// Results shared with `Ext2::Reader`.
+  const OK: u64 = Ext2::Reader::OK;
+  const IO: u64 = Ext2::Reader::IO;
+  const CORRUPT: u64 = Ext2::Reader::CORRUPT;
+  const BAD_INODE: u64 = Ext2::Reader::BAD_INODE;
+  const TOO_LARGE: u64 = Ext2::Reader::TOO_LARGE;
+
+  /// No free block or inode.
+  const NO_SPACE: u64 = 10;
+
+  /// `begin` of a mount that must not be written.
+  const READ_ONLY: u64 = 11;
+
+  /// No frame for the tail of a truncated block.
+  const NO_MEMORY: u64 = 12;
+
+  /// Superblock fields, offsets from the start of the superblock.
+  const SB_FREE_BLOCKS: u64 = 12;
+  const SB_FREE_INODES: u64 = 16;
+  const SB_MOUNT_TIME: u64 = 44;
+  const SB_WRITE_TIME: u64 = 48;
+  const SB_MOUNT_COUNT: u64 = 52;
+  const SB_STATE: u64 = 58;
+
+  /// `s_state` bit 0: the file system was unmounted cleanly.
+  const STATE_VALID: u64 = 1;
+
+  /// Group descriptor fields, offsets from the start of the descriptor.
+  const GD_BLOCK_BITMAP: u64 = 0;
+  const GD_INODE_BITMAP: u64 = 4;
+  const GD_FREE_BLOCKS: u64 = 12;
+  const GD_FREE_INODES: u64 = 14;
+  const GD_USED_DIRECTORIES: u64 = 16;
+
+  /// `adjust` has no superblock field to change.
+  const NO_FIELD: u64 = 0xFFFF;
+
+  /// `adjusted` found the new value out of range.
+  const INVALID: u64 = 0xFFFFFFFFFFFFFFFF;
+
+  /// 512-byte sectors in a block: `i_blocks` of one block.
+  const SECTORS_PER_BLOCK: u64 = 8;
+
+  /// Marks the mount in use: writes the state "not valid" and counts the
+  /// mount, then writes the superblock to the disk before anything else
+  /// changes. `now` is the mount time (0 without a clock). `READ_ONLY` for
+  /// a read-only mount, `IO`.
+  function begin(fs: *Ext2::FileSystem, now: u64): u64 {
+    if ((*fs).readOnly) {
+      return READ_ONLY;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, 0, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let superblock: *mut u8 = Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET;
+    let state: u64 = read16(superblock, SB_STATE);
+    let count: u64 = read16(superblock, SB_MOUNT_COUNT);
+
+    write16(superblock, SB_STATE, state & ~STATE_VALID);
+
+    if (count < 0xFFFF) {
+      write16(superblock, SB_MOUNT_COUNT, count + 1);
+    }
+
+    write32(superblock, SB_MOUNT_TIME, now);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return sync(fs);
+  }
+
+  /// Writes every dirty block of the disk in ascending order and flushes.
+  /// The superblock state stays as it is. `IO` when a write fails.
+  function sync(fs: *Ext2::FileSystem): u64 {
+    if (Dev::Blocks::sync((*fs).disk) != Dev::Blocks::OK) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// The sync of a shutdown: `sync`, then the state "valid" with write time
+  /// `now`, then `sync` again, so the superblock is the last block written.
+  function syncAndMarkValid(fs: *Ext2::FileSystem, now: u64): u64 {
+    let first: u64 = sync(fs);
+
+    if (first != OK) {
+      return first;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, 0, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let superblock: *mut u8 = Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    write16(superblock, SB_STATE, read16(superblock, SB_STATE) | STATE_VALID);
+    write32(superblock, SB_WRITE_TIME, now);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return sync(fs);
+  }
+
+  /// Puts a free block in `*block`, marked used in the bitmap and counted,
+  /// searching the group of `goal` first. `NO_SPACE` when no group has one.
+  function allocateBlock(fs: *Ext2::FileSystem, goal: u64, block: *mut u64): u64 {
+    let groups: u64 = (*fs).groupCount;
+    let mut first: u64 = goal / (*fs).blocksPerGroup;
+
+    if (first >= groups) {
+      first = 0;
+    }
+
+    let mut tried: u64 = 0;
+
+    while (tried < groups) {
+      let result: u64 = allocateBlockIn(fs, (first + tried) % groups, block);
+
+      if (result != NO_SPACE) {
+        return result;
+      }
+
+      tried += 1;
+    }
+
+    return NO_SPACE;
+  }
+
+  /// Frees `block`: clears its bit, counts it and drops it from the cache.
+  /// `CORRUPT` for a block that is out of range, is the superblock or the
+  /// group descriptor table, or is already free.
+  function freeBlock(fs: *Ext2::FileSystem, block: u64): u64 {
+    if (block <= (*fs).groupTableBlock || block >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    let group: u64 = block / (*fs).blocksPerGroup;
+    let bit: u64 = block % (*fs).blocksPerGroup;
+    let mut bitmapBlock: u64 = 0;
+    let found: u64 = bitmapOf(fs, group, GD_BLOCK_BITMAP, &mut bitmapBlock as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, bitmapBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut result: u64 = OK;
+
+    if (!bitIsSet(bytes as *u8, bit)) {
+      result = CORRUPT;
+    } else {
+      result = adjust(fs, group, GD_FREE_BLOCKS, SB_FREE_BLOCKS, 1, true);
+    }
+
+    if (result == OK) {
+      clearBit(bytes, bit);
+      Dev::Blocks::markDirty(entry);
+    }
+
+    Dev::Blocks::release(entry);
+
+    if (result == OK) {
+      Dev::Blocks::discard((*fs).disk, block);
+    }
+
+    return result;
+  }
+
+  /// Puts a free inode number in `*number`, marked used and counted, from
+  /// `s_first_ino` up, searching the group of inode `near` first (0: group
+  /// 0). A directory also counts in `bg_used_dirs_count`. `NO_SPACE` when
+  /// every inode is used. The inode itself is not written: `newInode` and
+  /// `writeInode` do.
+  function allocateInode(fs: *Ext2::FileSystem, near: u64, directory: boolean, number: *mut u64): u64 {
+    let groups: u64 = (*fs).groupCount;
+    let mut first: u64 = 0;
+
+    if (near != 0 && near <= (*fs).inodesCount) {
+      first = (near - 1) / (*fs).inodesPerGroup;
+    }
+
+    let mut tried: u64 = 0;
+
+    while (tried < groups) {
+      let result: u64 = allocateInodeIn(fs, (first + tried) % groups, directory, number);
+
+      if (result != NO_SPACE) {
+        return result;
+      }
+
+      tried += 1;
+    }
+
+    return NO_SPACE;
+  }
+
+  /// Frees inode `number`: clears its bit and counts it (and the directory
+  /// count of its group when `directory`). `BAD_INODE` below `s_first_ino`
+  /// or past the count, `CORRUPT` when it is already free.
+  function freeInode(fs: *Ext2::FileSystem, number: u64, directory: boolean): u64 {
+    if ((*fs).firstInode > number || number > (*fs).inodesCount) {
+      return BAD_INODE;
+    }
+
+    let group: u64 = (number - 1) / (*fs).inodesPerGroup;
+    let bit: u64 = (number - 1) % (*fs).inodesPerGroup;
+    let mut bitmapBlock: u64 = 0;
+    let found: u64 = bitmapOf(fs, group, GD_INODE_BITMAP, &mut bitmapBlock as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, bitmapBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut result: u64 = OK;
+
+    if (!bitIsSet(bytes as *u8, bit)) {
+      result = CORRUPT;
+    } else if (directory) {
+      result = adjust(fs, group, GD_USED_DIRECTORIES, NO_FIELD, 1, false);
+    }
+
+    if (result == OK) {
+      result = adjust(fs, group, GD_FREE_INODES, SB_FREE_INODES, 1, true);
+
+      if (result != OK && directory) {
+        adjust(fs, group, GD_USED_DIRECTORIES, NO_FIELD, 1, true);
+      }
+    }
+
+    if (result == OK) {
+      clearBit(bytes, bit);
+      Dev::Blocks::markDirty(entry);
+    }
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Fills `*inode` for a new inode `number` of type and permissions `mode`:
+  /// one link, size 0, no blocks, all three times `now`.
+  function newInode(inode: *mut Ext2::Inode, number: u64, mode: u64, now: u64): void {
+    (*inode).number = number;
+    (*inode).mode = mode;
+    (*inode).size = 0;
+    (*inode).linksCount = 1;
+    (*inode).flags = 0;
+    (*inode).sectors = 0;
+    (*inode).accessTime = now;
+    (*inode).changeTime = now;
+    (*inode).modifyTime = now;
+    (*inode).deleteTime = 0;
+
+    let mut slot: u64 = 0;
+
+    while (slot < 15) {
+      (*inode).blocks[slot] = 0;
+      slot += 1;
+    }
+  }
+
+  /// Writes the fields of `*inode` into its slot of the inode table and
+  /// keeps the other bytes; with `fresh` the slot is zeroed first. `BAD_INODE`
+  /// for an inode number out of range, `TOO_LARGE` for a size past the block
+  /// map or a size past 32 bits on an inode that is not a regular file.
+  function writeInode(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fresh: boolean): u64 {
+    let size: u64 = (*inode).size;
+    let isFile: boolean = Ext2::Reader::isFile(inode);
+
+    if (size > Ext2::Reader::MAX_FILE_SIZE || (!isFile && size > 0xFFFFFFFF)) {
+      return TOO_LARGE;
+    }
+
+    let mut block: u64 = 0;
+    let mut offset: u64 = 0;
+    let located: u64 = locate(fs, (*inode).number, &mut block as *mut u64, &mut offset as *mut u64);
+
+    if (located != OK) {
+      return located;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry) + offset;
+
+    if (fresh) {
+      Lib::Mem::fill(bytes, 0, Ext2::Reader::INODE_SIZE);
+    }
+
+    write16(bytes, 0, (*inode).mode);
+    write32(bytes, 4, size & 0xFFFFFFFF);
+    write32(bytes, 8, (*inode).accessTime);
+    write32(bytes, 12, (*inode).changeTime);
+    write32(bytes, 16, (*inode).modifyTime);
+    write32(bytes, 20, (*inode).deleteTime);
+    write16(bytes, 26, (*inode).linksCount);
+    write32(bytes, 28, (*inode).sectors);
+    write32(bytes, 32, (*inode).flags);
+
+    let mut slot: u64 = 0;
+
+    while (slot < 15) {
+      write32(bytes, 40 + slot * 4, (*inode).blocks[slot] as u64);
+      slot += 1;
+    }
+
+    if (isFile) {
+      write32(bytes, 108, size >> 32);
+    }
+
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return OK;
+  }
+
+  /// Ends inode `*inode`: truncates it to 0, sets its link count to 0 and
+  /// `i_dtime` to `now`, or to `s_inodes_count` when `now` is below it (no
+  /// clock): e2fsck reads a smaller `i_dtime` as the next link of the orphan
+  /// list. Writes the inode and frees its bit (`directory` for a
+  /// directory). A failure leaves the inode allocated.
+  function destroyInode(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64): u64 {
+    let truncated: u64 = truncate(fs, inode, 0);
+
+    if (truncated != OK) {
+      return truncated;
+    }
+
+    (*inode).linksCount = 0;
+    (*inode).deleteTime = (*fs).inodesCount > now ? (*fs).inodesCount : now;
+
+    let written: u64 = writeInode(fs, inode as *Ext2::Inode, false);
+
+    if (written != OK) {
+      return written;
+    }
+
+    return freeInode(fs, (*inode).number, directory);
+  }
+
+  /// Puts the disk block of file block `fileBlock` of `*inode` in `*block`,
+  /// allocating it (and the indirect blocks it needs) when it is a hole.
+  /// Changes `*inode` and writes it when it allocated anything; on failure
+  /// nothing stays allocated. `TOO_LARGE` past the double indirect range,
+  /// `NO_SPACE`, `CORRUPT`, `IO`.
+  function mapBlock(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, block: *mut u64): u64 {
+    if (fileBlock >= Ext2::Reader::TRIPLE_START) {
+      return TOO_LARGE;
+    }
+
+    let group: u64 = (((*inode).number - 1) / (*fs).inodesPerGroup) % (*fs).groupCount;
+    let goal: u64 = group * (*fs).blocksPerGroup;
+    let mut found: u64 = 0;
+    let mut result: u64 = OK;
+    let mut added: u64 = 0;
+
+    if (fileBlock < Ext2::Reader::DIRECT_BLOCKS) {
+      found = (*inode).blocks[fileBlock] as u64;
+
+      if (found == 0) {
+        result = allocateBlock(fs, goal, &mut found as *mut u64);
+
+        if (result == OK) {
+          (*inode).blocks[fileBlock] = found as u32;
+          added = 1;
+        }
+      }
+    } else if (fileBlock < Ext2::Reader::DOUBLE_START) {
+      result = mapSingle(fs, inode, goal, fileBlock - Ext2::Reader::SINGLE_START, &mut found as *mut u64,
+        &mut added as *mut u64);
+    } else {
+      result = mapDouble(fs, inode, goal, fileBlock - Ext2::Reader::DOUBLE_START, &mut found as *mut u64,
+        &mut added as *mut u64);
+    }
+
+    if (result != OK) {
+      return result;
+    }
+
+    if (added != 0) {
+      (*inode).sectors += added * SECTORS_PER_BLOCK;
+
+      let written: u64 = writeInode(fs, inode as *Ext2::Inode, false);
+
+      if (written != OK) {
+        return written;
+      }
+    }
+
+    *block = found;
+    return OK;
+  }
+
+  /// Sets the size of `*inode` to `size` and writes it. Frees every block
+  /// past the new end (also blocks a larger size would have covered, as when
+  /// a size of 0 meets a block map left over) and the indirect blocks that
+  /// become empty, and when it lowers the size zeroes the bytes of the new
+  /// last block past `size` on the disk. Raising it adds holes. `TOO_LARGE`
+  /// past the block map.
+  /// The inode is written also after a failure, with the blocks freed so
+  /// far.
+  function truncate(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): u64 {
+    if (size > Ext2::Reader::MAX_FILE_SIZE) {
+      return TOO_LARGE;
+    }
+
+    let keep: u64 = (size + Ext2::Reader::BLOCK_SIZE - 1) / Ext2::Reader::BLOCK_SIZE;
+    let mut freed: u64 = 0;
+    let mut result: u64 = freeFrom(fs, inode, keep, &mut freed as *mut u64);
+    let released: u64 = freed * SECTORS_PER_BLOCK;
+
+    (*inode).sectors = (*inode).sectors > released ? (*inode).sectors - released : 0;
+
+    if (result == OK && (*inode).size > size && size % Ext2::Reader::BLOCK_SIZE != 0) {
+      result = zeroTail(fs, inode as *Ext2::Inode, size);
+    }
+
+    if (result == OK) {
+      (*inode).size = size;
+    }
+
+    let written: u64 = writeInode(fs, inode as *Ext2::Inode, false);
+
+    return result != OK ? result : written;
+  }
+
+  /// Frees every data block of file blocks `keep` and up, and the indirect
+  /// blocks that no longer hold a kept block, adding to `*freed` one per
+  /// block freed. Updates `i_block` of `*inode`, not `i_blocks`.
+  function freeFrom(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, keep: u64, freed: *mut u64): u64 {
+    let mut index: u64 = keep;
+    let mut result: u64 = OK;
+
+    while (index < Ext2::Reader::DIRECT_BLOCKS && result == OK) {
+      let target: u64 = (*inode).blocks[index] as u64;
+
+      if (target != 0) {
+        (*inode).blocks[index] = 0;
+        result = freeBlock(fs, target);
+
+        if (result == OK) {
+          *freed += 1;
+        }
+      }
+
+      index += 1;
+    }
+
+    let single: u64 = (*inode).blocks[12] as u64;
+
+    if (result == OK && single != 0) {
+      let start: u64 = keep > Ext2::Reader::SINGLE_START ? keep - Ext2::Reader::SINGLE_START : 0;
+
+      result = freeEntries(fs, single, start, freed);
+
+      if (result == OK && start == 0) {
+        (*inode).blocks[12] = 0;
+        result = freeBlock(fs, single);
+
+        if (result == OK) {
+          *freed += 1;
+        }
+      }
+    }
+
+    let top: u64 = (*inode).blocks[13] as u64;
+
+    if (result == OK && top != 0) {
+      result = freeDouble(fs, inode, top, keep, freed);
+    }
+
+    return result;
+  }
+
+  /// The double indirect part of `freeFrom`: `top` is the top block.
+  function freeDouble(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, top: u64, keep: u64, freed: *mut u64): u64 {
+    let first: u64 = keep > Ext2::Reader::DOUBLE_START ? keep - Ext2::Reader::DOUBLE_START : 0;
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, top, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut middle: u64 = first / Ext2::Reader::POINTERS;
+    let mut result: u64 = OK;
+
+    while (middle < Ext2::Reader::POINTERS && result == OK) {
+      let target: u64 = read32(bytes, middle * 4);
+
+      if (target != 0) {
+        let start: u64 = middle == first / Ext2::Reader::POINTERS ? first % Ext2::Reader::POINTERS : 0;
+
+        result = freeEntries(fs, target, start, freed);
+
+        if (result == OK && start == 0) {
+          write32(bytes, middle * 4, 0);
+          Dev::Blocks::markDirty(entry);
+          result = freeBlock(fs, target);
+
+          if (result == OK) {
+            *freed += 1;
+          }
+        }
+      }
+
+      middle += 1;
+    }
+
+    Dev::Blocks::release(entry);
+
+    if (result == OK && first == 0) {
+      (*inode).blocks[13] = 0;
+      result = freeBlock(fs, top);
+
+      if (result == OK) {
+        *freed += 1;
+      }
+    }
+
+    return result;
+  }
+
+  /// Frees the blocks that entries `from` and up of pointer block
+  /// `pointerBlock` name, clearing the entries, and adds one to `*freed`
+  /// per block freed. The pointer block itself stays.
+  function freeEntries(fs: *Ext2::FileSystem, pointerBlock: u64, start: u64, freed: *mut u64): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, pointerBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut index: u64 = start;
+    let mut result: u64 = OK;
+
+    while (index < Ext2::Reader::POINTERS && result == OK) {
+      let target: u64 = read32(bytes, index * 4);
+
+      if (target != 0) {
+        write32(bytes, index * 4, 0);
+        Dev::Blocks::markDirty(entry);
+        result = freeBlock(fs, target);
+
+        if (result == OK) {
+          *freed += 1;
+        }
+      }
+
+      index += 1;
+    }
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Zeroes the bytes of the last block of a file of `size` bytes (not a
+  /// multiple of 4096) from `size` to the end of the block, on the disk. A
+  /// hole has nothing to zero.
+  function zeroTail(fs: *Ext2::FileSystem, inode: *Ext2::Inode, size: u64): u64 {
+    let mut block: u64 = 0;
+    let mapped: u64 = Ext2::Reader::blockOf(fs, inode, size / Ext2::Reader::BLOCK_SIZE, &mut block as *mut u64);
+
+    if (mapped != OK) {
+      return mapped;
+    }
+
+    if (block == 0) {
+      return OK;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      return NO_MEMORY;
+    }
+
+    let sector: u64 = block * Dev::Blocks::SECTORS_PER_BLOCK;
+    let mut result: u64 = OK;
+
+    if (Virtio::Block::read((*fs).disk, sector, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      result = IO;
+    } else {
+      let valid: u64 = size % Ext2::Reader::BLOCK_SIZE;
+
+      Lib::Mem::fill(Boot::Hhdm::toVirtual(frame) + valid, 0, Ext2::Reader::BLOCK_SIZE - valid);
+
+      if (Virtio::Block::write((*fs).disk, sector, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+        result = IO;
+      }
+    }
+
+    Mm::Pmm::freeFrame(frame);
+
+    return result;
+  }
+
+  /// The single indirect part of `mapBlock`: entry `index` of the block
+  /// `i_block[12]` names. Adds to `*added` one per block allocated.
+  function mapSingle(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, goal: u64, index: u64, found: *mut u64,
+    added: *mut u64): u64 {
+    let mut indirect: u64 = (*inode).blocks[12] as u64;
+    let mut created: boolean = false;
+    let mut result: u64 = OK;
+
+    if (indirect == 0) {
+      result = allocateZeroed(fs, goal, &mut indirect as *mut u64);
+      created = true;
+    }
+
+    if (result != OK) {
+      return result;
+    }
+
+    let mut made: boolean = false;
+
+    result = fillSlot(fs, goal, indirect, index, false, found, &mut made as *mut boolean);
+
+    if (result != OK) {
+      if (created) {
+        freeBlock(fs, indirect);
+      }
+
+      return result;
+    }
+
+    if (created) {
+      (*inode).blocks[12] = indirect as u32;
+      *added += 1;
+    }
+
+    if (made) {
+      *added += 1;
+    }
+
+    return OK;
+  }
+
+  /// The double indirect part of `mapBlock`: `relative` is the file block
+  /// minus `DOUBLE_START`.
+  function mapDouble(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, goal: u64, relative: u64, found: *mut u64,
+    added: *mut u64): u64 {
+    let mut top: u64 = (*inode).blocks[13] as u64;
+    let mut createdTop: boolean = false;
+    let mut result: u64 = OK;
+
+    if (top == 0) {
+      result = allocateZeroed(fs, goal, &mut top as *mut u64);
+      createdTop = true;
+    }
+
+    if (result != OK) {
+      return result;
+    }
+
+    let slot: u64 = relative / Ext2::Reader::POINTERS;
+    let mut middle: u64 = 0;
+    let mut madeMiddle: boolean = false;
+
+    result = fillSlot(fs, goal, top, slot, true, &mut middle as *mut u64, &mut madeMiddle as *mut boolean);
+
+    let mut madeData: boolean = false;
+
+    if (result == OK) {
+      result = fillSlot(fs, goal, middle, relative % Ext2::Reader::POINTERS, false, found,
+        &mut madeData as *mut boolean);
+    }
+
+    if (result != OK) {
+      if (madeMiddle) {
+        clearSlot(fs, top, slot);
+        freeBlock(fs, middle);
+      }
+
+      if (createdTop) {
+        freeBlock(fs, top);
+      }
+
+      return result;
+    }
+
+    if (createdTop) {
+      (*inode).blocks[13] = top as u32;
+      *added += 1;
+    }
+
+    if (madeMiddle) {
+      *added += 1;
+    }
+
+    if (madeData) {
+      *added += 1;
+    }
+
+    return OK;
+  }
+
+  /// Puts the block entry `index` of pointer block `pointerBlock` names in
+  /// `*found`; when the entry is 0, allocates a block, stores it there and
+  /// sets `*made`. `zeroed` zeroes a block it allocates (a pointer block).
+  /// `*made` is false when the entry existed.
+  function fillSlot(fs: *Ext2::FileSystem, goal: u64, pointerBlock: u64, index: u64, zeroed: boolean,
+    found: *mut u64, made: *mut boolean): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, pointerBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut target: u64 = read32(bytes, index * 4);
+    let mut result: u64 = OK;
+
+    *made = false;
+
+    if (target >= (*fs).blocksCount) {
+      result = CORRUPT;
+    } else if (target == 0) {
+      if (zeroed) {
+        result = allocateZeroed(fs, goal, &mut target as *mut u64);
+      } else {
+        result = allocateBlock(fs, goal, &mut target as *mut u64);
+      }
+
+      if (result == OK) {
+        write32(bytes, index * 4, target);
+        Dev::Blocks::markDirty(entry);
+        *made = true;
+      }
+    }
+
+    Dev::Blocks::release(entry);
+
+    if (result == OK) {
+      *found = target;
+    }
+
+    return result;
+  }
+
+  /// Clears entry `index` of pointer block `pointerBlock`.
+  function clearSlot(fs: *Ext2::FileSystem, pointerBlock: u64, index: u64): void {
+    let mut entry: u64 = 0;
+
+    if (load(fs, pointerBlock, &mut entry as *mut u64) == OK) {
+      write32(Dev::Blocks::data(entry), index * 4, 0);
+      Dev::Blocks::markDirty(entry);
+      Dev::Blocks::release(entry);
+    }
+  }
+
+  /// `allocateBlock`, then zeroes the block in the cache (a new pointer
+  /// block). A failure frees the block again.
+  function allocateZeroed(fs: *Ext2::FileSystem, goal: u64, block: *mut u64): u64 {
+    let mut allocated: u64 = 0;
+    let result: u64 = allocateBlock(fs, goal, &mut allocated as *mut u64);
+
+    if (result != OK) {
+      return result;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, allocated, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      freeBlock(fs, allocated);
+      return loaded;
+    }
+
+    Lib::Mem::fill(Dev::Blocks::data(entry), 0, Ext2::Reader::BLOCK_SIZE);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    *block = allocated;
+    return OK;
+  }
+
+  /// Allocates a block of `group`, or `NO_SPACE` when it has none.
+  function allocateBlockIn(fs: *Ext2::FileSystem, group: u64, block: *mut u64): u64 {
+    let mut bitmapBlock: u64 = 0;
+    let found: u64 = bitmapOf(fs, group, GD_BLOCK_BITMAP, &mut bitmapBlock as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, bitmapBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut limit: u64 = (*fs).blocksCount - group * (*fs).blocksPerGroup;
+
+    if (limit > (*fs).blocksPerGroup) {
+      limit = (*fs).blocksPerGroup;
+    }
+
+    let bit: u64 = findClear(bytes as *u8, 0, limit);
+    let mut result: u64 = NO_SPACE;
+
+    if (bit < limit) {
+      result = adjust(fs, group, GD_FREE_BLOCKS, SB_FREE_BLOCKS, 1, false);
+
+      if (result == OK) {
+        setBit(bytes, bit);
+        Dev::Blocks::markDirty(entry);
+        *block = group * (*fs).blocksPerGroup + bit;
+      }
+    }
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Allocates an inode of `group`, or `NO_SPACE` when it has none.
+  function allocateInodeIn(fs: *Ext2::FileSystem, group: u64, directory: boolean, number: *mut u64): u64 {
+    let base: u64 = group * (*fs).inodesPerGroup;
+    let start: u64 = (*fs).firstInode - 1 > base ? (*fs).firstInode - 1 - base : 0;
+
+    if (start >= (*fs).inodesPerGroup) {
+      return NO_SPACE;
+    }
+
+    let mut bitmapBlock: u64 = 0;
+    let found: u64 = bitmapOf(fs, group, GD_INODE_BITMAP, &mut bitmapBlock as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, bitmapBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let bit: u64 = findClear(bytes as *u8, start, (*fs).inodesPerGroup);
+    let mut result: u64 = NO_SPACE;
+
+    if ((*fs).inodesPerGroup > bit) {
+      result = OK;
+
+      if (directory) {
+        result = adjust(fs, group, GD_USED_DIRECTORIES, NO_FIELD, 1, true);
+      }
+
+      if (result == OK) {
+        result = adjust(fs, group, GD_FREE_INODES, SB_FREE_INODES, 1, false);
+
+        if (result != OK && directory) {
+          adjust(fs, group, GD_USED_DIRECTORIES, NO_FIELD, 1, false);
+        }
+      }
+
+      if (result == OK) {
+        setBit(bytes, bit);
+        Dev::Blocks::markDirty(entry);
+        *number = base + bit + 1;
+      }
+    }
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Adds (`add`) or subtracts `amount` to the 16-bit group descriptor
+  /// field at `groupOffset` of `group` and to the 32-bit superblock field
+  /// at `superOffset` (`NO_FIELD`: none). `CORRUPT` and no change when a
+  /// value would leave its range.
+  function adjust(fs: *Ext2::FileSystem, group: u64, groupOffset: u64, superOffset: u64, amount: u64,
+    add: boolean): u64 {
+    let mut tableEntry: u64 = 0;
+    let loaded: u64 = load(fs, (*fs).groupTableBlock, &mut tableEntry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let descriptor: *mut u8 = Dev::Blocks::data(tableEntry) + group * Ext2::Reader::GROUP_DESCRIPTOR_SIZE;
+    let groupValue: u64 = adjusted(read16(descriptor, groupOffset), amount, add, 0xFFFF);
+    let mut result: u64 = groupValue == INVALID ? CORRUPT : OK;
+
+    if (result == OK && superOffset != NO_FIELD) {
+      let mut superEntry: u64 = 0;
+
+      result = load(fs, 0, &mut superEntry as *mut u64);
+
+      if (result == OK) {
+        let superblock: *mut u8 = Dev::Blocks::data(superEntry) + Ext2::Reader::SUPERBLOCK_OFFSET;
+        let superValue: u64 = adjusted(read32(superblock, superOffset), amount, add, 0xFFFFFFFF);
+
+        if (superValue == INVALID) {
+          result = CORRUPT;
+        } else {
+          write32(superblock, superOffset, superValue);
+          Dev::Blocks::markDirty(superEntry);
+        }
+
+        Dev::Blocks::release(superEntry);
+      }
+    }
+
+    if (result == OK) {
+      write16(descriptor, groupOffset, groupValue);
+      Dev::Blocks::markDirty(tableEntry);
+    }
+
+    Dev::Blocks::release(tableEntry);
+
+    return result;
+  }
+
+  /// `value` plus or minus `amount`, or `INVALID` when that is below 0 or
+  /// above `limit`.
+  function adjusted(value: u64, amount: u64, add: boolean, limit: u64): u64 {
+    if (add) {
+      return value + amount > limit ? INVALID : value + amount;
+    }
+
+    return value < amount ? INVALID : value - amount;
+  }
+
+  /// Puts the block of the bitmap that the descriptor field at `offset`
+  /// (`GD_BLOCK_BITMAP` or `GD_INODE_BITMAP`) of `group` names in `*block`.
+  /// `CORRUPT` for 0 or a block past the file system.
+  function bitmapOf(fs: *Ext2::FileSystem, group: u64, offset: u64, block: *mut u64): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, (*fs).groupTableBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let found: u64 = read32(Dev::Blocks::data(entry), group * Ext2::Reader::GROUP_DESCRIPTOR_SIZE + offset);
+
+    Dev::Blocks::release(entry);
+
+    if (found == 0 || found >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    *block = found;
+    return OK;
+  }
+
+  /// Puts the block and the byte offset in it of inode `number`'s slot.
+  function locate(fs: *Ext2::FileSystem, number: u64, block: *mut u64, offset: *mut u64): u64 {
+    if (number == 0 || number > (*fs).inodesCount) {
+      return BAD_INODE;
+    }
+
+    let mut table: u64 = 0;
+    let found: u64 = Ext2::Reader::inodeTableOf(fs, (number - 1) / (*fs).inodesPerGroup, &mut table as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let position: u64 = ((number - 1) % (*fs).inodesPerGroup) * (*fs).inodeSize;
+    let target: u64 = table + position / Ext2::Reader::BLOCK_SIZE;
+
+    if (target >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    *block = target;
+    *offset = position % Ext2::Reader::BLOCK_SIZE;
+    return OK;
+  }
+
+  /// A reference to `block` in `*entry`: `CORRUPT` past the file system,
+  /// `IO` when the cache cannot read it.
+  function load(fs: *Ext2::FileSystem, block: u64, entry: *mut u64): u64 {
+    if (block >= (*fs).blocksCount) {
+      return CORRUPT;
+    }
+
+    if (Dev::Blocks::get((*fs).disk, block, entry) != Dev::Blocks::OK) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// The first clear bit of the bitmap at `bytes` in `[start, limit)`, or
+  /// `limit` when there is none.
+  function findClear(bytes: *u8, start: u64, limit: u64): u64 {
+    let mut bit: u64 = start;
+
+    while (bit < limit) {
+      let value: u64 = *(bytes + bit / 8) as u64;
+
+      if (bit % 8 == 0 && value == 0xFF) {
+        bit += 8;
+      } else if (((value >> (bit % 8)) & 1) == 0) {
+        return bit;
+      } else {
+        bit += 1;
+      }
+    }
+
+    return limit;
+  }
+
+  /// True when bit `bit` of the bitmap at `bytes` is set.
+  function bitIsSet(bytes: *u8, bit: u64): boolean {
+    let value: u64 = *(bytes + bit / 8) as u64;
+
+    return ((value >> (bit % 8)) & 1) != 0;
+  }
+
+  /// Sets bit `bit` of the bitmap at `bytes`.
+  function setBit(bytes: *mut u8, bit: u64): void {
+    let value: u64 = *(bytes + bit / 8) as u64;
+    let mask: u64 = 1;
+
+    *(bytes + bit / 8) = (value | (mask << (bit % 8))) as u8;
+  }
+
+  /// Clears bit `bit` of the bitmap at `bytes`.
+  function clearBit(bytes: *mut u8, bit: u64): void {
+    let value: u64 = *(bytes + bit / 8) as u64;
+    let mask: u64 = 1;
+
+    *(bytes + bit / 8) = (value & ~(mask << (bit % 8))) as u8;
+  }
+
+  /// The little-endian 16-bit value at `bytes + offset`.
+  function read16(bytes: *mut u8, offset: u64): u64 {
+    return Ext2::Reader::read16(bytes as *u8, offset);
+  }
+
+  /// The little-endian 32-bit value at `bytes + offset`.
+  function read32(bytes: *mut u8, offset: u64): u64 {
+    return Ext2::Reader::read32(bytes as *u8, offset);
+  }
+
+  /// Stores the low 16 bits of `value` at `bytes + offset`, little endian.
+  function write16(bytes: *mut u8, offset: u64, value: u64): void {
+    *(bytes + offset) = (value & 255) as u8;
+    *(bytes + offset + 1) = ((value >> 8) & 255) as u8;
+  }
+
+  /// Stores the low 32 bits of `value` at `bytes + offset`, little endian.
+  function write32(bytes: *mut u8, offset: u64, value: u64): void {
+    write16(bytes, offset, value & 0xFFFF);
+    write16(bytes, offset + 2, (value >> 16) & 0xFFFF);
+  }
+}

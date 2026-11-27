@@ -19,7 +19,9 @@
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
 # build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
 # that must not change. After a boot with the data disk, the disk gate checks
-# that the image is still a clean ext2 file system, byte for byte unchanged.
+# that the image is a consistent ext2 file system (`e2fsck -fn`); the kernel
+# writes it, so its bytes change. `baddisktest` checks that the disk that is
+# not ext2 is byte for byte unchanged.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
 IGNIS ?= ignis
@@ -112,11 +114,11 @@ OTHER_DISK := -drive if=none,id=other,file=$(OTHER_IMAGE),format=raw \
 # (E2FSPROGS_FAKE_TIME) and the seeded tree's times and modes are fixed, so
 # the image is the same byte for byte on every build. It is attached with
 # serial `data` next to the scratch disk and rewritten before every boot, so
-# no earlier run can leave state in it. No test writes it: `diskgate.sh
-# record` takes its sha256 right before QEMU starts and `diskgate.sh check`
-# runs after every boot that attached it (D3).
+# no earlier run can leave state in it. The kernel mounts it read-write
+# (storage S5): the self-tests write it, so `diskgate.sh check` requires
+# `e2fsck -fn` to return 0 after every boot that attached it, and no longer an
+# unchanged sha256 (S5 decision D9).
 DATA_IMAGE := $(BUILD)/disk.img
-DATA_SUM := $(BUILD)/disk.sha256
 DISKROOT := $(BUILD)/diskroot
 DISKROOT_STAMP := $(BUILD)/diskroot.stamp
 DATA_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a60
@@ -124,9 +126,8 @@ DATA_HASH_SEED := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a61
 DATA_DISK := -drive if=none,id=data,file=$(DATA_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
-# The gate's two halves, empty with DISK=0 (no data disk attached).
-DISK_RECORD := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh record $(DATA_IMAGE) $(DATA_SUM))
-DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMAGE) $(DATA_SUM))
+# The disk gate, a no-op with DISK=0 (no data disk attached).
+DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMAGE))
 
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch $(DATA_DISK)) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
@@ -279,7 +280,6 @@ run: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 # the timeout is the normal end.
 run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	rm -f $(SERIAL_LOG)
-	$(DISK_RECORD)
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_FLAGS) -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
 	cat $(SERIAL_LOG)
@@ -328,6 +328,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: block self-test skipped, no scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^blocks: self-test skipped, no scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test skipped, no data disk' $(SERIAL_LOG) \
+			&& grep -q '^writer: self-test skipped, no data disk' $(SERIAL_LOG) \
 			&& grep -q '^vfs: no data disk, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG); \
 	else \
@@ -340,6 +341,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
 			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
+			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups' $(SERIAL_LOG) \
 			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed' $(SERIAL_LOG); \
@@ -349,7 +351,6 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 # Boots without a display until the console prompt appears on COM1, then
 # saves the framebuffer to build/screen.ppm and build/screen.png.
 screenshot: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
-	$(DISK_RECORD)
 	scripts/screenshot.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 	$(DISK_CHECK)
@@ -371,6 +372,7 @@ baddisktest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	grep -q '^vfs: nothing mounted at /disk, the data disk no ext2 magic' $(SERIAL_LOG)
 	grep -q '^blocks: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
 	grep -q '^ext2: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
+	grep -q '^writer: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
 	grep -q '^mount: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG)
 	grep -q '^user: disktest skipped, the data disk is not the seeded image' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
@@ -382,6 +384,7 @@ baddisktest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	grep -q '^vfs: no data disk' $(SERIAL_LOG)
 	grep -q '^blocks: self-test skipped, no data disk' $(SERIAL_LOG)
 	grep -q '^ext2: self-test skipped, no data disk' $(SERIAL_LOG)
+	grep -q '^writer: self-test skipped, no data disk' $(SERIAL_LOG)
 	grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
 
@@ -389,7 +392,6 @@ baddisktest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 # prompt appears, checks the echo in the serial log and saves the screen to
 # build/screen.png.
 keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
-	$(DISK_RECORD)
 	scripts/keytest.sh $(SERIAL_LOG) $(SCREEN_PPM) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 	$(DISK_CHECK)
@@ -399,7 +401,6 @@ keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 # Boots without a display, types a shell session (cat, ls, touch, mkdir,
 # pipes, redirections and their errors) through the QEMU monitor and checks the serial log.
 shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
-	$(DISK_RECORD)
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
 	$(DISK_CHECK)
@@ -407,7 +408,6 @@ shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 # Boots without a display and without -no-reboot, types `reboot`, waits for
 # the second boot, types `shutdown` and checks that QEMU exits by itself.
 powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
-	$(DISK_RECORD)
 	scripts/powertest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
 	$(DISK_CHECK)
