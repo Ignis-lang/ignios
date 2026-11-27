@@ -86,11 +86,12 @@
 //! | 200-219 | a full disk (not in `quick`): files of 64 KiB writes until the disk is full: the last `write` is short (as Linux) and the next is `-ENOSPC`, a write that starts in the last block and ends in one that does not fit returns the bytes that fit, an overwrite of a written block still works, a new file takes no byte (`-ENOSPC`), `mkdir` is `-ENOSPC` and leaves no name, every file reads back byte for byte, `unlink` returns the space (a write works again), and a second fill takes exactly as many bytes as the first |
 //! | 220-229 | `/disk/dir/left`: a tree left by the previous run, if there is one, is checked byte for byte and removed; this run's tree is made, synced and left (see below) |
 //! | 230-249 | `persist` mode: the same tree at `/disk/dir/persist`, written by the first boot and checked and removed by the second |
+//! | 250-253 | `hello.txt` grown past its end (`ftruncate` to 8192 bytes; `lseek` to 6000 and `write`) reads zeros from byte 21, where its block holds 0xAA on the disk, and is cut back to 21 bytes with its text unchanged |
 //!
 //! ## Compat mode
 //!
 //! The image has the directory `/htree` with 400 files named `entry-NNN-` and
-//! 27 `x` (NNN from 000), indexed by `e2fsck -D`, and `/xattr` with the files
+//! 27 `x` (NNN from 000), indexed by `e2fsck -D`, `/tail` (below) and `/xattr` with the files
 //! `plain0` to `plain9`, `pair-a`, `pair-b`, `twin-a` and `twin-b`, each with
 //! `user.*` attributes in a block of its own, except that `pair-a` and
 //! `pair-b` share one block and so do `twin-a` and `twin-b` (reference count
@@ -103,7 +104,8 @@
 //! | 302-303 | every kept and new name opens, every removed one is `-ENOENT`, and the directory lists exactly 542 names |
 //! | 304     | `unlink` of `plain0`, `plain2`, `plain4`, `plain6`, `plain8`, `pair-a`, `twin-a` and `twin-b` |
 //! | 305     | the other files of `/xattr` open, the unlinked ones are `-ENOENT`, 6 names are listed |
-//! | 306     | `sync` |
+//! | 306-307 | `/tail` has four files of 21 bytes whose block holds 0xAA past byte 21: `grow-warm` is read (its page is cached), then `grow-warm` and `grow-cold` (not read) are grown to 8192 bytes with `ftruncate` (306); `gap-warm` is read, then `gap-warm` and `gap-cold` get 5 bytes `grown` written at 6000 (307). Each is left that way for the host to read back |
+//! | 308     | `sync` |
 //!
 //! The tree (`makeTree`) has `small` (18 bytes of text), `blocks` (1100 blocks
 //! and 123 bytes of the pattern (i * 5 + 9) & 255), `sparse` (a hole of 2 MiB
@@ -1576,6 +1578,34 @@ function checkFull(): void {
   expect(Sys::removeDirectory("/disk/work/newdir" as *u8), 0, 219);
 }
 
+/// Checks 250-253: `hello.txt` grows past its end, by `ftruncate` and by a
+/// `write` that starts past it, and reads zeros where its block holds 0xAA
+/// on the disk (the image is made so); it is cut back to its 21 bytes.
+function checkGrowth(): void {
+  let file: u64 = openWith("/disk/hello.txt" as *u8, Sys::O_RDWR, 250);
+
+  expect(Sys::truncate(file, 2 * PAGE), 0, 250);
+  expect(sizeOf(file, 250) as i64, (2 * PAGE) as i64, 250);
+  seekTo(file, 0, 250);
+  readExact(file, areaB(), 2 * PAGE, 251);
+  require(same(areaB() as *u8, HELLO as *u8, HELLO_LENGTH), 251);
+  require(allBytes((areaB() + HELLO_LENGTH) as *u8, 2 * PAGE - HELLO_LENGTH, 0), 251);
+  expect(Sys::truncate(file, HELLO_LENGTH), 0, 252);
+
+  seekTo(file, 6000, 252);
+  writeFully(file, "grown" as *u8, 5, 252);
+  expect(sizeOf(file, 252) as i64, 6005, 252);
+  seekTo(file, 0, 253);
+  readExact(file, areaB(), 6005, 253);
+  require(same(areaB() as *u8, HELLO as *u8, HELLO_LENGTH), 253);
+  require(allBytes((areaB() + HELLO_LENGTH) as *u8, 6000 - HELLO_LENGTH, 0), 253);
+  require(same((areaB() + 6000) as *u8, "grown" as *u8, 5), 253);
+
+  expect(Sys::truncate(file, HELLO_LENGTH), 0, 253);
+  expect(Sys::close(file), 0, 253);
+  expectFile("/disk/hello.txt" as *u8, HELLO, HELLO_LENGTH, 253);
+}
+
 /// The text of `small` in a tree.
 const SMALL: str = "Left by disktest.\n";
 const SMALL_LENGTH: u64 = 18;
@@ -1733,6 +1763,7 @@ function readWriteSuite(full: boolean): void {
   checkSparse();
   checkErrors();
   checkSync();
+  checkGrowth();
 
   if (full) {
     checkFull();
@@ -1907,11 +1938,50 @@ function checkXattr(): void {
   expect(countNames("/disk/xattr", 305) as i64, XATTR_KEPT as i64, 305);
 }
 
+/// Reads the 21 bytes of `/disk/tail/name`, so its page is in the cache,
+/// and leaves the descriptor open for writing.
+function openWarm(path: str, status: u64): u64 {
+  let file: u64 = openWith(path as *u8, Sys::O_RDWR, status);
+
+  expect(Sys::read(file, buffer(), 64), TAIL_TEXT_LENGTH as i64, status);
+  require(same(buffer() as *u8, TAIL_TEXT as *u8, TAIL_TEXT_LENGTH), status);
+
+  return file;
+}
+
+/// The text of the files of `/disk/tail`.
+const TAIL_TEXT: str = "Tail of a short file.\n";
+const TAIL_TEXT_LENGTH: u64 = 22;
+
+/// Checks 306-307: files whose last block holds bytes past the end (the
+/// build script patched them) grow, with the page cached and not cached; the
+/// host reads the bytes back from the image.
+function checkTails(): void {
+  let growWarm: u64 = openWarm("/disk/tail/grow-warm", 306);
+  let growCold: u64 = openWith("/disk/tail/grow-cold" as *u8, Sys::O_RDWR, 306);
+
+  expect(Sys::truncate(growWarm, 2 * PAGE), 0, 306);
+  expect(Sys::truncate(growCold, 2 * PAGE), 0, 306);
+  expect(Sys::close(growWarm), 0, 306);
+  expect(Sys::close(growCold), 0, 306);
+
+  let gapWarm: u64 = openWarm("/disk/tail/gap-warm", 307);
+  let gapCold: u64 = openWith("/disk/tail/gap-cold" as *u8, Sys::O_RDWR, 307);
+
+  seekTo(gapWarm, 6000, 307);
+  writeFully(gapWarm, "grown" as *u8, 5, 307);
+  seekTo(gapCold, 6000, 307);
+  writeFully(gapCold, "grown" as *u8, 5, 307);
+  expect(Sys::close(gapWarm), 0, 307);
+  expect(Sys::close(gapCold), 0, 307);
+}
+
 /// The compat mode (see the module header).
 function compat(): u64 {
   checkHtree();
   checkXattr();
-  expect(Sys::sync(), 0, 306);
+  checkTails();
+  expect(Sys::sync(), 0, 308);
   Io::print("disktest: the htree directory and the files with extended attributes were changed and synced\n");
 
   return 0;

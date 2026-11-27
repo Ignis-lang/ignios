@@ -117,8 +117,8 @@
 //! |----------------------|---------------------------------------------------------------------|
 //! | `create` file, mkdir | `Ext2::Writer::createFile` or `makeDirectory`; the node is allocated first, so a failure leaves neither |
 //! | `remove`             | `unlinkFile` or `removeDirectory`; the node (and its dirty pages, not written) goes with the name, also when the failure came after the record was removed |
-//! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`) |
-//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty marks; a page a region maps stays as a zero page |
+//! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`); a write that starts past the end first zeroes the old last block from the old size, as a growth by `truncate` does |
+//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) |
 //! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`) |
 //!
 //! A page of a disk file is dirty when it was written to and not yet written
@@ -1235,6 +1235,16 @@ namespace Fs::Vfs {
       return READ_ONLY;
     }
 
+    // A write that starts past the end makes the bytes between the old end
+    // and the offset part of the file: they must read as zeros.
+    if (count > 0 && offset > (*node).size) {
+      let zeroed: u64 = zeroGrowthTail(node, inode as *Ext2::Inode, (*node).size);
+
+      if (zeroed != OK) {
+        return zeroed;
+      }
+    }
+
     let mut written: u64 = 0;
     let mut status: u64 = OK;
 
@@ -1310,6 +1320,14 @@ namespace Fs::Vfs {
       return OK;
     }
 
+    if (length > old) {
+      let zeroed: u64 = zeroGrowthTail(node, inode as *Ext2::Inode, old);
+
+      if (zeroed != OK) {
+        return zeroed;
+      }
+    }
+
     let result: u64 = Ext2::Writer::truncate(fs, inode, length);
 
     (*node).size = (*inode).size;
@@ -1325,6 +1343,39 @@ namespace Fs::Vfs {
     }
 
     return statusOfDisk(result);
+  }
+
+  /// Zeroes the bytes of the last block of the disk file `node` (`*inode`)
+  /// from `size`, its current size, to the end of the block, before the file
+  /// grows past `size`. The block can hold other bytes there (an image made
+  /// by another system, whose last block is not zeroed past the end of the
+  /// file), which the longer file would show. The cached page of that block
+  /// already holds zeros there (a page is filled with zeros past the end of
+  /// the file, and a cut zeroes its tail), so it is only marked dirty: the
+  /// write-back puts the zeros on the disk. An uncached block is zeroed on
+  /// the disk (`Ext2::Writer::zeroTail`). A size at the start of a block has
+  /// nothing to zero. `NO_MEMORY`, `IO`.
+  function zeroGrowthTail(node: *mut Fs::Node, inode: *Ext2::Inode, size: u64): u64 {
+    let tail: u64 = size % PAGE_SIZE;
+
+    if (tail == 0) {
+      return OK;
+    }
+
+    let page: u64 = size / PAGE_SIZE;
+    let frame: u64 = cachedFrame(node, page);
+
+    if (frame == 0) {
+      return statusOfDisk(Ext2::Writer::zeroTail((*node).fileSystem as *Ext2::FileSystem, inode, size));
+    }
+
+    if (!ensureMarks(node)) {
+      return NO_MEMORY;
+    }
+
+    markDirty(node, page);
+
+    return OK;
   }
 
   /// Takes the cached pages from `first` up out of the cache of `node` and

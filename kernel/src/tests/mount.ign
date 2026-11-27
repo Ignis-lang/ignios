@@ -36,6 +36,13 @@
 //!   pages past the new end leave the cache with their dirty marks, a page a
 //!   mapping holds (a second frame reference) stays, zeroed and clean, and
 //!   the next write reaches the same frame; growing leaves holes;
+//! - a file that grows past its end reads zeros where the block it ends in
+//!   held other bytes (hello.txt, whose block has 0xAA from byte 21: the image
+//!   is made so), by `truncate` and by a `write` that starts past the end,
+//!   with the page cached before the growth and not cached; the cached page
+//!   is dirty and zero, and after a sync the block on the disk holds zeros;
+//!   the file is cut back to 21 bytes and the 0xAA bytes are put back
+//!   (`restoreHelloTail`);
 //! - a regular file with a second name (made with `Ext2::Writer::addEntry`,
 //!   which the VFS has no call for) refuses `write` and `truncate` with
 //!   `READ_ONLY` and changes nothing, and writes again once one name is
@@ -175,7 +182,7 @@ namespace Tests::Mount {
     if (readOnly) {
       checkRefusals(hello);
     } else {
-      checkWrites(disk, frame);
+      checkWrites(disk, frame, hello);
     }
 
     expectText(hello, HELLO, 21);
@@ -244,8 +251,8 @@ namespace Tests::Mount {
   }
 
   /// The checks of a read-write mount (see the module header). `frame` is a
-  /// frame for raw block reads.
-  function checkWrites(disk: u64, frame: u64): void {
+  /// frame for raw block reads; `hello` is `/disk/hello.txt`.
+  function checkWrites(disk: u64, frame: u64, hello: *mut Fs::Node): void {
     let root: *mut Fs::Node = Fs::Mount::node();
     let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
     let pattern: *mut u8 = &mut MountTestState::pattern as *mut u8;
@@ -263,6 +270,7 @@ namespace Tests::Mount {
     let probe: *mut Fs::Node = checkCreate(root, fs);
 
     checkWriteAndSync(disk, fs, probe, frame);
+    checkGrowth(disk, fs, hello, frame);
     checkTruncate(disk, fs, probe, frame);
     checkMappedPage(probe);
     checkHoles(fs, probe);
@@ -355,6 +363,178 @@ namespace Tests::Mount {
     must(Ext2::Writer::flushCount() == flushes + 1, "a sync of file data only sent no FLUSH");
     expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync of nothing");
     must(Ext2::Writer::flushCount() == flushes + 1, "a sync with nothing to write sent a FLUSH");
+  }
+
+  /// A file that grows past its end shows zeros where its last block held
+  /// other bytes: hello.txt, whose block is 0xAA from byte 21, grown to 8192
+  /// bytes by `truncate` and to 6005 by a `write` at 6000, with its page cached
+  /// before and not cached. Reads through the VFS see zeros, the cached page
+  /// of the old last block is dirty, and after a sync the block on the disk
+  /// holds zeros. Each case ends with the file cut back to 21 bytes and the
+  /// 0xAA bytes in place.
+  function checkGrowth(disk: u64, fs: *Ext2::FileSystem, hello: *mut Fs::Node, frame: u64): void {
+    let mut which: u64 = 0;
+
+    while (which < 4) {
+      growthCase(disk, fs, hello, frame, (which & 1) == 1, which >= 2);
+      which += 1;
+    }
+  }
+
+  /// One case of `checkGrowth`: `warm` caches the page first, `byWrite`
+  /// grows with a write at 6000 instead of a `truncate` to 8192.
+  function growthCase(disk: u64, fs: *Ext2::FileSystem, hello: *mut Fs::Node, frame: u64, warm: boolean,
+    byWrite: boolean): void {
+    let buffer: *mut u8 = &mut MountTestState::chunk as *mut u8;
+    let block: u64 = helloBlock(fs, hello);
+    let end: u64 = byWrite ? 6005 : 2 * PAGE;
+    let mut copied: u64 = 0;
+
+    readRaw(disk, block, frame);
+    must(sameBytes(rawBytes() as *u8, HELLO as *u8, 21) && staleTail(), "the block of hello.txt has no stale tail to start from");
+
+    dropPage(hello);
+
+    if (warm) {
+      expectText(hello, HELLO, 21);
+    }
+
+    must((Fs::Vfs::cachedFrame(hello, 0) != 0) == warm, "hello.txt's page is not in the state the case needs");
+
+    if (byWrite) {
+      expect(Fs::Vfs::write(hello, 6000, "grown" as *u8, 5), Fs::Vfs::OK, "write past the end of hello.txt");
+    } else {
+      expect(Fs::Vfs::truncate(hello, end), Fs::Vfs::OK, "truncate hello.txt up");
+    }
+
+    must((*hello).size == end, "hello.txt has the wrong size after growing");
+    must(Fs::Vfs::isDirty(hello, 0) == warm, "the cached page of the old last block is not dirty, or an uncached one is");
+
+    // Zeros from the old end to the end of the old block, and after it.
+    Lib::Mem::fill(buffer, 0x77, PAGE);
+    expect(Fs::Vfs::read(hello, 21, buffer, PAGE - 21, &mut copied as *mut u64), Fs::Vfs::OK, "read of the old tail");
+    must(copied == PAGE - 21 && zeroRange(buffer as *u8, PAGE - 21), "a file that grew shows bytes that were past its old end");
+    Lib::Mem::fill(buffer, 0x77, PAGE);
+    expect(Fs::Vfs::read(hello, PAGE, buffer, PAGE, &mut copied as *mut u64), Fs::Vfs::OK, "read of the grown part");
+
+    if (byWrite) {
+      must(copied == end - PAGE && zeroRange(buffer as *u8, 6000 - PAGE) && sameBytes((buffer + 6000 - PAGE) as *u8, "grown" as *u8, 5),
+        "the hole before a write past the end is not zeros, or the bytes are wrong");
+    } else {
+      must(copied == PAGE && zeroRange(buffer as *u8, PAGE), "the part a file grew by is not zeros");
+    }
+
+    expect(Fs::Vfs::read(hello, 0, buffer, 21, &mut copied as *mut u64), Fs::Vfs::OK, "read of the text of hello.txt");
+    must(copied == 21 && sameBytes(buffer as *u8, HELLO as *u8, 21), "growing hello.txt changed its text");
+
+    expect(Fs::Vfs::syncNode(hello), Fs::Vfs::OK, "sync of the grown hello.txt");
+    must((*hello).dirtyPages == 0, "the sync left hello.txt dirty");
+    readRaw(disk, block, frame);
+    must(sameBytes(rawBytes() as *u8, HELLO as *u8, 21) && zeroRange((rawBytes() + 21) as *u8, PAGE - 21),
+      "the block on the disk still holds bytes past the old end after the sync");
+
+    expect(Fs::Vfs::truncate(hello, 21), Fs::Vfs::OK, "truncate hello.txt back");
+    expect(Fs::Vfs::syncNode(hello), Fs::Vfs::OK, "sync of the cut hello.txt");
+    must((*hello).size == 21 && (*hello).dirtyPages == 0, "hello.txt is not back to 21 bytes");
+    putBackTail(disk, hello, frame);
+  }
+
+  /// `restoreHelloTail` with the lock held and a frame at hand: the page of
+  /// `hello` leaves the cache and its block gets the stale bytes again.
+  function putBackTail(disk: u64, hello: *mut Fs::Node, frame: u64): void {
+    let fs: *Ext2::FileSystem = (*hello).fileSystem as *Ext2::FileSystem;
+    let block: u64 = helloBlock(fs, hello);
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    dropPage(hello);
+    Lib::Mem::copy(bytes, HELLO as *u8, 21);
+    Lib::Mem::fill(bytes + 21, 0xAA, PAGE - 21);
+
+    if (Virtio::Block::write(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("mount self-test: the stale tail of hello.txt could not be written back");
+    }
+  }
+
+  /// Puts the 0xAA bytes past the end of hello.txt's block back and takes
+  /// its page out of the cache, for a test that follows one that cut or
+  /// grew the file (every cut and growth zeroes them on the disk):
+  /// `Tests::User` calls it between the two `disktest` runs, so that the
+  /// second run's mappings of hello.txt (checks 56-58) still have stale bytes
+  /// to zero. Nothing without a read-write seeded mount.
+  function restoreHelloTail(): void {
+    if (!Fs::Mount::isMounted() || Fs::Vfs::isReadOnly(Fs::Mount::node())) {
+      return;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("mount self-test: no frame");
+    }
+
+    Fs::Vfs::lock();
+
+    let hello: *mut Fs::Node = find("/disk/hello.txt");
+
+    must((*hello).size == 21 && (*hello).dirtyPages == 0, "hello.txt is not 21 bytes and clean");
+    putBackTail(Fs::Mount::findDisk(), hello, frame);
+    Fs::Vfs::unlock();
+    Mm::Pmm::freeFrame(frame);
+  }
+
+  /// The disk block of the first page of `hello`.
+  function helloBlock(fs: *Ext2::FileSystem, hello: *mut Fs::Node): u64 {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let mut block: u64 = 0;
+
+    must(Ext2::Reader::readInode(fs, (*hello).inode, inode) == Ext2::Reader::OK
+      && Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, 0, &mut block as *mut u64) == Ext2::Reader::OK && block != 0,
+      "hello.txt has no first block");
+
+    return block;
+  }
+
+  /// Takes the first page of `node` out of the cache when it is there
+  /// (clean, held by the cache alone).
+  function dropPage(node: *mut Fs::Node): void {
+    let frame: u64 = Fs::Vfs::cachedFrame(node, 0);
+
+    if (frame == 0) {
+      return;
+    }
+
+    must(!Fs::Vfs::isDirty(node, 0) && Mm::Pmm::referenceCount(frame) == 1, "a page to drop is dirty or mapped");
+    Fs::Vfs::uncachePage(node, 0);
+  }
+
+  /// True when bytes 21 to the end of the raw buffer are 0xAA.
+  function staleTail(): boolean {
+    let mut index: u64 = 21;
+
+    while (index < PAGE) {
+      if (*(rawBytes() + index) != 0xAA) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// True when the `count` bytes at `bytes` are 0.
+  function zeroRange(bytes: *u8, count: u64): boolean {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      if (*(bytes + index) != 0) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
   }
 
   /// `truncate` cuts the cached page's tail and drops the later pages.

@@ -16,6 +16,9 @@
 #                        directory an htree index (the flag 0x1000 is checked)
 #     /xattr/            `plain0`-`plain9`, `pair-a`, `pair-b`, `twin-a`, `twin-b`,
 #                        each with the attributes `user.tag` and `user.number`
+#     /tail/             `grow-warm`, `grow-cold`, `gap-warm`, `gap-cold`: 22 bytes
+#                        of text; their block holds 0xAA from byte 22 (as the
+#                        Makefile does for hello.txt of the seeded image)
 #
 # `mke2fs -d` copies the attributes of the tree. It gives every file a
 # block of its own, even when the attributes are equal (measured here: ten
@@ -24,6 +27,13 @@
 # and `twin-b` point at the block of `pair-a` and `twin-a`, their own blocks
 # are freed and the reference count in the block header is set to 2. The
 # image must pass `e2fsck -fn` before the boot, which proves that.
+#
+# `disktest compat` also grows the files of `/tail` (D16): `grow-warm` and
+# `grow-cold` to 8192 bytes with `ftruncate`, `gap-warm` and `gap-cold` by a
+# write of `grown` at 6000, each with the page of its old last block cached
+# (read first; "warm") or not (cold). `check` reads them back from the image:
+# the text, zeros up to the new end (or to 6000), the bytes written. Only the
+# zeros that reached the disk count, not what the page cache shows.
 #
 # `boot` runs QEMU (the command must send COM1 to SERIAL-LOG and must not
 # claim stdio), types `shutdown` at the prompt and requires QEMU to power
@@ -36,8 +46,8 @@
 # `check` runs after the boot: `e2fsck -fn` returns 0, the superblock says
 # clean, the free counts of the superblock equal the sum of the groups', the
 # names of `/htree` and `/xattr` are the ones `disktest compat` leaves, the
-# block of `pair-b` is in use with reference count 1 and the block the twins
-# shared is free.
+# block of `pair-b` is in use with reference count 1, the block the twins
+# shared is free, and the files of `/tail` hold the zeros and bytes it wrote.
 
 set -uo pipefail
 
@@ -73,7 +83,7 @@ build() {
   work=$(mktemp -d) || exit 1
   trap "rm -rf '$work'" EXIT
 
-  mkdir -p "$work/root/htree" "$work/root/xattr"
+  mkdir -p "$work/root/htree" "$work/root/xattr" "$work/root/tail"
   printf 'The image of make compattest.\n' > "$work/root/compat"
 
   for index in $(seq 0 399); do
@@ -82,6 +92,10 @@ build() {
 
   for index in 0 1 2 3 4 5 6 7 8 9; do
     printf 'plain %s\n' "$index" > "$work/root/xattr/plain$index"
+  done
+
+  for name in grow-warm grow-cold gap-warm gap-cold; do
+    printf 'Tail of a short file.\n' > "$work/root/tail/$name"
   done
 
   for name in pair-a pair-b twin-a twin-b; do
@@ -114,6 +128,27 @@ PY
     echo "compat gate: /htree in $image has no htree index (flag 0x1000)" >&2
     exit 1
   fi
+
+  # The last block of each file of /tail holds 0xAA past the text, which
+  # mke2fs zeroes: bytes 22 on are set with dd, outside the file, so e2fsck
+  # still passes.
+  local block
+
+  for name in grow-warm grow-cold gap-warm gap-cold; do
+    block=$(debugfs -R "blocks /tail/$name" "$image" 2> /dev/null | tr -d ' ')
+
+    if [ -z "$block" ]; then
+      echo "compat gate: /tail/$name in $image has no block" >&2
+      exit 1
+    fi
+
+    head -c 4074 /dev/zero | tr '\000' '\252' | dd of="$image" bs=1 seek=$((block * 4096 + 22)) conv=notrunc status=none
+
+    if [ "$(dd if="$image" bs=1 skip=$((block * 4096 + 4095)) count=1 status=none | od -An -tx1 | tr -d ' ')" != aa ]; then
+      echo "compat gate: the last byte of the block of /tail/$name in $image is not 0xAA" >&2
+      exit 1
+    fi
+  done
 
   local pair_a pair_b twin_a twin_b
 
@@ -300,6 +335,23 @@ sys.exit(0 if (blocks, inodes) == (sum(int(g[0]) for g in groups), sum(int(g[1])
   LC_ALL=C sort -o "$work/htree.wanted" "$work/htree.wanted"
   expect "the names of /htree" "$(names "$image" /htree)" "$(cat "$work/htree.wanted")"
   expect "the names of /xattr" "$(names "$image" /xattr)" "$(printf 'pair-b\nplain1\nplain3\nplain5\nplain7\nplain9')"
+
+  # The files of /tail: the text, then zeros where the last block held 0xAA,
+  # and the bytes the program wrote.
+  for name in grow-warm grow-cold gap-warm gap-cold; do
+    debugfs -R "cat /tail/$name" "$image" > "$work/tail.$name" 2> /dev/null
+
+    case $name in
+    grow-*) python3 -I -c 'import sys; sys.stdout.buffer.write(b"Tail of a short file.\n" + bytes(8192 - 22))' > "$work/tail.$name.wanted" ;;
+    gap-*) python3 -I -c 'import sys; sys.stdout.buffer.write(b"Tail of a short file.\n" + bytes(6000 - 22) + b"grown")' > "$work/tail.$name.wanted" ;;
+    esac
+
+    if ! cmp -s "$work/tail.$name" "$work/tail.$name.wanted"; then
+      echo "compat gate: /tail/$name in $image differs from the text, zeros and bytes disktest compat left (stale bytes past the old end?)" >&2
+      cmp "$work/tail.$name" "$work/tail.$name.wanted" >&2
+      exit 1
+    fi
+  done
 
   read -r line pair < <(grep '^pair ' "$image.state")
   read -r line twin < <(grep '^twin ' "$image.state")

@@ -49,6 +49,7 @@ import Time from "@time";
 import Trap from "@trap";
 import Virtio from "@virtio";
 import _ from "./ext2";
+import _ from "./mount";
 import _ from "./seeded";
 
 /// Functions implemented in `user_test_asm.S`.
@@ -383,7 +384,7 @@ namespace Tests::User {
     if (!Tests::Seeded::isSeeded(disk)) {
       if (hasCompatMarker()) {
         expectDiskRun("disktest compat", pipesBefore, filesBefore);
-        Drivers::Console::writeLine("user: disktest compat passed, a directory with an htree index and files with extended attributes were changed and synced");
+        Drivers::Console::writeLine("user: disktest compat passed, a directory with an htree index, files with extended attributes and files grown past stale bytes were changed and synced");
         return;
       }
 
@@ -392,6 +393,11 @@ namespace Tests::User {
     }
 
     expectDiskRun("disktest", pipesBefore, filesBefore);
+
+    // The first run grew and cut hello.txt, which zeroes the stale bytes
+    // `make datadisk` left past its end; the second run's checks 56-58 need
+    // them back.
+    Tests::Mount::restoreHelloTail();
 
     let mut nodesBefore: u64 = 0;
     let mut bytesBefore: u64 = 0;
