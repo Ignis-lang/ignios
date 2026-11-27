@@ -7,7 +7,7 @@
 //!
 //! | Call            | What it does                                                    | Errors |
 //! |-----------------|-----------------------------------------------------------------|--------|
-//! | `sync()`        | writes every dirty page of the disk's files, then every dirty block in ascending order, then a FLUSH (`Fs::Files::syncAll`) | `-EIO` |
+//! | `sync()`        | writes every dirty page of the disk's files, then every dirty block in ascending order, then a FLUSH (`Fs::Files::syncAll`) | none: always 0 |
 //! | `fsync(fd)`     | the dirty pages of that file, then the same blocks and FLUSH (`Fs::Files::sync`) | `-EBADF`, `-EINVAL` for the console or a pipe, `-EIO` |
 //! | `fdatasync(fd)` | the same as `fsync`: the metadata that locates the data is needed anyway | as `fsync` |
 //! | `ftruncate(fd, length)` | cuts or extends the file open for writing to `length` bytes | `-EBADF`, `-EISDIR`, `-EINVAL`, `-EFBIG`, `-ENOSPC`, `-EROFS`, `-EIO`, `-EBUSY` |
@@ -15,8 +15,11 @@
 //! None of the sync calls marks the superblock clean: that is the sync of
 //! `reboot` (`Syscall::Core::syncForPower`). A file that lives in memory has
 //! nothing to write, so `fsync` of it is 0, and so is `sync` without a disk or
-//! with a read-only one. A sync that fails (`-EIO`, which Linux's `sync` never
-//! returns) leaves what it did not write dirty, so a later call tries again.
+//! with a read-only one. `sync()` returns 0 even when the disk fails, as
+//! Linux's does (the call has no way to report it): a line on the kernel
+//! console says so, and what was not written stays dirty, so a later call
+//! tries again. `fsync` and `fdatasync` report the failure with `-EIO`, and so
+//! does the native `SYNC` (`/bin/sync` prints it).
 //!
 //! `ftruncate` checks, in Linux's order, the descriptor (`-EBADF`), a
 //! directory (`-EISDIR`), a descriptor that is not open for writing or not a
@@ -24,6 +27,7 @@
 //! system: `-EFBIG` past 64 MiB, `-EBUSY` for a file a running program maps,
 //! `-EROFS` for a file of a read-only disk or one with more than one link.
 
+import Drivers from "@drivers";
 import Fs from "@fs";
 import Proc from "@proc";
 import _ from "../core";
@@ -31,11 +35,14 @@ import _ from "./errno";
 
 /// The handlers.
 namespace Syscall::Linux {
-  /// `sync()`.
+  /// `sync()`: always 0, as on Linux. A failure is written to the kernel
+  /// console.
   function sync(): u64 {
-    let status: u64 = Fs::Files::syncAll();
+    if (Fs::Files::syncAll() != Fs::Vfs::OK) {
+      Drivers::Console::writeLine("vfs: sync could not write everything to the disk");
+    }
 
-    return status == Fs::Vfs::OK ? 0 : Linux::failureFor(status);
+    return 0;
   }
 
   /// `fsync(fd)` and `fdatasync(fd)`.

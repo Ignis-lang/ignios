@@ -675,8 +675,9 @@ export namespace Sys {
     (*result).mode = mode & 0x1FF;
   }
 
-  /// `sync()`: writes every dirty page and block of the disk to it. 0 or
-  /// -errno (-EIO when the disk did not take everything).
+  /// `sync()`: writes every dirty page and block of the disk to it. Always 0,
+  /// as on Linux, even when the disk did not take everything (the kernel
+  /// console says so); `fsync` reports that with -EIO.
   function sync(): i64 {
     return call0(SYNC);
   }

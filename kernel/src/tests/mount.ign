@@ -69,6 +69,7 @@ import Ext2 from "@ext2";
 import Fs from "@fs";
 import Lib from "@lib";
 import Mm from "@mm";
+import Syscall from "@syscall";
 import Virtio from "@virtio";
 import _ from "./seeded";
 
@@ -189,7 +190,7 @@ namespace Tests::Mount {
     Mm::Pmm::freeFrame(frame);
 
     if (!readOnly) {
-      checkDescriptors();
+      checkDescriptors(disk);
     }
 
     if (Dev::Blocks::forget(disk) != 0) {
@@ -518,7 +519,9 @@ namespace Tests::Mount {
   /// The same rules through descriptors, which take the VFS lock themselves:
   /// `Fs::Files::write`, `sync`, `syncAll` and `truncate` reach the
   /// disk file's pages and marks, and the file goes with `Fs::Files::remove`.
-  function checkDescriptors(): void {
+  /// With the disk failing, `fsync` and the native `SYNC` (`Fs::Files::syncAll`)
+  /// are `IO`, Linux's `sync` is 0 and the page stays dirty.
+  function checkDescriptors(disk: u64): void {
     let path: str = "/disk/descriptor";
     let mut descriptor: u64 = 0;
     let mut done: u64 = 0;
@@ -545,6 +548,28 @@ namespace Tests::Mount {
     Fs::Vfs::lock();
     must((*node).size == 4 && (*node).dirtyPages == 1, "the second write did not dirty the page");
     Fs::Vfs::unlock();
+
+    Virtio::Block::markBroken(disk, true);
+
+    let failedFile: u64 = Fs::Files::sync(TABLE, descriptor);
+    let failedAll: u64 = Fs::Files::syncAll();
+    let linuxResult: u64 = Syscall::Linux::sync();
+
+    Virtio::Block::markBroken(disk, false);
+
+    expect(failedFile, Fs::Vfs::IO, "fsync of a failing disk");
+    expect(failedAll, Fs::Vfs::IO, "sync of everything on a failing disk");
+    must(linuxResult == 0, "Linux sync reported the failure of the disk");
+    Fs::Vfs::lock();
+    must((*node).dirtyPages == 1, "a failed sync cleared the dirty mark");
+    Fs::Vfs::unlock();
+
+    must(Syscall::Linux::sync() == 0, "Linux sync of a working disk is not 0");
+    Fs::Vfs::lock();
+    must((*node).dirtyPages == 0, "Linux sync left the page dirty");
+    Fs::Vfs::unlock();
+
+    expect(Fs::Files::write(TABLE, descriptor, "d" as *u8, 1, &mut done as *mut u64), Fs::Vfs::OK, "third write");
     expect(Fs::Files::syncAll(), Fs::Vfs::OK, "sync of everything");
     Fs::Vfs::lock();
     must((*node).dirtyPages == 0, "sync of everything left the page dirty");
