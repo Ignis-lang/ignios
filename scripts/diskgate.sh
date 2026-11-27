@@ -32,7 +32,7 @@
 #     empty     0 bytes
 #     sub/deep  "deep\n"
 #
-# The seeded files (`hello.txt`, `dir/sub/note.txt`, `big`, `huge`) must be as
+# The seeded files (`hello.txt`, `dir/sub/note.txt`, `big`, `huge`, `vast`) must be as
 # `scripts/mkdiskroot.py` wrote them. Directory records whose inode number is 0
 # (removed names) are not listed.
 #
@@ -136,6 +136,30 @@ seeded() {
 			exit 1
 		fi
 	done
+
+	# The sparse file: 100 bytes at 64 MiB and the last 300 bytes, holes
+	# elsewhere, compared a chunk at a time.
+	if ! debugfs -R "cat /vast" "$image" 2> /dev/null | python3 -I -c '
+import sys
+size, middle = 104857600, 67108864
+runs = ((middle, bytes((i * 5 + 1) & 255 for i in range(100))), (size - 300, bytes((i * 7 + 3) & 255 for i in range(300))))
+position, chunk = 0, 1 << 20
+while True:
+    data = sys.stdin.buffer.read(chunk)
+    if not data:
+        break
+    wanted = bytearray(len(data))
+    for start, run in runs:
+        low, high = max(start, position), min(start + len(run), position + len(data))
+        if low < high:
+            wanted[low - position:high - position] = run[low - start:high - start]
+    if data != bytes(wanted):
+        sys.exit(1)
+    position += len(data)
+sys.exit(0 if position == size else 1)'; then
+		echo "disk gate: the seeded file /vast in $image changed" >&2
+		exit 1
+	fi
 }
 
 # Compares the subtrees the tests leave with what they wrote. `persist` is

@@ -102,8 +102,10 @@
 //! an anonymous region, every page of a writable private file region, and
 //! only the pages that are not backed in a read-only private file region.
 //! A shared region reserves nothing: cache frames do not count against free
-//! frames, and a cache fill that finds no frame refuses the access (SIGSEGV
-//! from a fault, `-EFAULT` from a system call copy). A refused `map` takes
+//! frames, and a cache fill that finds no frame, after evicting pages of disk
+//! files (`Fs::Vfs`), refuses the access (SIGSEGV from a fault, `-EFAULT` from
+//! a system call copy). A page a region maps is not evicted: the region holds
+//! a reference to its cache frame. A refused `map` takes
 //! nothing. The unused reservation of a region, returned by `unmap` and by
 //! `teardown` at the end of a process, is its reserved pages minus the
 //! pages that hold a private frame: a present page of an anonymous region,

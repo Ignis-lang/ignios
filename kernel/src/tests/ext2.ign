@@ -10,7 +10,7 @@
 //! - mounts it: read-write (no read-only reason; read-only for a journal on
 //!   the image of `make journaltest`), 4 KiB blocks;
 //! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
-//!   `dir`, `big`, `huge` and `empty`, each once, with its file type;
+//!   `dir`, `big`, `huge`, `empty` and `vast`, each once, with its file type;
 //! - reads `hello.txt` ("Hello from the disk.\n", size 21, zeros after) and
 //!   `dir/sub/note.txt` through two lookups;
 //! - checks byte i = (i * 7 + 3) & 255 of `big` (61440 bytes, single
@@ -30,7 +30,7 @@
 //! it says so and passes.
 //!
 //! ```text
-//!   ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only
+//!   ext2: self-test ok, 9 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only
 //!   ext2: self-test skipped, no data disk
 //!   ext2: self-test skipped, the data disk is not the seeded image
 //! ```
@@ -53,7 +53,7 @@ record Ext2TestState {
   static mut entryRecord: Ext2::DirectoryRecord;
 
   /// How many times each expected root name was seen.
-  static mut seen: u64[8];
+  static mut seen: u64[9];
 }
 
 namespace Tests::Ext2 {
@@ -128,7 +128,7 @@ namespace Tests::Ext2 {
 
     Arch::Cpu::disableInterrupts();
 
-    Drivers::Console::writeLine("ext2: self-test ok, 8 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only");
+    Drivers::Console::writeLine("ext2: self-test ok, 9 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only");
   }
 
   /// The root lists each expected name exactly once with its type.
@@ -141,7 +141,7 @@ namespace Tests::Ext2 {
 
     let mut index: u64 = 0;
 
-    while (index < 8) {
+    while (index < 9) {
       Ext2TestState::seen[index] = 0;
       index += 1;
     }
@@ -187,6 +187,8 @@ namespace Tests::Ext2 {
         expect(6, (*entryRecord).fileType, fileType);
       } else if (named(name, length, "empty")) {
         expect(7, (*entryRecord).fileType, fileType);
+      } else if (named(name, length, "vast")) {
+        expect(8, (*entryRecord).fileType, fileType);
       } else {
         @panic("ext2 self-test: an unexpected name in the root");
       }
@@ -196,7 +198,7 @@ namespace Tests::Ext2 {
 
     index = 0;
 
-    while (index < 8) {
+    while (index < 9) {
       if (Ext2TestState::seen[index] != 1) {
         @panic("ext2 self-test: a root name is missing or repeated");
       }
@@ -204,8 +206,8 @@ namespace Tests::Ext2 {
       index += 1;
     }
 
-    if (count != 8) {
-      @panic("ext2 self-test: the root does not hold exactly 8 entries");
+    if (count != 9) {
+      @panic("ext2 self-test: the root does not hold exactly 9 entries");
     }
   }
 

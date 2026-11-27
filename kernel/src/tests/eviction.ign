@@ -1,0 +1,796 @@
+//!
+//! # Eviction Self-Test
+//!
+//! Checks the eviction of disk file pages from the page cache (`Fs::Vfs`,
+//! storage decisions D11 and D12) on the data disk mounted at `/disk`,
+//! right after `Tests::Mount`. It runs with the VFS lock held, as the mount
+//! test does, and lowers `Fs::Vfs::setDiskPageLimit` for the checks that
+//! need a small cache, then puts the default back.
+//!
+//! | Check            | What it proves                                                                   |
+//! |------------------|----------------------------------------------------------------------------------|
+//! | limit            | `huge` (1280 pages) read whole four times with the limit 32 pages above what was cached: the cached count never passes the limit, every byte and the sum of the bytes are right, the pages evicted plus the pages kept are the pages read, and the free frames plus the cached pages are the start's |
+//! | mapped           | pages a `PROT_READ` private mapping holds survive reads of 300 other pages with the same frames and reference counts and still show the pattern through the mapping; after `unmap` they go |
+//! | allocation       | with no free frame, a read of an uncached page evicts and succeeds, the limit being far away |
+//! | dirty            | on a read-write mount, 40 pages written to a new file with room for 8: the count never passes the limit, pages were written back by the eviction (the disk holds page 0 before any sync), a mapped dirty page stays dirty and cached, the pages read back right after eviction, a partial overwrite of an evicted page merges, and again after `syncNode` and on the disk |
+//! | failing disk     | with the cache full of dirty pages and the disk broken (`Virtio::Block::markBroken`) a read of an uncached page, which needs a write-back, is `IO`, tries one, evicts nothing and keeps every dirty page, its mark and its bytes; a write is `IO` too; with the disk back both work |
+//! | default          | `vast` (100 MiB, sparse) read whole four times with the default limit: the count never passes it and the free frames stay above `FREE_FLOOR` |
+//!
+//! Everything is given back: the free frames, the block cache entries and
+//! the heap are as they were, no dirty page is left and the file it wrote is
+//! removed. It panics on the first violation. Without a mount, or when the
+//! mounted disk is not the seeded image (`Tests::Seeded`), it says so and
+//! passes; the dirty and failing disk checks need a read-write mount.
+//!
+//! ```text
+//!   eviction: self-test ok, ...
+//!   eviction: self-test skipped, nothing mounted at /disk
+//!   eviction: self-test skipped, the data disk is not the seeded image
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Fs from "@fs";
+import Lib from "@lib";
+import Mm from "@mm";
+import Proc from "@proc";
+import Virtio from "@virtio";
+import _ from "./seeded";
+
+/// The test's buffers.
+record EvictionTestState {
+  /// A page for reads and writes, and a page read straight from the disk.
+  static mut page: u8[4096];
+  static mut raw: u8[4096];
+
+  /// The inode of the file written.
+  static mut inode: Ext2::Inode;
+}
+
+namespace Tests::Eviction {
+  /// The process slot the mappings use: the last one, free while the boot
+  /// self-tests run.
+  const SLOT: u64 = 63;
+
+  /// Bytes of a page.
+  const PAGE: u64 = 4096;
+
+  /// Pages of `huge` (5 MiB).
+  const HUGE_PAGES: u64 = 1280;
+
+  /// `vast`: its size, and where its two runs of bytes are (see
+  /// `scripts/mkdiskroot.py`).
+  const VAST_SIZE: u64 = 104857600;
+  const VAST_MIDDLE: u64 = 67108864;
+  const VAST_MIDDLE_BYTES: u64 = 100;
+  const VAST_TAIL_BYTES: u64 = 300;
+
+  /// Pages the cache has room for above what it holds when a check starts.
+  const ROOM: u64 = 32;
+
+  /// Pages the dirty file has room for, and pages it gets.
+  const DIRTY_ROOM: u64 = 8;
+  const DIRTY_PAGES: u64 = 40;
+
+  /// The least frames that stay free after the reads of the default limit,
+  /// on the 256 MiB test machine: 32768 frames, 128 MiB. The machine has
+  /// about 50000 free frames at this point (42633 was the fewest measured
+  /// with the cache holding its 8192 pages), where the reads that
+  /// motivated eviction took them down to 533.
+  const FREE_FLOOR: u64 = 32768;
+
+  /// The heap block taken and freed first, so the cache tables of the files
+  /// read do not grow the heap in the middle of a count.
+  const SPARE_BYTES: u64 = 4194304;
+
+  /// The name of the file the dirty checks write.
+  const SCRATCH: str = "evict";
+
+  /// Runs the checks with interrupts on (the driver sleeps on its
+  /// interrupt), and turns them off again. Panics on the first violation.
+  function run(): void {
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("eviction: self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    let disk: u64 = Fs::Mount::findDisk();
+
+    if (!Tests::Seeded::isSeeded(disk)) {
+      Drivers::Console::writeLine("eviction: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    let spare: *mut u8 = Mm::Heap::allocate(SPARE_BYTES, 16);
+
+    if (spare == null) {
+      @panic("eviction self-test: no heap for the spare block");
+    }
+
+    Mm::Heap::free(spare);
+
+    let readWrite: boolean = !Fs::Vfs::isReadOnly(Fs::Mount::node());
+    let defaultLimit: u64 = Fs::Vfs::diskPageLimit();
+    let mappedBefore: u64 = Mm::Heap::mappedBytes();
+
+    Fs::Vfs::lock();
+
+    // What is cached now and mapped stays; every count is relative to it.
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+
+    let base: u64 = Fs::Vfs::cachedDiskPages();
+    let start: u64 = available();
+    let evictedBefore: u64 = Fs::Vfs::evictedPageCount();
+
+    checkLimit(base);
+    checkMapped();
+    checkAllocation(base);
+
+    if (readWrite) {
+      checkDirty(disk);
+      checkFailingDisk(disk);
+    }
+
+    checkDefault(base, defaultLimit);
+
+    Fs::Vfs::setDiskPageLimit(defaultLimit);
+    must(Fs::Vfs::evictDiskPages(base) == Fs::Vfs::OK && Fs::Vfs::cachedDiskPages() == base, "the cache did not come back to its start");
+    must(Fs::Vfs::dirtyPageCount() == 0, "a dirty page is left");
+    must(countCached(Fs::Mount::node()) == Fs::Vfs::cachedDiskPages(), "the count of cached pages is not the pages in the caches at the end");
+
+    let evicted: u64 = Fs::Vfs::evictedPageCount() - evictedBefore;
+
+    must(available() == start, "frames or block cache entries leaked");
+    Fs::Vfs::unlock();
+
+    if (Mm::Heap::mappedBytes() != mappedBefore) {
+      @panic("eviction self-test: the heap grew; raise SPARE_BYTES");
+    }
+
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::write("eviction: self-test ok, a lowered limit held while 5 MiB and then 400 MiB were read, mapped pages kept, an allocation failure evicts, ");
+
+    if (readWrite) {
+      Drivers::Console::write("dirty pages written back under pressure, a failing disk keeps them, ");
+    }
+
+    Drivers::Console::writeDecimal(evicted);
+    Drivers::Console::writeLine(" pages evicted, no frame leaked");
+  }
+
+  /// `huge` read whole four times through a cache with room for `ROOM`
+  /// pages above `base`.
+  function checkLimit(base: u64): void {
+    let limit: u64 = base + ROOM;
+    let node: *mut Fs::Node = find("/disk/huge");
+    let start: u64 = available() + (Fs::Vfs::cachedDiskPages() - base);
+    let evictedBefore: u64 = Fs::Vfs::evictedPageCount();
+
+    Fs::Vfs::setDiskPageLimit(limit);
+
+    let mut pass: u64 = 0;
+
+    while (pass < 4) {
+      let mut sum: u64 = 0;
+      let mut page: u64 = 0;
+
+      while (page < HUGE_PAGES) {
+        readPage(node, page);
+        must(Fs::Vfs::cachedDiskPages() <= limit, "the cache passed its limit");
+        sum += pageSum();
+        must(patternPageIs(page), "a page of huge read back wrong after eviction");
+        page += 1;
+      }
+
+      must(sum == patternSum(HUGE_PAGES), "the checksum of huge is wrong");
+      pass += 1;
+    }
+
+    let kept: u64 = Fs::Vfs::cachedDiskPages() - base;
+
+    must(kept <= ROOM && kept > 0, "the cache kept no page or too many");
+    must(Fs::Vfs::evictedPageCount() - evictedBefore + ROOM >= 4 * (HUGE_PAGES - ROOM), "too few pages were evicted for the pages read");
+    must(countCached(Fs::Mount::node()) == Fs::Vfs::cachedDiskPages(), "the count of cached pages is not the pages in the caches");
+    must(available() + kept == start, "the free frames and the cached pages are not the start's");
+  }
+
+  /// Pages a private mapping holds are not evicted.
+  function checkMapped(): void {
+    let node: *mut Fs::Node = find("/disk/huge");
+    let slot: u64 = SLOT;
+
+    Proc::Memory::reset(slot);
+
+    let root: u64 = Mm::AddressSpace::create();
+
+    must(root != Mm::Pmm::NO_FRAME, "no address space");
+
+    let mut address: u64 = 0;
+    let mapped: u64 = 8;
+
+    must(Proc::Memory::map(slot, root, mapped * PAGE, Proc::Memory::READ, node, 0, false, &mut address as *mut u64) == Proc::Memory::OK, "the mapping of huge failed");
+
+    let mut frames: u64[8];
+    let mut page: u64 = 0;
+
+    while (page < mapped) {
+      must(Proc::Memory::resolve(slot, root, address + page * PAGE, Proc::Memory::READ), "a mapped page did not resolve");
+      frames[page] = Fs::Vfs::cachedFrame(node, page);
+      must(frames[page] != 0 && Mm::Pmm::referenceCount(frames[page]) == 2, "a mapped page is not a cache frame with two references");
+      page += 1;
+    }
+
+    let limit: u64 = Fs::Vfs::cachedDiskPages() + ROOM;
+
+    Fs::Vfs::setDiskPageLimit(limit);
+
+    page = 100;
+
+    while (page < 400) {
+      readPage(node, page);
+      must(Fs::Vfs::cachedDiskPages() <= limit, "the cache passed its limit with a mapping");
+      page += 1;
+    }
+
+    page = 0;
+
+    while (page < mapped) {
+      must(Fs::Vfs::cachedFrame(node, page) == frames[page] && Mm::Pmm::referenceCount(frames[page]) == 2, "a mapped page was evicted");
+      must(mappingIs(root, address, page), "a mapped page lost its bytes");
+      page += 1;
+    }
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction failed with a mapping");
+    must(Fs::Vfs::cachedFrame(node, 0) == frames[0] && Fs::Vfs::cachedFrame(node, mapped - 1) == frames[mapped - 1], "evicting everything took a mapped page");
+
+    must(Proc::Memory::unmap(slot, root, address, mapped * PAGE) == Proc::Memory::OK, "unmap failed");
+
+    page = 0;
+
+    while (page < mapped) {
+      must(Mm::Pmm::referenceCount(frames[page]) == 1, "an unmapped page still has a mapping's reference");
+      page += 1;
+    }
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction failed after the unmap");
+    must(Fs::Vfs::cachedFrame(node, 0) == 0 && Fs::Vfs::cachedFrame(node, mapped - 1) == 0, "an unmapped page was not evicted");
+
+    Proc::Memory::reset(slot);
+    Mm::AddressSpace::destroy(root);
+  }
+
+  /// With no free frame a fill evicts instead of failing, the limit being
+  /// far away.
+  function checkAllocation(base: u64): void {
+    let node: *mut Fs::Node = find("/disk/huge");
+
+    Fs::Vfs::setDiskPageLimit(65536);
+    must(Fs::Vfs::evictDiskPages(base) == Fs::Vfs::OK, "eviction failed before the allocation check");
+
+    let mut page: u64 = 0;
+
+    while (page < ROOM) {
+      readPage(node, page);
+      page += 1;
+    }
+
+    let cached: u64 = Fs::Vfs::cachedDiskPages();
+    let evictedBefore: u64 = Fs::Vfs::evictedPageCount();
+
+    // Every free frame goes into a list linked through the frames.
+    let mut hogged: u64 = 0;
+    let mut head: u64 = 0;
+    let mut frame: u64 = Mm::Pmm::allocateFrame();
+
+    while (frame != Mm::Pmm::NO_FRAME) {
+      *(Boot::Hhdm::toVirtual(frame) as *mut u64) = head;
+      head = frame;
+      hogged += 1;
+      frame = Mm::Pmm::allocateFrame();
+    }
+
+    must(Mm::Pmm::availableFrameCount() == 0, "the free frames were not all taken");
+
+    // The page is not cached and its table entry exists, so only a frame
+    // is missing.
+    readPage(node, 40);
+    must(patternPageIs(40), "the page read after the allocation failure is wrong");
+
+    while (head != 0) {
+      let next: u64 = *(Boot::Hhdm::toVirtual(head) as *mut u64);
+
+      Mm::Pmm::freeFrame(head);
+      head = next;
+    }
+
+    must(Fs::Vfs::evictedPageCount() > evictedBefore, "an allocation failure evicted nothing");
+    must(Fs::Vfs::cachedDiskPages() < cached, "the cache did not shrink on an allocation failure");
+    must(hogged > 0, "no frame was taken");
+  }
+
+  /// Writes more pages than the cache has room for.
+  function checkDirty(disk: u64): void {
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    must(frame != Mm::Pmm::NO_FRAME, "no frame for raw reads");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync before the dirty check failed");
+
+    let mut node: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(root, SCRATCH as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "create of the scratch file");
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction failed before the dirty check");
+
+    let limit: u64 = Fs::Vfs::cachedDiskPages() + DIRTY_ROOM;
+    let writtenBefore: u64 = Fs::Vfs::evictedDirtyPageCount();
+
+    Fs::Vfs::setDiskPageLimit(limit);
+
+    // A mapping of page 0 once it is written: a dirty page that is mapped
+    // is neither dropped nor cleaned.
+    Proc::Memory::reset(SLOT);
+
+    let space: u64 = Mm::AddressSpace::create();
+    let mut address: u64 = 0;
+    let mut mappedFrame: u64 = 0;
+    let mut page: u64 = 0;
+
+    while (page < DIRTY_PAGES) {
+      fillPage(page, 0);
+      must(Fs::Vfs::write(node, page * PAGE, pageBytes() as *u8, PAGE) == Fs::Vfs::OK, "a write under pressure failed");
+      must(Fs::Vfs::cachedDiskPages() <= limit, "the cache passed its limit while writing");
+      must((*node).dirtyPages <= DIRTY_ROOM, "more dirty pages than the cache has room for");
+
+      if (page == 0) {
+        must(Proc::Memory::map(SLOT, space, PAGE, Proc::Memory::READ, node, 0, false, &mut address as *mut u64) == Proc::Memory::OK, "the mapping of the dirty file failed");
+        must(Proc::Memory::resolve(SLOT, space, address, Proc::Memory::READ), "the dirty page did not resolve");
+        mappedFrame = Fs::Vfs::cachedFrame(node, 0);
+      }
+
+      page += 1;
+    }
+
+    must(Fs::Vfs::evictedDirtyPageCount() - writtenBefore >= DIRTY_PAGES - DIRTY_ROOM - 1, "dirty pages were not written back by the eviction");
+    must(Fs::Vfs::cachedFrame(node, 0) == mappedFrame && Fs::Vfs::isDirty(node, 0), "a mapped dirty page was dropped or cleaned");
+    must(mappingIsPage(space, address, 0, 0), "the mapping of the dirty page lost its bytes");
+
+    // Page 1 was evicted, so it is on the disk although nothing synced.
+    must(Fs::Vfs::cachedFrame(node, 1) == 0 && !Fs::Vfs::isDirty(node, 1), "page 1 is still cached");
+    must(rawPageIs(disk, fs, node, 1, frame, 0), "an evicted dirty page is not on the disk");
+
+    must(Proc::Memory::unmap(SLOT, space, address, PAGE) == Proc::Memory::OK, "unmap of the dirty page failed");
+    Proc::Memory::reset(SLOT);
+    Mm::AddressSpace::destroy(space);
+
+    // Everything reads back after eviction.
+    page = 0;
+
+    while (page < DIRTY_PAGES) {
+      readPage(node, page);
+      must(Fs::Vfs::cachedDiskPages() <= limit, "the cache passed its limit while reading back");
+      must(pageIs(page, 0), "a written page read back wrong after eviction");
+      page += 1;
+    }
+
+    // A partial overwrite of an evicted page merges with what the disk had.
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK && Fs::Vfs::cachedFrame(node, 3) == 0, "page 3 stayed cached");
+    Lib::Mem::fill(pageBytes(), 0xEE, 100);
+    must(Fs::Vfs::write(node, 3 * PAGE + 100, pageBytes() as *u8, 100) == Fs::Vfs::OK, "the partial overwrite failed");
+    readPage(node, 3);
+
+    let bytes: *u8 = pageBytes() as *u8;
+    let mut index: u64 = 0;
+    let mut merged: boolean = true;
+
+    while (index < PAGE) {
+      let wanted: u8 = index >= 100 && index < 200 ? 0xEE : patternByte(3, 0, index);
+
+      if (*(bytes + index) != wanted) {
+        merged = false;
+      }
+
+      index += 1;
+    }
+
+    must(merged, "a partial overwrite of an evicted page did not merge");
+
+    // After the sync the disk holds all of it, and so does a re-read.
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK && (*node).dirtyPages == 0, "the sync of the dirty file failed");
+
+    page = 0;
+
+    while (page < DIRTY_PAGES) {
+      if (page != 3) {
+        must(rawPageIs(disk, fs, node, page, frame, 0), "a page is not on the disk after the sync");
+      }
+
+      page += 1;
+    }
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction after the sync failed");
+
+    page = 0;
+
+    while (page < DIRTY_PAGES) {
+      if (page != 3) {
+        readPage(node, page);
+        must(pageIs(page, 0), "a page read back wrong after the sync");
+      }
+
+      page += 1;
+    }
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the scratch file could not be removed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the final sync failed");
+    Mm::Pmm::freeFrame(frame);
+  }
+
+  /// A fill that needs a write-back on a broken disk is `IO` and loses nothing.
+  function checkFailingDisk(disk: u64): void {
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let huge: *mut Fs::Node = find("/disk/huge");
+    let mut node: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(root, SCRATCH as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "create of the scratch file");
+
+    let room: u64 = 4;
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction failed before the failing disk check");
+
+    let limit: u64 = Fs::Vfs::cachedDiskPages() + room;
+    let mut frames: u64[4];
+    let mut page: u64 = 0;
+
+    Fs::Vfs::setDiskPageLimit(limit);
+
+    while (page < room) {
+      fillPage(page, 1);
+      must(Fs::Vfs::write(node, page * PAGE, pageBytes() as *u8, PAGE) == Fs::Vfs::OK, "a write below the limit failed");
+      frames[page] = Fs::Vfs::cachedFrame(node, page);
+      page += 1;
+    }
+
+    must(Fs::Vfs::cachedDiskPages() == limit && (*node).dirtyPages == room, "the cache is not full of dirty pages");
+
+    let evictedBefore: u64 = Fs::Vfs::evictedPageCount();
+    let failedBefore: u64 = Fs::Vfs::failedWriteBackCount();
+    let mut copied: u64 = 0;
+
+    // A broken disk fails every block cache access too, so the write-back
+    // of a page fails where it reads the inode: the eviction that needs it
+    // fails all the same, and nothing is lost.
+    Virtio::Block::markBroken(disk, true);
+    must(Fs::Vfs::read(huge, 900 * PAGE, pageBytes(), PAGE, &mut copied as *mut u64) == Fs::Vfs::IO, "a fill that needs a write-back on a broken disk is not IO");
+    must(Fs::Vfs::failedWriteBackCount() > failedBefore, "the fill did not try to write a page back");
+    must(Fs::Vfs::evictedPageCount() == evictedBefore, "a page was evicted although its write-back failed");
+    must(Fs::Vfs::cachedFrame(huge, 900) == 0 && Fs::Vfs::cachedDiskPages() == limit, "a failed fill cached a page or evicted one");
+    must((*node).dirtyPages == room && (*node).size == room * PAGE, "a failed eviction changed the dirty file");
+
+    fillPage(room, 1);
+
+    let mut done: u64 = 0;
+
+    must(Fs::Vfs::writeAt(node, room * PAGE, pageBytes() as *u8, PAGE, &mut done as *mut u64) == Fs::Vfs::IO && done == 0, "a write on a broken disk is not IO");
+    must(Fs::Vfs::cachedDiskPages() == limit && (*node).dirtyPages == room && (*node).size == room * PAGE, "a failed write changed the cache or the file");
+
+    page = 0;
+
+    while (page < room) {
+      must(Fs::Vfs::cachedFrame(node, page) == frames[page] && Fs::Vfs::isDirty(node, page), "a failed write-back lost a page or its mark");
+      page += 1;
+    }
+
+    Virtio::Block::markBroken(disk, false);
+
+    readPage(huge, 900);
+    must(patternPageIs(900), "the fill after the disk came back read wrong");
+    must(Fs::Vfs::evictedPageCount() > evictedBefore && Fs::Vfs::cachedDiskPages() <= limit, "the fill after the disk came back evicted nothing");
+    fillPage(room, 1);
+    must(Fs::Vfs::write(node, room * PAGE, pageBytes() as *u8, PAGE) == Fs::Vfs::OK, "the write after the disk came back failed");
+
+    page = 0;
+
+    while (page <= room) {
+      readPage(node, page);
+      must(pageIs(page, 1), "a page of the file is wrong after the failure");
+      page += 1;
+    }
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the scratch file could not be removed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the final sync failed");
+  }
+
+  /// `vast` read whole four times with the default limit.
+  function checkDefault(base: u64, defaultLimit: u64): void {
+    let node: *mut Fs::Node = find("/disk/vast");
+    let pages: u64 = VAST_SIZE / PAGE;
+    let mut lowest: u64 = Mm::Pmm::freeFrameCount();
+    let mut pass: u64 = 0;
+
+    must(Fs::Vfs::evictDiskPages(base) == Fs::Vfs::OK, "eviction failed before the default limit check");
+    Fs::Vfs::setDiskPageLimit(defaultLimit);
+
+    while (pass < 4) {
+      let mut page: u64 = 0;
+      let mut sum: u64 = 0;
+
+      while (page < pages) {
+        readPage(node, page);
+        sum += pageSum();
+
+        if (page % 1024 == 0) {
+          must(Fs::Vfs::cachedDiskPages() <= defaultLimit, "the cache passed the default limit");
+
+          if (Mm::Pmm::freeFrameCount() < lowest) {
+            lowest = Mm::Pmm::freeFrameCount();
+          }
+        }
+
+        page += 1;
+      }
+
+      must(sum == vastSum(), "the checksum of vast is wrong");
+      pass += 1;
+    }
+
+    must(lowest >= FREE_FLOOR, "the free frames fell below the floor");
+    Drivers::Console::write("eviction: vast read four times, 25600 pages each, the fewest free frames were ");
+    Drivers::Console::writeDecimal(lowest);
+    Drivers::Console::write(", cache limit ");
+    Drivers::Console::writeDecimal(defaultLimit);
+    Drivers::Console::writeLine(" pages");
+  }
+
+  /// Reads page `page` of `node` into the test's page buffer; the whole
+  /// page must come back, so `node` is longer than it.
+  function readPage(node: *mut Fs::Node, page: u64): void {
+    let mut copied: u64 = 0;
+
+    if (Fs::Vfs::read(node, page * PAGE, pageBytes(), PAGE, &mut copied as *mut u64) != Fs::Vfs::OK || copied != PAGE) {
+      @panic("eviction self-test: a page did not read");
+    }
+  }
+
+  /// The sum of the bytes of the page buffer.
+  function pageSum(): u64 {
+    let bytes: *u8 = pageBytes() as *u8;
+    let mut index: u64 = 0;
+    let mut sum: u64 = 0;
+
+    while (index < PAGE) {
+      sum += *(bytes + index) as u64;
+      index += 1;
+    }
+
+    return sum;
+  }
+
+  /// Byte `offset` of `big` and `huge`.
+  function patternByte(page: u64, seed: u64, index: u64): u8 {
+    return ((page * 31 + index * 3 + seed + 1) & 255) as u8;
+  }
+
+  /// True when the page buffer holds page `page` of `huge`.
+  function patternPageIs(page: u64): boolean {
+    let bytes: *u8 = pageBytes() as *u8;
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      if (*(bytes + index) != ((((page * PAGE + index) * 7) + 3) & 255) as u8) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// The sum of the first `pages` pages of `huge`, from the formula.
+  function patternSum(pages: u64): u64 {
+    let mut offset: u64 = 0;
+    let mut sum: u64 = 0;
+
+    while (offset < pages * PAGE) {
+      sum += ((offset * 7 + 3) & 255);
+      offset += 1;
+    }
+
+    return sum;
+  }
+
+  /// The sum of the bytes of `vast`: its two runs.
+  function vastSum(): u64 {
+    let mut sum: u64 = 0;
+    let mut index: u64 = 0;
+
+    while (index < VAST_MIDDLE_BYTES) {
+      sum += (index * 5 + 1) & 255;
+      index += 1;
+    }
+
+    index = 0;
+
+    while (index < VAST_TAIL_BYTES) {
+      sum += (index * 7 + 3) & 255;
+      index += 1;
+    }
+
+    return sum;
+  }
+
+  /// Fills the page buffer with the pattern of page `page` of the written
+  /// file, variant `seed`.
+  function fillPage(page: u64, seed: u64): void {
+    let bytes: *mut u8 = pageBytes();
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      *(bytes + index) = patternByte(page, seed, index);
+      index += 1;
+    }
+  }
+
+  /// True when the page buffer holds the pattern of `page`, variant `seed`.
+  function pageIs(page: u64, seed: u64): boolean {
+    let bytes: *u8 = pageBytes() as *u8;
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      if (*(bytes + index) != patternByte(page, seed, index)) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// True when page `index` of the mapping at `address` shows the pattern of
+  /// `huge`.
+  function mappingIs(root: u64, address: u64, index: u64): boolean {
+    let physical: u64 = Mm::AddressSpace::translateUser(root, address + index * PAGE, false);
+
+    if (physical == Mm::AddressSpace::NOT_MAPPED) {
+      return false;
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(physical / PAGE * PAGE) as *u8;
+    let mut offset: u64 = 0;
+
+    while (offset < PAGE) {
+      if (*(bytes + offset) != ((((index * PAGE + offset) * 7) + 3) & 255) as u8) {
+        return false;
+      }
+
+      offset += 1;
+    }
+
+    return true;
+  }
+
+  /// True when page `index` of the mapping at `address` shows the pattern of
+  /// the written file's page `page`, variant `seed`.
+  function mappingIsPage(root: u64, address: u64, page: u64, seed: u64): boolean {
+    let physical: u64 = Mm::AddressSpace::translateUser(root, address, false);
+
+    if (physical == Mm::AddressSpace::NOT_MAPPED) {
+      return false;
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(physical / PAGE * PAGE) as *u8;
+    let mut offset: u64 = 0;
+
+    while (offset < PAGE) {
+      if (*(bytes + offset) != patternByte(page, seed, offset)) {
+        return false;
+      }
+
+      offset += 1;
+    }
+
+    return true;
+  }
+
+  /// True when the disk block of page `page` of `node` holds the pattern of
+  /// that page, variant `seed`, read straight from the disk.
+  function rawPageIs(disk: u64, fs: *Ext2::FileSystem, node: *mut Fs::Node, page: u64, frame: u64, seed: u64): boolean {
+    let inode: *mut Ext2::Inode = &mut EvictionTestState::inode as *mut Ext2::Inode;
+    let mut block: u64 = 0;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK
+      || Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, page, &mut block as *mut u64) != Ext2::Reader::OK || block == 0) {
+      return false;
+    }
+
+    if (Virtio::Block::read(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame) != Virtio::Block::OK) {
+      @panic("eviction self-test: a raw block read failed");
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      if (*(bytes + index) != patternByte(page, seed, index)) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// The pages in the caches of the files under `node`, counted from the
+  /// tables: what `Fs::Vfs::cachedDiskPages` must say.
+  function countCached(node: *mut Fs::Node): u64 {
+    let mut count: u64 = 0;
+    let mut page: u64 = 0;
+
+    if ((*node).kind == Fs::Vfs::FILE) {
+      while (page < (*node).cachePages) {
+        if (*((*node).cache + page) != 0) {
+          count += 1;
+        }
+
+        page += 1;
+      }
+
+      return count;
+    }
+
+    let mut child: *mut Fs::Node = (*node).firstChild;
+
+    while (child != null) {
+      count += countCached(child);
+      child = (*child).nextSibling;
+    }
+
+    return count;
+  }
+
+  /// Free frames and block cache entries: what the page cache has not
+  /// taken.
+  function available(): u64 {
+    return Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount();
+  }
+
+  /// The page buffer.
+  function pageBytes(): *mut u8 {
+    return &mut EvictionTestState::page as *mut u8;
+  }
+
+  /// Panics after printing `what` unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("eviction self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("eviction self-test: a rule of the page cache eviction does not hold");
+    }
+  }
+
+  /// The node at the absolute `path`; panics when it is missing.
+  function find(path: str): *mut Fs::Node {
+    let mut length: u64 = 0;
+    let mut node: *mut Fs::Node = null;
+
+    while (*(path as *u8 + length) != 0) {
+      length += 1;
+    }
+
+    if (Fs::Vfs::lookup(Fs::Vfs::root(), path as *u8, length, &mut node as *mut *mut Fs::Node) != Fs::Vfs::OK) {
+      @panic("eviction self-test: a seeded path did not look up");
+    }
+
+    return node;
+  }
+}

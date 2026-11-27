@@ -286,6 +286,7 @@ dir
 empty
 hello\.txt
 huge
+vast
 S0
 > cat /disk/hello.txt
 Hello from the disk\.
@@ -302,6 +303,7 @@ dir
 empty
 hello\.txt
 huge
+vast
 note
 S0
 > cat /disk/note
@@ -338,6 +340,7 @@ dir
 empty
 hello\.txt
 huge
+vast
 S0
 > threadtest
 threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected

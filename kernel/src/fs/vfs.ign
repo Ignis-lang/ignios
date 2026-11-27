@@ -53,8 +53,8 @@
 //! down keeps the frames and zeroes their bytes past the new end, so no
 //! mapping sees the cut bytes. The cache holds one reference to each frame
 //! (a mapping takes its own with `Mm::Pmm::reference`) and gives them back
-//! only when the node is freed (or, for a disk file, truncated away); nothing
-//! is evicted. The VFS lock guards it.
+//! only when the node is freed (or, for a disk file, truncated away or
+//! evicted, see below). The VFS lock guards it.
 //!
 //! ## Backing
 //!
@@ -83,6 +83,28 @@
 //! where `read` of an in-memory file never fills the cache. The disk is read
 //! under the VFS lock, from a page fault too; the block cache and the
 //! driver rank above it (`Lib::MutexRank::BLOCK_CACHE`, `VIRTIO_BLOCK`).
+//!
+//! ## Eviction
+//!
+//! The pages of in-memory files are the only copy of their bytes and stay.
+//! The pages of disk files can be read again, so the cache keeps at most
+//! `diskPageLimit` of them (`VfsState::diskPages` counts them, 8192 by
+//! default, 32 MiB). `cachePage` makes room before it fills a page of a disk
+//! file (`makeRoom`): at the limit it evicts an eighth of the limit, and when
+//! `Mm::Pmm::allocateFrame` fails for any file it evicts the same number and
+//! tries once more. `evictDiskPages` takes the pages from the files in tree
+//! order, lowest page first, in two passes: first the clean ones, then the
+//! dirty ones, each written back (`writeBackPage`, which allocates nothing)
+//! and only then dropped. A failed write-back keeps the page and its dirty
+//! mark; when that leaves the cache at its limit the fill is `IO`.
+//!
+//! A page is evictable when its frame has one reference, the cache's own.
+//! Every mapping holds one more (`mapCacheFrame` takes it before it lets go
+//! of the lock), so a mapped page stays. Nothing else holds a cache frame
+//! outside the lock: `read`, `write`, `truncate`, the sync and the fills copy
+//! to or from kernel buffers with the lock held, and a program is loaded
+//! through `read` and mapped through regions. Pages a mapping holds can keep
+//! the count above the limit.
 //!
 //! ## Read-write disk
 //!
@@ -312,6 +334,22 @@ record VfsState {
   /// The root of the mounted disk (`mountExt2`), null without a mount.
   static mut mounted: *mut Fs::Node = null;
 
+  /// The pages of `EXT2` files in a page cache, all files together: the
+  /// pages `cachePage` filled and nothing has taken out since.
+  static mut diskPages: u64 = 0;
+
+  /// How many of them the cache keeps before it evicts (`makeRoom`), in
+  /// pages. 8192 pages are 32 MiB, an eighth of the 256 MiB test machine.
+  static mut diskPageLimit: u64 = 8192;
+
+  /// Pages evicted so far, and how many of them were dirty and written back
+  /// first.
+  static mut evictedPages: u64 = 0;
+  static mut evictedDirtyPages: u64 = 0;
+
+  /// Write-backs of an eviction that failed: the page stayed.
+  static mut failedWriteBacks: u64 = 0;
+
   /// The VFS lock, rank `Lib::MutexRank::VFS`: guards the whole tree, the
   /// node data, every descriptor table and every current directory.
   static mut lock: Sched::Mutex;
@@ -393,9 +431,11 @@ namespace Fs::Vfs {
   /// calendar clock yet.
   const NO_CLOCK: u64 = 0;
 
-  /// The largest file: 64 MiB. Files live on the kernel heap, which holds at
-  /// most 256 MiB, and a write or a `truncate` past this is `TOO_LARGE`
-  /// before anything is allocated.
+  /// The largest file a write or a `truncate` makes: 64 MiB. Files live on
+  /// the kernel heap, which holds at most 256 MiB, and a write or a `truncate`
+  /// past this is `TOO_LARGE` before anything is allocated. A disk file made
+  /// larger by another system is read to its end (`pageLimit`); `read` at or
+  /// past the size is 0 at any offset.
   const MAX_FILE_SIZE: u64 = 0x4000000;
 
   /// The longest name of one component, as on Linux.
@@ -598,8 +638,9 @@ namespace Fs::Vfs {
 
   /// `pageFrame` with a status: on `OK` writes the frame to `result`.
   /// Returns `NO_MEMORY` when no frame or no heap is left, `INVALID` for a
-  /// node that is not a file or a page past `MAX_FILE_SIZE`, and `IO` when
-  /// the disk block of a disk file cannot be read; nothing changes then.
+  /// node that is not a file or a page past `pageLimit`, and `IO` when
+  /// the disk block of a disk file cannot be read, or a failed write-back
+  /// left the cache at its limit (`makeRoom`); nothing changes then.
   function cachePage(node: *mut Fs::Node, page: u64, result: *mut u64): u64 {
     requireLock();
 
@@ -610,7 +651,7 @@ namespace Fs::Vfs {
       return OK;
     }
 
-    if ((*node).kind != FILE || page >= MAX_FILE_SIZE / PAGE_SIZE) {
+    if ((*node).kind != FILE || page >= pageLimit(node)) {
       return INVALID;
     }
 
@@ -618,7 +659,15 @@ namespace Fs::Vfs {
       return NO_MEMORY;
     }
 
-    let frame: u64 = Mm::Pmm::allocateFrame();
+    if ((*node).backing == EXT2) {
+      let room: u64 = makeRoom();
+
+      if (room != OK) {
+        return room;
+      }
+    }
+
+    let frame: u64 = allocateCacheFrame();
 
     if (frame == Mm::Pmm::NO_FRAME) {
       return NO_MEMORY;
@@ -633,6 +682,7 @@ namespace Fs::Vfs {
       }
 
       *((*node).cache + page) = frame;
+      VfsState::diskPages += 1;
       *result = frame;
 
       return OK;
@@ -657,6 +707,179 @@ namespace Fs::Vfs {
     *result = frame;
 
     return OK;
+  }
+
+  /// The number of pages a file of `node`'s backing can have: a disk file
+  /// reaches the end of the reader's double indirect range (only writes stop
+  /// at `MAX_FILE_SIZE`), an in-memory file `MAX_FILE_SIZE`.
+  function pageLimit(node: *mut Fs::Node): u64 {
+    return (*node).backing == EXT2 ? Ext2::Reader::TRIPLE_START : MAX_FILE_SIZE / PAGE_SIZE;
+  }
+
+  /// A frame for a page of the cache. When none is free, evicts a batch of
+  /// disk pages (`evictionBatch`) and tries once more. Returns
+  /// `Mm::Pmm::NO_FRAME` when there is still none. The lock is held.
+  function allocateCacheFrame(): u64 {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame != Mm::Pmm::NO_FRAME) {
+      return frame;
+    }
+
+    let batch: u64 = evictionBatch();
+
+    evictDiskPages(VfsState::diskPages > batch ? VfsState::diskPages - batch : 0);
+
+    return Mm::Pmm::allocateFrame();
+  }
+
+  /// The pages one eviction takes out: an eighth of the limit, at least one,
+  /// so a file read page by page does not search the tree for every page.
+  function evictionBatch(): u64 {
+    let batch: u64 = VfsState::diskPageLimit / 8;
+
+    return batch == 0 ? 1 : batch;
+  }
+
+  /// Makes room for one more page of a disk file: when the cache holds the
+  /// limit, evicts down to the limit less `evictionBatch`. Returns `OK` when
+  /// the page may be cached (pages a mapping holds can keep the count at the
+  /// limit, which is not a failure) and `IO` when a write-back failed and
+  /// the cache is still at the limit. The lock is held.
+  function makeRoom(): u64 {
+    if (VfsState::diskPages < VfsState::diskPageLimit) {
+      return OK;
+    }
+
+    let status: u64 = evictDiskPages(VfsState::diskPageLimit - evictionBatch());
+
+    if (VfsState::diskPages >= VfsState::diskPageLimit && status != OK) {
+      return status;
+    }
+
+    return OK;
+  }
+
+  /// The pages of disk files in the page cache.
+  function cachedDiskPages(): u64 {
+    return VfsState::diskPages;
+  }
+
+  /// The most pages of disk files the cache keeps before it evicts.
+  function diskPageLimit(): u64 {
+    return VfsState::diskPageLimit;
+  }
+
+  /// Sets the limit (at least 1). A lower limit takes effect at the next
+  /// page that is cached, or at `evictDiskPages`. A self-test lowers it and
+  /// puts the old value back.
+  function setDiskPageLimit(limit: u64): void {
+    VfsState::diskPageLimit = limit == 0 ? 1 : limit;
+  }
+
+  /// The pages evicted since boot.
+  function evictedPageCount(): u64 {
+    return VfsState::evictedPages;
+  }
+
+  /// The pages evicted since boot that were dirty and written back first.
+  function evictedDirtyPageCount(): u64 {
+    return VfsState::evictedDirtyPages;
+  }
+
+  /// The write-backs of an eviction that failed since boot.
+  function failedWriteBackCount(): u64 {
+    return VfsState::failedWriteBacks;
+  }
+
+  /// Evicts pages of disk files until the cache holds at most `target`, or
+  /// no page is left that can go: a mapped page (a frame with more than the
+  /// cache's reference) stays, and so does a dirty page whose write-back
+  /// failed, which keeps its mark. Clean pages go first; dirty ones are
+  /// written back and then dropped. Returns `IO` when a failed write-back
+  /// left the cache above `target`, `OK` otherwise. The lock is held.
+  function evictDiskPages(target: u64): u64 {
+    requireLock();
+
+    let root: *mut Fs::Node = VfsState::mounted;
+
+    if (root == null || VfsState::diskPages <= target) {
+      return OK;
+    }
+
+    let mut failures: u64 = evictUnder(root, target, false);
+
+    if (VfsState::diskPages > target) {
+      failures += evictUnder(root, target, true);
+    }
+
+    return failures > 0 && VfsState::diskPages > target ? IO : OK;
+  }
+
+  /// `evictDiskPages` for the files under `node`, `node` included. Dirty
+  /// pages are written back and dropped only when `writeBack` is true.
+  /// Returns the write-backs that failed.
+  function evictUnder(node: *mut Fs::Node, target: u64, writeBack: boolean): u64 {
+    if ((*node).kind == FILE) {
+      return (*node).backing == EXT2 ? evictFrom(node, target, writeBack) : 0;
+    }
+
+    let mut failures: u64 = 0;
+    let mut child: *mut Fs::Node = (*node).firstChild;
+
+    while (child != null && VfsState::diskPages > target) {
+      failures += evictUnder(child, target, writeBack);
+      child = (*child).nextSibling;
+    }
+
+    return failures;
+  }
+
+  /// Evicts the pages of the disk file `node` that nothing holds, lowest
+  /// first, until the cache holds `target` pages: a page whose frame has
+  /// the cache's reference only. A dirty page is skipped unless `writeBack`,
+  /// and is written to its block before it is dropped; one that cannot be
+  /// written stays, dirty. Returns the write-backs that failed.
+  function evictFrom(node: *mut Fs::Node, target: u64, writeBack: boolean): u64 {
+    let mut failures: u64 = 0;
+    let mut page: u64 = 0;
+
+    while (page < (*node).cachePages && VfsState::diskPages > target) {
+      let frame: u64 = *((*node).cache + page);
+
+      if (frame != 0 && Mm::Pmm::referenceCount(frame) == 1) {
+        if (!isDirty(node, page)) {
+          uncachePage(node, page);
+          VfsState::evictedPages += 1;
+        } else if (writeBack) {
+          if (writeBackOne(node, page) == OK) {
+            uncachePage(node, page);
+            VfsState::evictedPages += 1;
+            VfsState::evictedDirtyPages += 1;
+          } else {
+            VfsState::failedWriteBacks += 1;
+            failures += 1;
+          }
+        }
+      }
+
+      page += 1;
+    }
+
+    return failures;
+  }
+
+  /// Takes page `page` of the cache of `node` out: its dirty mark goes, its
+  /// frame is given back (the cache's reference is the last one, the
+  /// callers check) and the entry is cleared. The page is not written.
+  function uncachePage(node: *mut Fs::Node, page: u64): void {
+    clearDirty(node, page);
+    Mm::Pmm::freeFrame(*((*node).cache + page));
+    *((*node).cache + page) = 0;
+
+    if ((*node).backing == EXT2) {
+      VfsState::diskPages -= 1;
+    }
   }
 
   /// Reads page `page` of the disk file `node` into `frame`: its disk
@@ -1087,12 +1310,10 @@ namespace Fs::Vfs {
       let frame: u64 = *((*node).cache + page);
 
       if (frame != 0) {
-        clearDirty(node, page);
-
         if (Mm::Pmm::referenceCount(frame) <= 1) {
-          Mm::Pmm::freeFrame(frame);
-          *((*node).cache + page) = 0;
+          uncachePage(node, page);
         } else {
+          clearDirty(node, page);
           Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), 0, PAGE_SIZE);
         }
       }
@@ -1121,25 +1342,48 @@ namespace Fs::Vfs {
     let mut page: u64 = 0;
 
     while (page < (*node).cachePages && (*node).dirtyPages > 0) {
-      if (isDirty(node, page)) {
-        let frame: u64 = *((*node).cache + page);
-        let mut block: u64 = 0;
-
-        if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, page, &mut block as *mut u64) != Ext2::Reader::OK) {
-          return IO;
-        }
-
-        if (block != 0 && frame != 0 && Ext2::Writer::writeData(fs, block, frame) != Ext2::Writer::OK) {
-          return IO;
-        }
-
-        clearDirty(node, page);
+      if (isDirty(node, page) && writeBackPage(fs, inode as *Ext2::Inode, node, page) != OK) {
+        return IO;
       }
 
       page += 1;
     }
 
     return OK;
+  }
+
+  /// Writes the dirty page `page` of the disk file `node`, whose inode is
+  /// `*inode`, to its block and clears its mark; a page whose block is gone
+  /// has nothing to write. Allocates nothing. Returns `OK` or `IO`; a
+  /// failure leaves the mark.
+  function writeBackPage(fs: *Ext2::FileSystem, inode: *Ext2::Inode, node: *mut Fs::Node, page: u64): u64 {
+    let frame: u64 = *((*node).cache + page);
+    let mut block: u64 = 0;
+
+    if (Ext2::Reader::blockOf(fs, inode, page, &mut block as *mut u64) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    if (block != 0 && frame != 0 && Ext2::Writer::writeData(fs, block, frame) != Ext2::Writer::OK) {
+      return IO;
+    }
+
+    clearDirty(node, page);
+
+    return OK;
+  }
+
+  /// `writeBackPage` for one page, reading the inode first (the eviction
+  /// path). Returns `OK` or `IO`.
+  function writeBackOne(node: *mut Fs::Node, page: u64): u64 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut VfsState::diskInode as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    return writeBackPage(fs, inode as *Ext2::Inode, node, page);
   }
 
   /// `writeBackNode` for every file under `node`, `node` included.
@@ -1437,6 +1681,10 @@ namespace Fs::Vfs {
 
       if (frame != 0) {
         Mm::Pmm::freeFrame(frame);
+
+        if ((*node).backing == EXT2) {
+          VfsState::diskPages -= 1;
+        }
       }
 
       index += 1;

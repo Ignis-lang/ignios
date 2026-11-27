@@ -10,7 +10,7 @@
 //! |-----------------|-----------------|-------------------------------------------------|
 //! | `Fs::Tar`       | `tar.ign`       | reads the members of a ustar archive, checked   |
 //! | `Fs::Initramfs` | `initramfs.ign` | finds the initramfs module and validates it     |
-//! | `Fs::Vfs`       | `vfs.ign`       | the file tree: lookup, create, read, write, truncate, remove, and for a disk file the page cache's dirty marks and `sync` |
+//! | `Fs::Vfs`       | `vfs.ign`       | the file tree: lookup, create, read, write, truncate, remove, and for a disk file the page cache's dirty marks, `sync` and the eviction of disk pages above a limit |
 //! | `Fs::Files`     | `files.ign`     | descriptor tables and open files, the console   |
 //! | `Fs::Tty`       | `tty.ign`       | line editing of the console: echo, Ctrl+D, wait |
 //! | `Fs::Pipes`     | `pipe.ign`      | pipes: the ring buffer, waits on both ends      |

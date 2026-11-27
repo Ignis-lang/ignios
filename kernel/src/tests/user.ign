@@ -349,14 +349,15 @@ namespace Tests::User {
 
   /// Runs `/bin/disktest`, which checks the ext2 disk mounted at `/disk`
   /// from ring 3, twice. The first run is the whole suite: it loads the
-  /// directories into nodes and fills the page cache of the files it reads,
-  /// which both keep (the cache never evicts), and on a read-write mount it
-  /// fills the disk, so it is checked for open files and pipes only; the
-  /// second (`disktest quick`, which leaves out the full disk) finds
-  /// everything loaded and the files of the first run on the disk, checks
-  /// and replaces them, and must take back exactly the frames (block cache
-  /// entries counted as the frames they hold), heap bytes and reservations
-  /// it used. Without a data disk the boot mounts nothing, and `disktest
+  /// directories into nodes and fills the page cache with the disk files it
+  /// reads and writes (the cache evicts the pages of disk files above its
+  /// limit, so it holds the pages of the last ones), and on a read-write
+  /// mount it fills the disk, so it is checked for open files and pipes
+  /// only; the second (`disktest quick`, which leaves out the full disk)
+  /// finds everything loaded and the files of the first run on the disk,
+  /// checks and replaces them, and must take back exactly the frames (block
+  /// cache entries and page cache pages of disk files counted as the frames
+  /// they hold), heap bytes and reservations it used. Without a data disk the boot mounts nothing, and `disktest
   /// absent` checks that `/disk` is missing. A data disk that is not the
   /// seeded image (`Tests::Seeded`, decision D10) skips the run.
   function runDisk(): void {
@@ -387,11 +388,9 @@ namespace Tests::User {
     Fs::Vfs::count(Fs::Vfs::root(), &mut nodesBefore as *mut u64, &mut bytesBefore as *mut u64);
     Fs::Vfs::unlock();
 
-    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount();
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
     let heapBefore: u64 = Mm::Heap::allocatedBytes();
     let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
-    let cached: u64 = cachedPages("/disk/hello.txt") + cachedPages("/disk/big") + cachedPages("/disk/huge")
-      + cachedPages("/disk/dir/sub/note.txt");
 
     expectDiskRun("disktest quick", pipesBefore, filesBefore);
 
@@ -410,12 +409,14 @@ namespace Tests::User {
     let heapAfter: u64 = Mm::Heap::allocatedBytes();
     let heapMoved: u64 = heapAfter > heapBefore ? heapAfter - heapBefore : heapBefore - heapAfter;
 
-    if (Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() != freeBefore || heapMoved > HEAP_SLACK
+    let freeAfter: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+
+    if (freeAfter != freeBefore || heapMoved > HEAP_SLACK
       || Mm::Pmm::reservedFrameCount() != reservedBefore || nodesAfter != nodesBefore || bytesAfter != bytesBefore) {
-      Drivers::Console::write("user test: frames and block cache entries before ");
+      Drivers::Console::write("user test: frames, block cache entries and disk pages before ");
       Drivers::Console::writeDecimal(freeBefore);
       Drivers::Console::write(" after ");
-      Drivers::Console::writeDecimal(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount());
+      Drivers::Console::writeDecimal(freeAfter);
       Drivers::Console::write(", heap bytes before ");
       Drivers::Console::writeDecimal(heapBefore);
       Drivers::Console::write(" after ");
@@ -437,13 +438,9 @@ namespace Tests::User {
     }
 
     if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
-      Drivers::Console::write("user: disktest passed, -EROFS for every change under /disk, ");
-      Drivers::Console::writeDecimal(cached);
-      Drivers::Console::writeLine(" disk pages stay in the page cache, a second run took no frame or heap byte");
+      Drivers::Console::writeLine("user: disktest passed, -EROFS for every change under /disk, a second run took no frame or heap byte");
     } else {
-      Drivers::Console::write("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, ");
-      Drivers::Console::writeDecimal(cached);
-      Drivers::Console::writeLine(" read pages stay in the page cache, a second run took no frame or heap byte");
+      Drivers::Console::write("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, 100 MiB of a sparse file read past the 64 MiB limit, a second run took no frame or heap byte");
     }
   }
 

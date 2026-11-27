@@ -26,6 +26,7 @@
 //! | `Tests::Ext2`         | `ext2.ign`          | the ext2 reader on the data disk: mount, root listing, lookups, direct/single/double indirect blocks, refused superblocks |
 //! | `Tests::Writer`       | `writer.ign`        | the ext2 writer: allocators, inode fields, a file grown through the double indirect range and truncated to 0, `NO_SPACE`, a 4-group layout, directory records, create, mkdir, unlink, rmdir, the subtree `/dir/kept` the host gate checks |
 //! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
+//! | `Tests::Eviction`     | `eviction.ign`      | disk pages evicted from the page cache: a lowered limit holds, mapped pages stay, an allocation failure evicts, dirty pages are written back, a failing disk keeps them, 400 MiB read with the default limit |
 //! | `Tests::Seeded`       | `seeded.ign`        | not a test: whether the data disk is the seeded image (its UUID), so the writer test, the three above and the disk run of `Tests::User` skip on any other disk |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
@@ -53,6 +54,7 @@ import _ from "./address_space";
 import _ from "./blocks";
 import _ from "./context";
 import _ from "./cpu_local";
+import _ from "./eviction";
 import _ from "./ext2";
 import _ from "./file_mapping";
 import _ from "./heap";
