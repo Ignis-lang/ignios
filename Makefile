@@ -404,6 +404,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: block self-test ok, 64 sectors written and read back' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block interrupt self-test ok, [0-9]* interrupts for 16 requests, [0-9]* woke a parked waiter, [0-9]* extra reads' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block polling self-test ok' $(SERIAL_LOG) \
+			&& grep -q '^virtio: block delayed completion self-test ok' $(SERIAL_LOG) \
+			&& ! grep -q 'request timed out' $(SERIAL_LOG) \
 			&& grep -q '^virtio: block broken disk self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^virtio: remote wake self-test \(ok, [0-9]* waiters parked on another processor woke\|skipped, one processor\)' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \

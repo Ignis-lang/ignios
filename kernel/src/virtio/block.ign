@@ -26,16 +26,27 @@
 //!
 //! `submit` fills the descriptors and publishes the chain (ring entry, fence,
 //! `avail.idx`, fence, notify). `wait` waits until `used.idx` moves past the
-//! last seen value, at most `TIMEOUT_TICKS` ticks, and then reads the status
-//! byte. `request` is the two under the disk's mutex
+//! last seen value, at most the request deadline (`TIMEOUT_TICKS`, 30 s), and
+//! then reads the status byte. `request` is the two under the disk's mutex
 //! (`Lib::MutexRank::VIRTIO_BLOCK`); it checks that the disk is usable again
 //! once it holds the mutex, so a request queued behind one that timed out
 //! returns `NOT_READY` instead of reaching the device.
 //!
 //! ## Deadlines
 //!
+//! The request deadline is 30 s (`TIMEOUT_TICKS` ticks at 100 Hz, the default
+//! of Linux's block layer). A request that the host answers late, because its
+//! `fsync` of the image waits for other writers on a loaded machine, takes
+//! longer than a second without being lost, and a disk that timed out is
+//! unusable for the rest of the boot (see "Interrupts"), so the deadline must
+//! be one a stalled host rarely reaches. It lives in a variable
+//! (`timeoutTicks`, `setTimeoutTicks`) that a self-test lowers for its own
+//! requests and restores; nothing else changes it. `request` prints a line
+//! with the disk, the request type, the sector and the time waited when a
+//! request times out, and `wait` reads the variable once, at its start.
+//!
 //! Every deadline is a `Time::Timer::cycleDeadline`: a time stamp counter
-//! value `TIMEOUT_TICKS` ticks ahead, at the rate the timer calibration
+//! value as many ticks ahead as the request deadline, at the rate the timer calibration
 //! measured. The tick counter moves only while CPU 0 takes interrupts, and
 //! the boot thread runs with them off, so a tick deadline would never
 //! expire there and a stuck device would hang the boot; the TSC advances
@@ -85,7 +96,7 @@
 //! processor runs a thread, the waiter is ready but queued behind the
 //! slices of the others (`TIME_SLICE_TICKS`), as any woken thread is. The
 //! tick deadline below is therefore only about a request that never
-//! completes: its `TIMEOUT` arrives `TIMEOUT_TICKS` plus at most one or two
+//! completes: its `TIMEOUT` arrives the request deadline plus at most one or two
 //! ticks after the submit, since `wakeSleepers` on every processor's tick
 //! ends the park at tick `wakeTick + 1`, which is past the cycle deadline.
 //!
@@ -103,10 +114,13 @@
 //!
 //! ## Test Hooks
 //!
-//! `markBroken` makes the disk unusable, as a timeout does (every request is
-//! `NOT_READY`); `markWritesBroken` makes only the writes fail (`IOERR`), so
-//! reads, FLUSH and the block cache's hits keep working. `writeCount` and
-//! `lastWriteSector` count the completed writes and name the last one, so a
+//! `setTimeoutTicks` sets the request deadline and returns the old one, to be
+//! put back. `holdNotify` makes `submit` leave the notify write out, so the
+//! device does not see the request until `kick` writes it: a test can delay a
+//! completion by a chosen time. `markBroken` makes the disk unusable, as a
+//! timeout does (every request is `NOT_READY`); `markWritesBroken` makes only
+//! the writes fail (`IOERR`), so reads, FLUSH and the block cache's hits keep
+//! working. `writeCount` and `lastWriteSector` count the completed writes and name the last one, so a
 //! test can tell in which order the disk saw blocks written by different
 //! paths (file data pages and the block cache).
 //!
@@ -196,6 +210,13 @@ record VirtioBlockState {
   /// 1 while writes to the disk fail (`markWritesBroken`), reads working.
   static mut writesBroken: u8[4];
 
+  /// 1 while `submit` leaves the notify write out (`holdNotify`).
+  static mut notifyHeld: u8[4];
+
+  /// The request deadline in ticks: `TIMEOUT_TICKS` from `start`, lowered by
+  /// the self-tests for their own requests (`setTimeoutTicks`).
+  static mut timeoutTicks: u64 = 0;
+
   /// Per disk, for the self-tests: the write requests that completed and
   /// the first sector of the last one.
   static mut writes: u64[4];
@@ -237,9 +258,9 @@ namespace Virtio::Block {
   /// Value the status byte holds until the device writes it.
   const STATUS_PENDING: u8 = 0xFF;
 
-  /// Ticks `wait` waits before it gives up (1 s at 100 Hz), measured on the
-  /// time stamp counter (see "Deadlines").
-  const TIMEOUT_TICKS: u64 = 100;
+  /// Ticks `wait` waits before it gives up by default (30 s at 100 Hz),
+  /// measured on the time stamp counter (see "Deadlines").
+  const TIMEOUT_TICKS: u64 = 3000;
 
   /// The interrupt vector of every disk in interrupt mode, the first free
   /// one after the shootdown IPI (0x33).
@@ -251,6 +272,7 @@ namespace Virtio::Block {
   /// Starts every virtio-blk device, reads its serial, and prints the boot
   /// log. Call once on the boot thread with the timer running.
   function start(): void {
+    VirtioBlockState::timeoutTicks = TIMEOUT_TICKS;
     Virtio::Device::startAll();
 
     if (Virtio::Device::count() == 0) {
@@ -372,8 +394,14 @@ namespace Virtio::Block {
       return NOT_READY;
     }
 
+    let started: u64 = Arch::Cpu::readTimestamp();
+
     submit(disk, kind, sector, buffer, length);
     let result: u64 = wait(disk);
+
+    if (result == TIMEOUT) {
+      reportTimeout(disk, kind, sector, Arch::Cpu::readTimestamp() - started);
+    }
 
     if (kind == T_OUT && result == OK) {
       VirtioBlockState::writes[disk] += 1;
@@ -383,6 +411,35 @@ namespace Virtio::Block {
     Sched::Mutex::unlock(lock);
 
     return result;
+  }
+
+  /// Prints the line that says a request timed out and the disk is unusable
+  /// from now on: the disk, the request type, its sector and how long it
+  /// waited, in milliseconds.
+  function reportTimeout(disk: u64, kind: u32, sector: u64, cycles: u64): void {
+    let held: boolean = Drivers::Console::acquire();
+
+    Drivers::Console::putText("virtio: blk ");
+    Virtio::Device::putLocation(Virtio::Device::pciIndex(disk));
+    Drivers::Console::putText(" request timed out, disk unusable: ");
+
+    if (kind == T_IN) {
+      Drivers::Console::putText("read");
+    } else if (kind == T_OUT) {
+      Drivers::Console::putText("write");
+    } else if (kind == T_FLUSH) {
+      Drivers::Console::putText("flush");
+    } else {
+      Drivers::Console::putText("identify");
+    }
+
+    Drivers::Console::putText(" sector ");
+    Drivers::Console::putDecimal(sector);
+    Drivers::Console::putText(" waited ");
+    Drivers::Console::putDecimal(cycles * 1000 / (Time::Timer::cyclesPerTick() * Time::Timer::FREQUENCY));
+    Drivers::Console::putText(" ms");
+    Drivers::Console::put(Drivers::Console::NEWLINE);
+    Drivers::Console::release(held);
   }
 
   /// Fills the header, the status and the descriptor chain, and publishes
@@ -414,7 +471,11 @@ namespace Virtio::Block {
       Virtio::Device::setDescriptor(disk, 2, frame + STATUS_OFFSET, 1, writable, 0);
     }
 
-    Virtio::Device::publish(disk, 0);
+    Virtio::Device::enqueue(disk, 0);
+
+    if (VirtioBlockState::notifyHeld[disk] == 0) {
+      Virtio::Device::notify(disk);
+    }
   }
 
   /// Waits for the request `submit` published, asleep in interrupt mode and
@@ -423,11 +484,12 @@ namespace Virtio::Block {
   /// next `wait` would take it for its own, so the disk is marked unusable.
   function wait(disk: u64): u64 {
     let expected: u16 = VirtioBlockState::lastUsed[disk] + 1;
-    let deadline: u64 = Time::Timer::cycleDeadline(TIMEOUT_TICKS);
+    let limit: u64 = VirtioBlockState::timeoutTicks;
+    let deadline: u64 = Time::Timer::cycleDeadline(limit);
     let mut done: boolean = false;
 
     if (usesInterrupt(disk)) {
-      done = sleepUntilUsed(disk, expected, Time::Timer::ticks() + TIMEOUT_TICKS, deadline);
+      done = sleepUntilUsed(disk, expected, Time::Timer::ticks() + limit, deadline);
     } else {
       done = pollUntilUsed(disk, expected, deadline);
     }
@@ -588,6 +650,35 @@ namespace Virtio::Block {
     Sched::Mutex::unlock(lock);
 
     return result;
+  }
+
+  /// The request deadline in ticks.
+  function timeoutTicks(): u64 {
+    return VirtioBlockState::timeoutTicks;
+  }
+
+  /// Test hook: sets the request deadline to `ticks` (more than 0) and
+  /// returns the old one, which the caller puts back. Call it with no
+  /// request in flight.
+  function setTimeoutTicks(ticks: u64): u64 {
+    let old: u64 = VirtioBlockState::timeoutTicks;
+
+    VirtioBlockState::timeoutTicks = ticks;
+
+    return old;
+  }
+
+  /// Test hook: while `on`, `submit` publishes a request without the notify
+  /// write, so the device leaves it alone until `kick`. Call it with no
+  /// request in flight.
+  function holdNotify(disk: u64, on: boolean): void {
+    VirtioBlockState::notifyHeld[disk] = on ? 1 : 0;
+  }
+
+  /// Test hook: writes the notify register of `disk`, so the device takes
+  /// the request a held `submit` published.
+  function kick(disk: u64): void {
+    Virtio::Device::notify(disk);
   }
 
   /// Test hook: marks `disk` unusable (`on`), as a timeout does, or usable

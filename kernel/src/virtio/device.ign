@@ -230,8 +230,16 @@ namespace Virtio::Device {
   }
 
   /// Makes the chain at descriptor `head` available and notifies the device:
-  /// the ring entry, a fence, the new index, a fence, the notify write.
+  /// `enqueue`, then `notify`.
   function publish(device: u64, head: u16): void {
+    enqueue(device, head);
+    notify(device);
+  }
+
+  /// Makes the chain at descriptor `head` available without notifying the
+  /// device: the ring entry, a fence, the new index, a fence. The device
+  /// does not look at the queue until `notify`.
+  function enqueue(device: u64, head: u16): void {
     let avail: u64 = queueBase(device) + AVAIL_OFFSET;
     let size: u64 = VirtioDeviceState::queueSizes[device] as u64;
     let index: u16 = @readVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 2));
@@ -240,6 +248,10 @@ namespace Virtio::Device {
     Arch::Cpu::fence();
     @writeVolatile<u16>(@pointerFromInteger<*mut u16>(avail + 2), index + 1);
     Arch::Cpu::fence();
+  }
+
+  /// Writes the queue's notify register: the device looks at the queue.
+  function notify(device: u64): void {
     @writeVolatile<u16>(@pointerFromInteger<*mut u16>(VirtioDeviceState::notifyAddresses[device]), 0);
   }
 

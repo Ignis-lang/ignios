@@ -54,8 +54,11 @@
 //! and the read past the end; the disk must raise no interrupt meanwhile.
 //! Then `Virtio::Block::waitWithoutRequest` waits for a completion nobody
 //! submitted, once polling and once in interrupt mode, still with
-//! interrupts off: each must return TIMEOUT after `TIMEOUT_TICKS` worth of
-//! time stamp counts and before three times that. A tick deadline never
+//! interrupts off: each must return TIMEOUT after the request deadline's worth
+//! of time stamp counts and before three times that. The deadline is 30 s
+//! (`Virtio::Block::TIMEOUT_TICKS`); the test lowers it to 1 s
+//! (`TIMEOUT_TEST_TICKS`) with `Virtio::Block::setTimeoutTicks` for these two
+//! waits and puts the old value back, so the boot does not wait 60 s. A tick deadline never
 //! expires here, because the tick counter does not move with interrupts
 //! off; the driver's deadlines are on the time stamp counter.
 //!
@@ -85,6 +88,21 @@
 //!
 //! ```text
 //!   virtio: remote wake self-test ok, N waiters parked on another processor woke after a median of M cycles, third quartile Q, worst W, a tick is T
+//! ```
+//!
+//! ## Delayed Completion
+//!
+//! `Virtio::Block::holdNotify` makes the driver publish a request without the
+//! notify write, and a thread writes it (`Virtio::Block::kick`) after
+//! `DELAY_TICKS` ticks: the device answers that much later than the submit. With
+//! the deadline lowered to `DELAY_DEADLINE_TICKS`, a read the device answers
+//! after `DELAY_TICKS` must return OK (not TIMEOUT), take at least that long,
+//! and leave the disk usable and the deadline as it was. A request that the
+//! host answers after more than a second at the real deadline of 30 s is the
+//! same case scaled up; the test does not wait that long.
+//!
+//! ```text
+//!   virtio: block delayed completion self-test ok
 //! ```
 //!
 //! ## Broken Disk
@@ -136,6 +154,14 @@ namespace Tests::VirtioBlock {
 
   /// Sectors the test writes and reads.
   const TEST_SECTORS: u64 = 64;
+
+  /// The deadline the two timeout waits of `checkTimeout` run with: 1 s.
+  const TIMEOUT_TEST_TICKS: u64 = 100;
+
+  /// `checkDelayedCompletion`: the deadline of its read, and the time the
+  /// device is made to take.
+  const DELAY_DEADLINE_TICKS: u64 = 50;
+  const DELAY_TICKS: u64 = 10;
 
   /// Most one-sector reads `readUntilParked` tries.
   const MAX_EXTRA_READS: u64 = 256;
@@ -231,6 +257,7 @@ namespace Tests::VirtioBlock {
     Drivers::Console::release(held);
 
     checkPolling(disk);
+    checkDelayedCompletion(disk);
     checkBrokenQueue(disk);
   }
 
@@ -289,7 +316,8 @@ namespace Tests::VirtioBlock {
       @panic("virtio self-test: the timeout check runs in the wrong mode");
     }
 
-    let limit: u64 = Virtio::Block::TIMEOUT_TICKS * Time::Timer::cyclesPerTick();
+    let saved: u64 = Virtio::Block::setTimeoutTicks(TIMEOUT_TEST_TICKS);
+    let limit: u64 = Virtio::Block::timeoutTicks() * Time::Timer::cyclesPerTick();
     let start: u64 = Arch::Cpu::readTimestamp();
 
     if (Virtio::Block::waitWithoutRequest(disk) != Virtio::Block::TIMEOUT) {
@@ -297,6 +325,12 @@ namespace Tests::VirtioBlock {
     }
 
     let elapsed: u64 = Arch::Cpu::readTimestamp() - start;
+
+    Virtio::Block::setTimeoutTicks(saved);
+
+    if (saved != Virtio::Block::TIMEOUT_TICKS || Virtio::Block::timeoutTicks() != Virtio::Block::TIMEOUT_TICKS) {
+      @panic("virtio self-test: the request deadline is not the default outside the timeout checks");
+    }
 
     if (elapsed < limit || elapsed > 3 * limit) {
       @panic("virtio self-test: a wait with nothing submitted did not end at its deadline");
@@ -481,6 +515,61 @@ namespace Tests::VirtioBlock {
       *(base + inner) = value;
       outer += 1;
     }
+  }
+
+  /// A read that the device answers `DELAY_TICKS` after the submit, with a
+  /// deadline of `DELAY_DEADLINE_TICKS`, must succeed: the driver waits for
+  /// the deadline in force, not for a fixed time. The disk must be usable
+  /// afterwards and the deadline back to its default.
+  function checkDelayedCompletion(disk: u64): void {
+    if (Virtio::Block::timeoutTicks() != Virtio::Block::TIMEOUT_TICKS) {
+      @panic("virtio self-test: the request deadline is not the default before the delayed completion check");
+    }
+
+    VirtioBlockTestState::disk = disk;
+
+    let saved: u64 = Virtio::Block::setTimeoutTicks(DELAY_DEADLINE_TICKS);
+
+    Virtio::Block::holdNotify(disk, true);
+
+    let kicker: u64 = Sched::Scheduler::spawn(Arch::ContextAsm::ignis_function_address(delayedKicker), 0);
+
+    if (kicker == Sched::Thread::NO_THREAD) {
+      @panic("virtio self-test: no thread for the delayed completion test");
+    }
+
+    let start: u64 = Arch::Cpu::readTimestamp();
+    let result: u64 = Virtio::Block::read(disk, 0, 1, scratchFrame());
+    let elapsed: u64 = Arch::Cpu::readTimestamp() - start;
+
+    Virtio::Block::holdNotify(disk, false);
+    Sched::Scheduler::join(kicker);
+    Virtio::Block::setTimeoutTicks(saved);
+
+    if (result != Virtio::Block::OK) {
+      @panic("virtio self-test: a read the device answered late, inside the deadline, did not succeed");
+    }
+
+    if (elapsed < (DELAY_TICKS - 1) * Time::Timer::cyclesPerTick()) {
+      @panic("virtio self-test: the delayed read returned before the device was told about it");
+    }
+
+    if (!Virtio::Block::isReady(disk) || Virtio::Block::timeoutTicks() != Virtio::Block::TIMEOUT_TICKS) {
+      @panic("virtio self-test: the delayed completion left the disk unusable or the deadline changed");
+    }
+
+    if (Virtio::Block::read(disk, 0, 1, scratchFrame()) != Virtio::Block::OK) {
+      @panic("virtio self-test: the disk did not read after the delayed completion");
+    }
+
+    Drivers::Console::writeLine("virtio: block delayed completion self-test ok");
+  }
+
+  /// Sleeps `DELAY_TICKS` ticks, then tells the device about the request
+  /// `checkDelayedCompletion` published.
+  function delayedKicker(argument: u64): void {
+    Sched::Scheduler::sleep(DELAY_TICKS);
+    Virtio::Block::kick(VirtioBlockTestState::disk);
   }
 
   /// A reader queued on the disk's mutex while another thread marks the
