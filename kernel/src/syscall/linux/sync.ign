@@ -10,7 +10,7 @@
 //! | `sync()`        | writes every dirty page of the disk's files, then every dirty block in ascending order, then a FLUSH (`Fs::Files::syncAll`) | none: always 0 |
 //! | `fsync(fd)`     | the dirty pages of that file, then the same blocks and FLUSH (`Fs::Files::sync`) | `-EBADF`, `-EINVAL` for the console or a pipe, `-EIO` |
 //! | `fdatasync(fd)` | the same as `fsync`: the metadata that locates the data is needed anyway | as `fsync` |
-//! | `ftruncate(fd, length)` | cuts or extends the file open for writing to `length` bytes | `-EBADF`, `-EISDIR`, `-EINVAL`, `-EFBIG`, `-ENOSPC`, `-EROFS`, `-EIO`, `-EBUSY` |
+//! | `ftruncate(fd, length)` | cuts or extends the file open for writing to `length` bytes | `-EINVAL`, `-EBADF`, `-EFBIG`, `-ENOSPC`, `-EROFS`, `-EIO`, `-EBUSY` |
 //!
 //! None of the sync calls marks the superblock clean: that is the sync of
 //! `reboot` (`Syscall::Core::syncForPower`). A file that lives in memory has
@@ -21,11 +21,13 @@
 //! tries again. `fsync` and `fdatasync` report the failure with `-EIO`, and so
 //! does the native `SYNC` (`/bin/sync` prints it).
 //!
-//! `ftruncate` checks, in Linux's order, the descriptor (`-EBADF`), a
-//! directory (`-EISDIR`), a descriptor that is not open for writing or not a
-//! regular file (`-EINVAL`), a negative length (`-EINVAL`) and then the file
-//! system: `-EFBIG` past 64 MiB, `-EBUSY` for a file a running program maps,
-//! `-EROFS` for a file of a read-only disk or one with more than one link.
+//! `ftruncate` checks, in Linux's order, a negative length (`-EINVAL`, before
+//! the descriptor, so a descriptor that is not open with a negative length is
+//! `-EINVAL` too), the descriptor (`-EBADF`), a descriptor that is not a
+//! regular file or not open for writing (`-EINVAL`; a directory is `-EINVAL`,
+//! not `-EISDIR`, as on Linux) and then the file system: `-EFBIG` past 64 MiB,
+//! `-EBUSY` for a file a running program maps, `-EROFS` for a file of a
+//! read-only disk or one with more than one link.
 
 import Drivers from "@drivers";
 import Fs from "@fs";

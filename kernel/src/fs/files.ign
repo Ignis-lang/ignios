@@ -787,23 +787,25 @@ namespace Fs::Files {
   }
 
   /// Cuts or extends the file open as `descriptor` of `table` to `length`
-  /// bytes (`Fs::Vfs::truncate`), as `ftruncate` does. Returns
-  /// `BAD_DESCRIPTOR`, `IS_DIRECTORY` for a directory, `INVALID` for
-  /// anything that is not a regular file, for a descriptor not open for
-  /// writing and for a `length` of 2^63 or more, and the `Fs::Vfs::truncate`
-  /// codes.
+  /// bytes (`Fs::Vfs::truncate`), as `ftruncate` does, checking in Linux's
+  /// order: `INVALID` for a `length` of 2^63 or more (a negative length),
+  /// even for a descriptor that is not open, then `BAD_DESCRIPTOR`, then
+  /// `INVALID` again for anything that is not a regular file (a directory
+  /// included, which is not `IS_DIRECTORY` here: `open` with `TRUNCATE` is
+  /// the call that gives that) and for a descriptor not open for writing,
+  /// then the `Fs::Vfs::truncate` codes.
   function truncate(table: u64, descriptor: u64, length: u64): u64 {
+    if ((length as i64) < 0) {
+      return Fs::Vfs::INVALID;
+    }
+
     Fs::Vfs::lock();
 
     let file: *mut Fs::OpenFile = getLocked(table, descriptor);
     let mut status: u64 = BAD_DESCRIPTOR;
 
     if (file != null) {
-      if ((*file).kind != NODE) {
-        status = Fs::Vfs::INVALID;
-      } else if ((*(*file).node).kind == Fs::Vfs::DIRECTORY) {
-        status = Fs::Vfs::IS_DIRECTORY;
-      } else if ((*(*file).node).kind != Fs::Vfs::FILE || ((*file).flags & WRITE) == 0 || (length as i64) < 0) {
+      if ((*file).kind != NODE || (*(*file).node).kind != Fs::Vfs::FILE || ((*file).flags & WRITE) == 0) {
         status = Fs::Vfs::INVALID;
       } else {
         status = Fs::Vfs::truncate((*file).node, length);

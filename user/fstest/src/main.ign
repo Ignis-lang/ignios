@@ -34,7 +34,7 @@
 //! | 162-163 | `dup2(fd, fd)` is `fd`; a bad old descriptor or a new one past 255 is `-EBADF`; `dup2` to 200 grows the table; `dup3(fd, fd)` and `dup3` with a flag other than `O_CLOEXEC` are `-EINVAL` |
 //! | 164-165 | a write of 8192 bytes to a pipe, more than it holds, returns 8192 while a thread reads every byte in order |
 //! | 166    | an open `/dev/console` keeps its node: removing it is `-EBUSY` |
-//! | 250-259 | `fsync`, `fdatasync` and `sync` of a file in memory are 0; `fsync` of a bad descriptor is `-EBADF`, of the console and of a pipe end `-EINVAL`; `ftruncate` cuts a file (the bytes after the cut read as zeros when it grows again) and extends it; for a descriptor not open for writing it is `-EINVAL`, for a directory `-EISDIR`, for a negative length `-EINVAL`, past 64 MiB `-EFBIG`, for a bad descriptor `-EBADF`, and each leaves the size |
+//! | 250-260 | `fsync`, `fdatasync` and `sync` of a file in memory are 0; `fsync` of a bad descriptor is `-EBADF`, of the console and of a pipe end `-EINVAL`; `ftruncate` cuts a file (the bytes after the cut read as zeros when it grows again) and extends it; for a descriptor not open for writing it is `-EINVAL`, for a directory `-EINVAL` (as on Linux), for a negative length `-EINVAL`, also for a bad descriptor (260: Linux checks the length first), past 64 MiB `-EFBIG`, for a bad descriptor with a valid length `-EBADF`, and each leaves the size |
 //! | 130-138 | `unlinkat`: a file, then `-ENOENT`; a directory without `AT_REMOVEDIR` `-EISDIR`; a non-empty one `-ENOTEMPTY`; an open one `-EBUSY`, then 0 once closed; a file with `AT_REMOVEDIR` `-ENOTDIR`; `/` and an unknown flag `-EINVAL`; a file named with a trailing `/` `-ENOTDIR`; an open file `-EBUSY` |
 //!
 //! The exit status is the number of the first check that failed, 0 when all
@@ -442,10 +442,12 @@ function checkSyncAndTruncate(): void {
   let directory: i64 = Sys::open("/fstest" as *u8, Sys::O_RDONLY | Sys::O_DIRECTORY, 0);
 
   expect(Sys::truncate(reader as u64, 5), 0 - Sys::EINVAL, 256);
-  expect(Sys::truncate(directory as u64, 5), 0 - Sys::EISDIR, 256);
+  expect(Sys::truncate(directory as u64, 5), 0 - Sys::EINVAL, 256);
+  expect(Sys::truncate(directory as u64, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 256);
   expect(Sys::truncate(file as u64, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 257);
   expect(Sys::truncate(file as u64, 0x4000001), 0 - Sys::EFBIG, 258);
   expect(Sys::truncate(99, 5), 0 - Sys::EBADF, 259);
+  expect(Sys::truncate(99, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 260);
   expect(Sys::fstat(file as u64, stat()), 0, 259);
   expect(word(stat(), 48) as i64, 0, 259);
   expect(Sys::close(reader as u64), 0, 259);

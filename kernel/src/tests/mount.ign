@@ -760,6 +760,8 @@ namespace Tests::Mount {
     must((*node).size == 1, "ftruncate did not cut the file");
     Fs::Vfs::unlock();
     expect(Fs::Files::truncate(TABLE, 9, 1), Fs::Files::BAD_DESCRIPTOR, "ftruncate of a descriptor that is not open");
+    expect(Fs::Files::truncate(TABLE, 9, 0xFFFFFFFFFFFFFFFF), Fs::Vfs::INVALID, "ftruncate to a negative length of a descriptor that is not open");
+    expect(Fs::Files::truncate(TABLE, descriptor, 0x8000000000000000), Fs::Vfs::INVALID, "ftruncate to a negative length");
 
     expect(Fs::Files::close(TABLE, descriptor), Fs::Vfs::OK, "close");
     expect(Fs::Files::remove(Fs::Vfs::root(), path as *u8, 16, false), Fs::Vfs::OK, "remove of the descriptor file");

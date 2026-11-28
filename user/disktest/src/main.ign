@@ -78,7 +78,7 @@
 //! | Status  | Check                                                                |
 //! |---------|----------------------------------------------------------------------|
 //! | 100-109 | `mkdir` (and `-EEXIST`), `open` with `O_CREAT \| O_EXCL` (size 0, mode 0644, an inode), `write`, `lseek` and `read` back, `O_CREAT` of an existing name opens it, `O_APPEND` writes at the end whatever the offset, an overwrite in the middle, a write past the end with its hole reading zeros |
-//! | 110-119 | `O_TRUNC`; `ftruncate` down and up: the bytes between the cut and the old end read as zeros when the file grows again (the tail of a page); `-EINVAL` for a descriptor not open for writing and for a negative length, `-EISDIR` for a directory, `-EBADF`, `-EFBIG` past 64 MiB, each leaving the size |
+//! | 110-119 | `O_TRUNC`; `ftruncate` down and up: the bytes between the cut and the old end read as zeros when the file grows again (the tail of a page); `-EINVAL`, as on Linux, for a descriptor not open for writing, for a directory (116) and for a negative length (117, also for a descriptor that is not open: 119), `-EBADF`, `-EFBIG` past 64 MiB, each leaving the size |
 //! | 120-139 | a file of 1100 blocks and 123 bytes written in pieces of 3000 bytes crosses the direct (blocks 0-11), single indirect (12-1035) and double indirect (1036 on) ranges and reads back byte for byte; cut to 12 blocks and a byte and grown again, the new part reads zeros; the middle rewritten; `unlink` |
 //! | 140-149 | a file with holes: a write at block 1500 (double indirect) leaves blocks 0-1499 as zeros, more writes in the direct and the single indirect range; a write ending at 64 MiB works, one byte more is `-EFBIG` and changes nothing; the last 4 bytes read back |
 //! | 150-189 | errno: `-ENOENT` (open, `O_CREAT`, `mkdir`, `unlink` and `rmdir` of what is not there), `-ENOTDIR` (a file used as a directory by `open`, `O_CREAT`, `mkdir`, `unlink`, and `rmdir` of a file, a trailing slash), `-EISDIR` (`O_WRONLY`, `O_CREAT`, `unlink` of a directory), `-ENOTEMPTY` (the directory and its file stay), `-EEXIST`, `-ENAMETOOLONG` (256 bytes; 255 work), `-EBUSY` (`unlink` of an open and of a mapped file, `rmdir` of the current directory, `rmdir /disk`), a writable `MAP_SHARED` mapping of a disk file is `-ENODEV` and a private one never reaches the file |
@@ -1141,10 +1141,12 @@ function checkTruncate(): void {
   let directory: u64 = openRead("/disk/work", 115);
 
   expect(Sys::truncate(reader, 10), 0 - Sys::EINVAL, 115);
-  expect(Sys::truncate(directory, 10), 0 - Sys::EISDIR, 116);
+  expect(Sys::truncate(directory, 10), 0 - Sys::EINVAL, 116);
+  expect(Sys::truncate(directory, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 116);
   expect(Sys::truncate(writer, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 117);
   expect(Sys::truncate(writer, MAX_FILE + 1), 0 - Sys::EFBIG, 118);
   expect(Sys::truncate(99, 10), 0 - Sys::EBADF, 119);
+  expect(Sys::truncate(99, 0xFFFFFFFFFFFFFFFF), 0 - Sys::EINVAL, 119);
   expect(sizeOf(writer, 119) as i64, 5000, 119);
   Sys::close(reader);
   Sys::close(directory);

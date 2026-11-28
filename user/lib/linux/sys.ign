@@ -694,7 +694,10 @@ export namespace Sys {
   }
 
   /// `ftruncate(descriptor, length)`: cuts or extends the file open for
-  /// writing to `length` bytes. 0 or -errno.
+  /// writing to `length` bytes. 0 or -errno: `-EINVAL` for a negative
+  /// `length` (whatever the descriptor), for a descriptor that is not a
+  /// regular file (a directory) or not open for writing, `-EBADF`, `-EFBIG`
+  /// past 64 MiB.
   function truncate(descriptor: u64, length: u64): i64 {
     return call2(FTRUNCATE, descriptor, length);
   }
