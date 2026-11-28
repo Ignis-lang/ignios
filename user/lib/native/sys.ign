@@ -571,8 +571,23 @@ export namespace Sys {
     return portable(call2(UNMAP, address, size));
   }
 
-  /// `EXIT(status)`. Does not return.
+  /// The status `exit` ends a process with when it is given one above
+  /// `MAX_EXIT_STATUS`.
+  const BAD_EXIT_STATUS: u64 = 255;
+
+  /// The largest status that reaches the parent as given: the kernel keeps
+  /// 8 bits.
+  const MAX_EXIT_STATUS: u64 = 255;
+
+  /// `EXIT(status)`. Does not return. A status above `MAX_EXIT_STATUS` would
+  /// be cut to 8 bits and read as another one, so the call writes a line to
+  /// standard output and ends with `BAD_EXIT_STATUS` instead.
   function exit(status: u64): never {
+    if (status > MAX_EXIT_STATUS) {
+      write(STDOUT, "sys: exit status above 255 would be cut to 8 bits and name another check\n" as *u8, 73);
+      call1(EXIT, BAD_EXIT_STATUS);
+    }
+
     call1(EXIT, status);
 
     while (true) {

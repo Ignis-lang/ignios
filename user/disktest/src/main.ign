@@ -12,14 +12,17 @@
 //! | `quick`   | the same without the full-disk checks (200-219), which take most of the time; `Tests::User` runs it second, to check that a run leaks nothing |
 //! | `persist` | the two-boot check: the role comes from the disk. Without `/disk/dir/persist` it writes that tree, syncs and exits; with it, it checks every byte, removes it and syncs (checks 230-249) |
 //! | `absent`  | only checks that `/disk` does not exist (a boot without the data disk mounts nothing) and exits 0, or 1 when it does exist |
-//! | `compat`  | the image `make compattest` boots (`scripts/compatgate.sh`): changes a directory that has an htree index and unlinks files that carry extended attributes, then syncs (checks 300-309); `Tests::User` runs it for the data disk that has the UUID of the compat image (`Tests::Seeded::isCompat`) |
+//! | `compat`  | the image `make compattest` boots (`scripts/compatgate.sh`): changes a directory that has an htree index and unlinks files that carry extended attributes, then syncs (checks 24-29 and 34-38); `Tests::User` runs it for the data disk that has the UUID of the compat image (`Tests::Seeded::isCompat`) |
+//!
+//! The kernel keeps 8 bits of an exit status, so every check number is below
+//! 255: `Sys::exit` ends with 255 and prints a line for a larger one.
 //!
 //! The mount selects the suite, from what the program finds on the disk: the
 //! image `make journaltest` boots has a file `/disk/dir/read-only` (and a
 //! journal, so the kernel mounts it read-only) and gets the read-only suite,
 //! checks 10-85; any other image is mounted read-write and gets the
 //! read-write suite, which runs the reads (10-58), then 60-71 and 76-78 as far as they hold
-//! on a writable mount, then 100-249. A suite that finds the other mount's
+//! on a writable mount, then 24 and 100-253. A suite that finds the other mount's
 //! behaviour fails.
 //!
 //! ## The seeded image
@@ -79,7 +82,7 @@
 //! | Status  | Check                                                                |
 //! |---------|----------------------------------------------------------------------|
 //! | 100-109 | `mkdir` (and `-EEXIST`), `open` with `O_CREAT \| O_EXCL` (size 0, mode 0644, an inode), `write`, `lseek` and `read` back, `O_CREAT` of an existing name opens it, `O_APPEND` writes at the end whatever the offset, an overwrite in the middle, a write past the end with its hole reading zeros |
-//! | 260    | `open` of a directory with `O_RDONLY \| O_TRUNC`, `O_WRONLY`, `O_RDWR \| O_TRUNC`, `O_DIRECTORY \| O_TRUNC` (and a path ending in `/`) is `-EISDIR`, as on Linux; `O_DIRECTORY \| O_TRUNC` of a file `-ENOTDIR`; `O_RDONLY` and `O_RDONLY \| O_DIRECTORY` still open it |
+//! | 24      | `open` of a directory with `O_RDONLY \| O_TRUNC`, `O_WRONLY`, `O_RDWR \| O_TRUNC`, `O_DIRECTORY \| O_TRUNC` (and a path ending in `/`) is `-EISDIR`, as on Linux; `O_DIRECTORY \| O_TRUNC` of a file `-ENOTDIR`; `O_RDONLY` and `O_RDONLY \| O_DIRECTORY` still open it |
 //! | 110-119 | `O_TRUNC`; `ftruncate` down and up: the bytes between the cut and the old end read as zeros when the file grows again (the tail of a page); `-EINVAL`, as on Linux, for a descriptor not open for writing, for a directory (116) and for a negative length (117, also for a descriptor that is not open: 119), `-EBADF`, `-EFBIG` past 64 MiB, each leaving the size |
 //! | 120-139 | a file of 1100 blocks and 123 bytes written in pieces of 3000 bytes crosses the direct (blocks 0-11), single indirect (12-1035) and double indirect (1036 on) ranges and reads back byte for byte; cut to 12 blocks and a byte and grown again, the new part reads zeros; the middle rewritten; `unlink` |
 //! | 140-149 | a file with holes: a write at block 1500 (double indirect) leaves blocks 0-1499 as zeros (`st_blocks` 24: the data block and two indirect ones), more writes in the direct and the single indirect range (48); a write ending at 64 MiB works, one byte more is `-EFBIG` and changes nothing; the last 4 bytes read back |
@@ -101,14 +104,14 @@
 //!
 //! | Status  | Check                                                                |
 //! |---------|----------------------------------------------------------------------|
-//! | 300     | `/htree` lists its 400 names; `unlink` of every 7th one (58 names) |
-//! | 301     | 200 new names `fresh-NNN-` and 27 `x` are created in it |
-//! | 302-303 | every kept and new name opens, every removed one is `-ENOENT`, and the directory lists exactly 542 names |
-//! | 304     | `unlink` of `plain0`, `plain2`, `plain4`, `plain6`, `plain8`, `pair-a`, `twin-a`, `twin-b`, `trio-a` and `trio-b`; `trunc-x` (12288 bytes) is cut to 0 with `ftruncate` |
-//! | 305     | the other files of `/xattr` open, the unlinked ones are `-ENOENT`, `trunc-x` is 0 bytes, 8 names are listed |
-//! | 306-307 | `/tail` has four files of 22 bytes whose block holds 0xAA past byte 22: `grow-warm` is read (its page is cached), then `grow-warm` and `grow-cold` (not read) are grown to 8192 bytes with `ftruncate` (306); `gap-warm` is read, then `gap-warm` and `gap-cold` get 5 bytes `grown` written at 6000 (307). Each is left that way for the host to read back |
-//! | 308     | `/tail/edge-cold` (21 bytes, 0xAA past them, not read) gets 4 bytes `edge` written at exactly 4096, less than a page past its end: its size is 4100 and the host requires the 21 bytes, 4075 zeros, then `edge` |
-//! | 309     | `sync` |
+//! | 25      | `/htree` lists its 400 names; `unlink` of every 7th one (58 names) |
+//! | 26      | 200 new names `fresh-NNN-` and 27 `x` are created in it |
+//! | 27-28  | every kept and new name opens, every removed one is `-ENOENT`, and the directory lists exactly 542 names |
+//! | 29      | `unlink` of `plain0`, `plain2`, `plain4`, `plain6`, `plain8`, `pair-a`, `twin-a`, `twin-b`, `trio-a` and `trio-b`; `trunc-x` (12288 bytes) is cut to 0 with `ftruncate` |
+//! | 34      | the other files of `/xattr` open, the unlinked ones are `-ENOENT`, `trunc-x` is 0 bytes, 8 names are listed |
+//! | 35-36  | `/tail` has four files of 22 bytes whose block holds 0xAA past byte 22: `grow-warm` is read (its page is cached), then `grow-warm` and `grow-cold` (not read) are grown to 8192 bytes with `ftruncate` (35); `gap-warm` is read, then `gap-warm` and `gap-cold` get 5 bytes `grown` written at 6000 (36). Each is left that way for the host to read back |
+//! | 37      | `/tail/edge-cold` (21 bytes, 0xAA past them, not read) gets 4 bytes `edge` written at exactly 4096, less than a page past its end: its size is 4100 and the host requires the 21 bytes, 4075 zeros, then `edge` |
+//! | 38      | `sync` |
 //!
 //! The tree (`makeTree`) has `small` (18 bytes of text), `blocks` (1100 blocks
 //! and 123 bytes of the pattern (i * 5 + 9) & 255), `sparse` (a hole of 2 MiB
@@ -1191,20 +1194,20 @@ function expectSizeAndTail(path: *u8, data: u64, size: u64, status: u64): void {
   Sys::close(descriptor);
 }
 
-/// Check 260: `open` of a directory with `O_TRUNC` is `-EISDIR` in every
+/// Check 24: `open` of a directory with `O_TRUNC` is `-EISDIR` in every
 /// access mode and with `O_DIRECTORY`, as on Linux; plain `O_RDONLY` and
 /// `O_DIRECTORY` still open it, and nothing in it changes.
 function checkDirectoryTruncate(): void {
   let path: *u8 = "/disk/work" as *u8;
 
-  expect(Sys::open(path, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 260);
-  expect(Sys::open(path, Sys::O_WRONLY, 0), 0 - Sys::EISDIR, 260);
-  expect(Sys::open(path, Sys::O_RDWR | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 260);
-  expect(Sys::open(path, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 260);
-  expect(Sys::open("/disk/work/" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 260);
-  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::ENOTDIR, 260);
-  expect(Sys::close(openWith(path, Sys::O_RDONLY, 260)), 0, 260);
-  expect(Sys::close(openWith(path, Sys::O_RDONLY | Sys::O_DIRECTORY, 260)), 0, 260);
+  expect(Sys::open(path, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 24);
+  expect(Sys::open(path, Sys::O_WRONLY, 0), 0 - Sys::EISDIR, 24);
+  expect(Sys::open(path, Sys::O_RDWR | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 24);
+  expect(Sys::open(path, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 24);
+  expect(Sys::open("/disk/work/" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 24);
+  expect(Sys::open("/disk/hello.txt" as *u8, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::ENOTDIR, 24);
+  expect(Sys::close(openWith(path, Sys::O_RDONLY, 24)), 0, 24);
+  expect(Sys::close(openWith(path, Sys::O_RDONLY | Sys::O_DIRECTORY, 24)), 0, 24);
 }
 
 /// Checks 120-139: a file through the direct, single indirect and double
@@ -1920,83 +1923,83 @@ function expectPresence(path: *u8, present: boolean, status: u64): void {
   }
 }
 
-/// Checks 300-303: the directory `/disk/htree` loses every 7th of its 400
+/// Checks 25-28: the directory `/disk/htree` loses every 7th of its 400
 /// names and gets 200 new ones.
 function checkHtree(): void {
   let mut index: u64 = 0;
 
-  expect(countNames("/disk/htree", 300) as i64, COMPAT_ENTRIES as i64, 300);
+  expect(countNames("/disk/htree", 25) as i64, COMPAT_ENTRIES as i64, 25);
 
   while (index < COMPAT_ENTRIES) {
-    expect(Sys::unlink(compatPath("entry-", index)), 0, 300);
+    expect(Sys::unlink(compatPath("entry-", index)), 0, 25);
     index += COMPAT_STEP;
   }
 
   index = 0;
 
   while (index < COMPAT_NEW) {
-    expect(Sys::close(createFile(compatPath("fresh-", index), 301)), 0, 301);
+    expect(Sys::close(createFile(compatPath("fresh-", index), 26)), 0, 26);
     index += 1;
   }
 
   index = 0;
 
   while (index < COMPAT_ENTRIES) {
-    expectPresence(compatPath("entry-", index), index % COMPAT_STEP != 0, 302);
+    expectPresence(compatPath("entry-", index), index % COMPAT_STEP != 0, 27);
     index += 1;
   }
 
   index = 0;
 
   while (index < COMPAT_NEW) {
-    expectPresence(compatPath("fresh-", index), true, 302);
+    expectPresence(compatPath("fresh-", index), true, 27);
     index += 1;
   }
 
   let removed: u64 = (COMPAT_ENTRIES + COMPAT_STEP - 1) / COMPAT_STEP;
 
-  expect(countNames("/disk/htree", 303) as i64, (COMPAT_ENTRIES - removed + COMPAT_NEW) as i64, 303);
+  expect(countNames("/disk/htree", 28) as i64, (COMPAT_ENTRIES - removed + COMPAT_NEW) as i64, 28);
 }
 
-/// Checks 304-305: ten of the files with extended attributes go, among
+/// Checks 29 and 34: ten of the files with extended attributes go, among
 /// them one of a pair that shares an attribute block, both of the other pair
 /// and two of three; a file of three blocks with attributes is cut to 0.
 function checkXattr(): void {
-  expect(Sys::unlink("/disk/xattr/plain0" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/plain2" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/plain4" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/plain6" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/plain8" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/pair-a" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/twin-a" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/twin-b" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/trio-a" as *u8), 0, 304);
-  expect(Sys::unlink("/disk/xattr/trio-b" as *u8), 0, 304);
+  expect(Sys::unlink("/disk/xattr/plain0" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/plain2" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/plain4" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/plain6" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/plain8" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/pair-a" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/twin-a" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/twin-b" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/trio-a" as *u8), 0, 29);
+  expect(Sys::unlink("/disk/xattr/trio-b" as *u8), 0, 29);
 
-  let cut: u64 = openWith("/disk/xattr/trunc-x" as *u8, Sys::O_RDWR, 304);
+  let cut: u64 = openWith("/disk/xattr/trunc-x" as *u8, Sys::O_RDWR, 29);
 
-  expect(sizeOf(cut, 304) as i64, 3 * PAGE as i64, 304);
-  expect(statWord(cut, 64, 304) as i64, 32, 304);
-  expect(Sys::truncate(cut, 0), 0, 304);
-  expect(statWord(cut, 64, 304) as i64, 8, 304);
-  expect(Sys::close(cut), 0, 304);
+  expect(sizeOf(cut, 29) as i64, 3 * PAGE as i64, 29);
+  expect(statWord(cut, 64, 29) as i64, 32, 29);
+  expect(Sys::truncate(cut, 0), 0, 29);
+  expect(statWord(cut, 64, 29) as i64, 8, 29);
+  expect(Sys::close(cut), 0, 29);
 
-  expectPresence("/disk/xattr/plain1" as *u8, true, 305);
-  expectPresence("/disk/xattr/plain3" as *u8, true, 305);
-  expectPresence("/disk/xattr/plain5" as *u8, true, 305);
-  expectPresence("/disk/xattr/plain7" as *u8, true, 305);
-  expectPresence("/disk/xattr/plain9" as *u8, true, 305);
-  expectPresence("/disk/xattr/pair-b" as *u8, true, 305);
-  expectPresence("/disk/xattr/trio-c" as *u8, true, 305);
-  expectPresence("/disk/xattr/trunc-x" as *u8, true, 305);
-  expect(sizeAt("/disk/xattr/trunc-x" as *u8, 305) as i64, 0, 305);
-  expectPresence("/disk/xattr/plain0" as *u8, false, 305);
-  expectPresence("/disk/xattr/pair-a" as *u8, false, 305);
-  expectPresence("/disk/xattr/twin-a" as *u8, false, 305);
-  expectPresence("/disk/xattr/twin-b" as *u8, false, 305);
-  expectPresence("/disk/xattr/trio-a" as *u8, false, 305);
-  expectPresence("/disk/xattr/trio-b" as *u8, false, 305);
-  expect(countNames("/disk/xattr", 305) as i64, XATTR_KEPT as i64, 305);
+  expectPresence("/disk/xattr/plain1" as *u8, true, 34);
+  expectPresence("/disk/xattr/plain3" as *u8, true, 34);
+  expectPresence("/disk/xattr/plain5" as *u8, true, 34);
+  expectPresence("/disk/xattr/plain7" as *u8, true, 34);
+  expectPresence("/disk/xattr/plain9" as *u8, true, 34);
+  expectPresence("/disk/xattr/pair-b" as *u8, true, 34);
+  expectPresence("/disk/xattr/trio-c" as *u8, true, 34);
+  expectPresence("/disk/xattr/trunc-x" as *u8, true, 34);
+  expect(sizeAt("/disk/xattr/trunc-x" as *u8, 34) as i64, 0, 34);
+  expectPresence("/disk/xattr/plain0" as *u8, false, 34);
+  expectPresence("/disk/xattr/pair-a" as *u8, false, 34);
+  expectPresence("/disk/xattr/twin-a" as *u8, false, 34);
+  expectPresence("/disk/xattr/twin-b" as *u8, false, 34);
+  expectPresence("/disk/xattr/trio-a" as *u8, false, 34);
+  expectPresence("/disk/xattr/trio-b" as *u8, false, 34);
+  expect(countNames("/disk/xattr", 34) as i64, XATTR_KEPT as i64, 34);
 }
 
 /// Reads the 21 bytes of `/disk/tail/name`, so its page is in the cache,
@@ -2014,35 +2017,35 @@ function openWarm(path: str, status: u64): u64 {
 const TAIL_TEXT: str = "Tail of a short file.\n";
 const TAIL_TEXT_LENGTH: u64 = 22;
 
-/// Checks 306-308: files whose last block holds bytes past the end (the
+/// Checks 35-37: files whose last block holds bytes past the end (the
 /// build script patched them) grow, with the page cached and not cached, and
 /// by a write that starts less than a page past the end; the host reads the
 /// bytes back from the image.
 function checkTails(): void {
-  let growWarm: u64 = openWarm("/disk/tail/grow-warm", 306);
-  let growCold: u64 = openWith("/disk/tail/grow-cold" as *u8, Sys::O_RDWR, 306);
+  let growWarm: u64 = openWarm("/disk/tail/grow-warm", 35);
+  let growCold: u64 = openWith("/disk/tail/grow-cold" as *u8, Sys::O_RDWR, 35);
 
-  expect(Sys::truncate(growWarm, 2 * PAGE), 0, 306);
-  expect(Sys::truncate(growCold, 2 * PAGE), 0, 306);
-  expect(Sys::close(growWarm), 0, 306);
-  expect(Sys::close(growCold), 0, 306);
+  expect(Sys::truncate(growWarm, 2 * PAGE), 0, 35);
+  expect(Sys::truncate(growCold, 2 * PAGE), 0, 35);
+  expect(Sys::close(growWarm), 0, 35);
+  expect(Sys::close(growCold), 0, 35);
 
-  let gapWarm: u64 = openWarm("/disk/tail/gap-warm", 307);
-  let gapCold: u64 = openWith("/disk/tail/gap-cold" as *u8, Sys::O_RDWR, 307);
+  let gapWarm: u64 = openWarm("/disk/tail/gap-warm", 36);
+  let gapCold: u64 = openWith("/disk/tail/gap-cold" as *u8, Sys::O_RDWR, 36);
 
-  seekTo(gapWarm, 6000, 307);
-  writeFully(gapWarm, "grown" as *u8, 5, 307);
-  seekTo(gapCold, 6000, 307);
-  writeFully(gapCold, "grown" as *u8, 5, 307);
-  expect(Sys::close(gapWarm), 0, 307);
-  expect(Sys::close(gapCold), 0, 307);
+  seekTo(gapWarm, 6000, 36);
+  writeFully(gapWarm, "grown" as *u8, 5, 36);
+  seekTo(gapCold, 6000, 36);
+  writeFully(gapCold, "grown" as *u8, 5, 36);
+  expect(Sys::close(gapWarm), 0, 36);
+  expect(Sys::close(gapCold), 0, 36);
 
-  let edge: u64 = openWith("/disk/tail/edge-cold" as *u8, Sys::O_RDWR, 308);
+  let edge: u64 = openWith("/disk/tail/edge-cold" as *u8, Sys::O_RDWR, 37);
 
-  seekTo(edge, 4096, 308);
-  writeFully(edge, "edge" as *u8, 4, 308);
-  expect(sizeOf(edge, 308) as i64, 4100, 308);
-  expect(Sys::close(edge), 0, 308);
+  seekTo(edge, 4096, 37);
+  writeFully(edge, "edge" as *u8, 4, 37);
+  expect(sizeOf(edge, 37) as i64, 4100, 37);
+  expect(Sys::close(edge), 0, 37);
 }
 
 /// The compat mode (see the module header).
@@ -2050,7 +2053,7 @@ function compat(): u64 {
   checkHtree();
   checkXattr();
   checkTails();
-  expect(Sys::sync(), 0, 309);
+  expect(Sys::sync(), 0, 38);
   Io::print("disktest: the htree directory and the files with extended attributes were changed and synced\n");
 
   return 0;
