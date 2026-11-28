@@ -19,7 +19,10 @@
 //! share a page, and nothing may be mapped below one page or at or above
 //! `Proc::Memory::MAP_BOTTOM`, where the `mmap` regions and the stack live.
 //! The headers and notes are read through `Fs::Vfs::read` under the VFS
-//! lock, never from the node's `data`, which a cached page supersedes.
+//! lock, never from the node's `data`, which a cached page supersedes. On a
+//! disk file that read can fail: bytes inside the file that cannot be read
+//! are `ERR_IO` (`statusOf` gives `Fs::Vfs::IO`, the errno of a failed read),
+//! not a short file.
 //!
 //! A file that has a writable shared mapping (`Fs::Node.sharedWriters`) is
 //! refused (`ERR_BUSY`, Linux `ETXTBSY`): its stores would change the text.
@@ -282,6 +285,9 @@ namespace Proc::Elf {
   /// would change the program's text.
   const ERR_BUSY: u64 = 14;
 
+  /// The disk could not give bytes that lie inside the file.
+  const ERR_IO: u64 = 15;
+
   /// Segment type of a note segment (`PT_NOTE`).
   const SEGMENT_NOTE: u32 = 4;
 
@@ -333,8 +339,8 @@ namespace Proc::Elf {
 
     let mut problem: u64 = size < HEADER_SIZE ? ERR_TOO_SMALL : OK;
 
-    if (problem == OK && !readFile(node, 0, header as *mut u8, HEADER_SIZE)) {
-      problem = ERR_TOO_SMALL;
+    if (problem == OK) {
+      problem = readFile(node, 0, header as *mut u8, HEADER_SIZE, ERR_TOO_SMALL);
     }
 
     if (problem == OK) {
@@ -363,9 +369,11 @@ namespace Proc::Elf {
       return ERR_MEMORY;
     }
 
-    if (!readFile(node, first, headers, tableBytes)) {
+    let read: u64 = readFile(node, first, headers, tableBytes, ERR_PROGRAM_HEADERS);
+
+    if (read != OK) {
       Mm::Heap::free(headers);
-      return ERR_PROGRAM_HEADERS;
+      return read;
     }
 
     let error: u64 = loadSegments(node, size, root, staged, headers as *u8, count, result);
@@ -416,12 +424,32 @@ namespace Proc::Elf {
   }
 
   /// Copies exactly `count` bytes of file `node` from `offset` to `buffer`
-  /// through the page cache; false when the file is shorter. The VFS lock
-  /// is held.
-  function readFile(node: *mut Fs::Node, offset: u64, buffer: *mut u8, count: u64): boolean {
-    let mut copied: u64 = 0;
+  /// through the page cache. Returns `OK`, `tooShort` when the file ends
+  /// before them, `ERR_MEMORY` when no frame was left for a page and
+  /// `ERR_IO` when bytes inside the file could not be read (a failed disk
+  /// read, also one that ended the copy short). The VFS lock is held.
+  function readFile(node: *mut Fs::Node, offset: u64, buffer: *mut u8, count: u64, tooShort: u64): u64 {
+    let size: u64 = (*node).size;
 
-    return Fs::Vfs::read(node, offset, buffer, count, &mut copied as *mut u64) == Fs::Vfs::OK && copied == count;
+    if (offset > size || count > size - offset) {
+      return tooShort;
+    }
+
+    let mut copied: u64 = 0;
+    let status: u64 = Fs::Vfs::read(node, offset, buffer, count, &mut copied as *mut u64);
+
+    if (status == Fs::Vfs::NO_MEMORY) {
+      return ERR_MEMORY;
+    }
+
+    return status == Fs::Vfs::OK && copied == count ? OK : ERR_IO;
+  }
+
+  /// The `Fs::Vfs` status that a refused program is reported with
+  /// (`SPAWN`): `IO` for `ERR_IO`, and `INVALID`, a file that is not a
+  /// program for this kernel, for every other error.
+  function statusOf(error: u64): u64 {
+    return error == ERR_IO ? Fs::Vfs::IO : Fs::Vfs::INVALID;
   }
 
   /// A short description of an error from `load`.
@@ -442,6 +470,7 @@ namespace Proc::Elf {
       12 -> "the IgniOS ABI note names an unknown version",
       13 -> "a note runs past the end of the file",
       14 -> "the file is mapped writable and shared",
+      15 -> "the file could not be read",
       _ -> "unknown error",
     };
   }
@@ -519,7 +548,12 @@ namespace Proc::Elf {
             return ERR_MEMORY;
           }
 
-          problem = readFile(node, offset, notes, length) ? scanNotes(notes as *u8, length, abi) : ERR_NOTE;
+          problem = readFile(node, offset, notes, length, ERR_NOTE);
+
+          if (problem == OK) {
+            problem = scanNotes(notes as *u8, length, abi);
+          }
+
           Mm::Heap::free(notes);
         }
 

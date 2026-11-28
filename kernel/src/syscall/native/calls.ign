@@ -448,7 +448,8 @@ namespace Syscall::Native {
   /// file mapped writable and shared (Linux `ETXTBSY`), and `INVALID`
   /// for arguments that are not exactly `argumentCount` strings, more than
   /// `MAX_ARGUMENTS` of them or `MAX_ARGUMENT_BYTES` bytes, or a file the
-  /// loader refuses or a full process table.
+  /// loader refuses or a full process table, and `IO` for a file whose bytes
+  /// the disk could not give.
   function spawn(
     path: u64,
     length: u64,
@@ -605,12 +606,13 @@ namespace Syscall::Native {
       return Fs::Vfs::INVALID;
     }
 
-    let started: u64 = Proc::Process::startElf(node, strings as *u8, argumentBytes, argumentCount, Fs::Files::currentDirectory(table), standard);
+    let mut failure: u64 = Fs::Vfs::INVALID;
+    let started: u64 = Proc::Process::startElfStatus(node, strings as *u8, argumentBytes, argumentCount, Fs::Files::currentDirectory(table), standard, &mut failure as *mut u64);
 
     Mm::Heap::free(strings);
 
     if (started == Proc::Process::NO_PROCESS) {
-      return Fs::Vfs::INVALID;
+      return failure;
     }
 
     *id = started;

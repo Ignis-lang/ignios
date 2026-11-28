@@ -45,6 +45,7 @@
 //! ```text
 //!   Proc::Programs::run("hello one two")
 //!     └─ Proc::Process::startElf(file node, arguments)
+//!          │                              (`startElfStatus` also says `IO` or `INVALID`)
 //!          ├─ Mm::AddressSpace::create            new PML4, kernel half shared
 //!          ├─ Proc::Elf::load                       stage one image region per PT_LOAD
 //!          │                                  (node counts, reservation, tables;
@@ -331,6 +332,27 @@ namespace Proc::Process {
     directory: *mut Fs::Node,
     standard: *mut *mut Fs::OpenFile
   ): u64 {
+    let mut failure: u64 = Fs::Vfs::INVALID;
+
+    return startElfStatus(node, strings, stringBytes, count, directory, standard, &mut failure as *mut u64);
+  }
+
+  /// `startElf` that also says why it returned `NO_PROCESS`: `failure` is
+  /// `Fs::Vfs::IO` when the disk could not give bytes of the file (the
+  /// errno of a failed read) and `Fs::Vfs::INVALID` for any other reason (a
+  /// file the loader refuses, too many arguments, no memory, a full process
+  /// table). It is not written on success.
+  function startElfStatus(
+    node: *mut Fs::Node,
+    strings: *u8,
+    stringBytes: u64,
+    count: u64,
+    directory: *mut Fs::Node,
+    standard: *mut *mut Fs::OpenFile,
+    failure: *mut u64
+  ): u64 {
+    *failure = Fs::Vfs::INVALID;
+
     if (count == 0 || count > MAX_ARGUMENTS || stringBytes > MAX_ARGUMENT_BYTES) {
       Drivers::Console::writeLine("elf: too many arguments");
       return NO_PROCESS;
@@ -356,6 +378,7 @@ namespace Proc::Process {
       Drivers::Console::release(held);
       Proc::Memory::dropStaged(image);
       Mm::AddressSpace::destroy(root);
+      *failure = Proc::Elf::statusOf(error);
       return NO_PROCESS;
     }
 
