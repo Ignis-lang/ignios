@@ -38,7 +38,9 @@
 //!   and changes nothing; so do `unlinkFile` of a file and `removeDirectory`
 //!   of an empty directory with such a block, which refuse before they
 //!   remove the record (the name, the inode, the counts and the blocks are
-//!   as they were, and with the block repaired the same call works);
+//!   as they were, and with the block repaired the same call works); a file
+//!   with two names loses the first although its block is corrupt and is
+//!   refused at the last;
 //! - frees an indirect block that the cache holds dirty, allocates it again as
 //!   a data block written straight to the disk and syncs: the data survives;
 //! - fills the block bitmap by hand but for the last two free blocks and
@@ -1855,7 +1857,8 @@ namespace Tests::Writer {
   /// block past the disk) are `CORRUPT` and change nothing: the record stays,
   /// and so do the inode (links, `i_blocks`, `i_file_acl`, its bit and its
   /// block), the free counts and the parent's counts. With the block put
-  /// right the same call removes the name and gives every block back.
+  /// right the same call removes the name and gives every block back. A file
+  /// with two names is only refused at its last one (`refuseCorruptLinked`).
   function checkCorruptNames(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
     let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
     let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
@@ -1864,6 +1867,7 @@ namespace Tests::Writer {
     while (kind < 3) {
       refuseCorrupt(fs, kept, false, kind);
       refuseCorrupt(fs, kept, true, kind);
+      refuseCorruptLinked(fs, kept, kind);
       kind += 1;
     }
 
@@ -1940,6 +1944,74 @@ namespace Tests::Writer {
     if (isUsed(fs, GD_INODE_BITMAP, number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block) || (directory && isUsed(fs, GD_BLOCK_BITMAP, own))
       || superblockField(fs, SB_FREE_BLOCKS) != WriterTestState::freeBlocks + 1 + (directory ? 1 : 0)
       || superblockField(fs, SB_FREE_INODES) != WriterTestState::freeInodes + 1) {
+      @panic("writer self-test: a repaired attribute block left a block or an inode allocated");
+    }
+  }
+
+  /// A file `bad` in `*kept` with a second name `bad2` whose `i_file_acl` is
+  /// wrong in the way `kind` says (see `refuseCorrupt`): `unlinkFile` of
+  /// `bad` is `OK` and leaves the inode (one link, `i_file_acl`, `i_blocks`,
+  /// its bit), the attribute block's bit and the free counts alone, because
+  /// the inode lives on and keeps the block; `unlinkFile` of `bad2`, the last
+  /// name, is `CORRUPT` and changes nothing, the record included. With the
+  /// block put right it works and frees the inode and the block.
+  function refuseCorruptLinked(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode, kind: u64): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let mut block: u64 = 0;
+    let mut number: u64 = 0;
+
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut block as *mut u64) != Ext2::Writer::OK) {
+      @panic("writer self-test: allocateBlock failed");
+    }
+
+    setAttributeBlock(fs, block, kind == 0 ? 0x12345678 : ATTRIBUTE_MAGIC, kind == 1 ? 0 : 1);
+    expectStatus(Ext2::Writer::createFile(fs, kept, "bad" as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::OK);
+
+    let wrong: u64 = kind == 2 ? (*fs).blocksCount : block;
+
+    pokeSlot32(fs, number, 104, wrong);
+    pokeSlot16(fs, number, 26, 2);
+    expectStatus(Ext2::Writer::addEntry(fs, kept, "bad2" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE), Ext2::Writer::OK);
+
+    if (Ext2::Reader::readInode(fs, number, child) != Ext2::Reader::OK || (*child).fileAcl != wrong || (*child).linksCount != 2) {
+      @panic("writer self-test: the file with two names did not read back");
+    }
+
+    let sectors: u64 = peekSlot(fs, number, 28, 4);
+    let freeBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let freeInodes: u64 = superblockField(fs, SB_FREE_INODES);
+
+    // The first name goes although the block is corrupt: the inode keeps it.
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, "bad" as *u8, 3, 0), Ext2::Writer::OK);
+    expectAbsent(fs, kept, "bad" as *u8, 3);
+    expectRecord(fs, kept, "bad2" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE);
+
+    if (diskLinks(fs, number) != 1 || peekSlot(fs, number, 104, 4) != wrong || peekSlot(fs, number, 28, 4) != sectors
+      || !isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)
+      || superblockField(fs, SB_FREE_BLOCKS) != freeBlocks || superblockField(fs, SB_FREE_INODES) != freeInodes) {
+      @panic("writer self-test: unlink of one of two names changed the attribute block, the inode or the free counts");
+    }
+
+    // The last name is refused, as for a file with one name.
+    snapshot(fs, kept);
+    refused(fs, kept, Ext2::Writer::unlinkFile(fs, kept, "bad2" as *u8, 4, 0), Ext2::Writer::CORRUPT);
+    expectRecord(fs, kept, "bad2" as *u8, 4, number, Ext2::Reader::FILE_TYPE_FILE);
+
+    if (diskLinks(fs, number) != 1 || peekSlot(fs, number, 104, 4) != wrong || peekSlot(fs, number, 28, 4) != sectors
+      || !isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)) {
+      @panic("writer self-test: a refused unlink of the last name changed the inode or a bit");
+    }
+
+    // Put right, the same call works.
+    setAttributeBlock(fs, block, ATTRIBUTE_MAGIC, 1);
+    pokeSlot32(fs, number, 104, block);
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, "bad2" as *u8, 4, 0), Ext2::Writer::OK);
+    expectAbsent(fs, kept, "bad2" as *u8, 4);
+
+    if (isUsed(fs, GD_INODE_BITMAP, number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block)
+      || superblockField(fs, SB_FREE_BLOCKS) != startBlocks || superblockField(fs, SB_FREE_INODES) != startInodes) {
       @panic("writer self-test: a repaired attribute block left a block or an inode allocated");
     }
   }
