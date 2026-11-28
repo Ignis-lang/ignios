@@ -338,6 +338,9 @@ namespace Tests::User {
       @panic("user test: std::alloc did not catch a double free");
     }
 
+    // A `main` that returns more than 255 ends with 255, not with the low byte.
+    expectStatus("mmtest return-big", 255);
+
     removeFile("/mmexec");
 
     // Every mmtest process has one thread: its munmap and copy on write
@@ -806,6 +809,9 @@ namespace Tests::User {
     }
 
     removeDirectory("/nt");
+
+    // The same on the native ABI: a `main` that returns 300 ends with 255.
+    expectStatus("nativetest return-big", 255);
 
     if (Mm::Pmm::freeFrameCount() != freeAtStart || Mm::Heap::allocatedBytes() != heapAtStart) {
       @panic("user test: nativetest leaked frames or heap memory");

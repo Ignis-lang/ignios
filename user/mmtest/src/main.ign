@@ -18,6 +18,7 @@
 //! | `touch-none`  | reads a `PROT_NONE` mapping                            |
 //! | `overflow`    | recurses past the 8 MiB stack limit                    |
 //! | `double-free` | frees a block twice; `std::alloc` panics (status 101)  |
+//! | `return-big`  | returns 300 from `main`; the start code ends the process with 255 and the message of `Sys::exit`, where the low byte would be 44 (no kill: `Tests::User::runMemory` requires status 255) |
 //!
 //! `disk-touch read|write|copy FILE` maps page 16384 of FILE (`/disk/vast`:
 //! its first 100 bytes there are `(i * 5 + 1) & 255`) privately, read-only
@@ -43,7 +44,7 @@
 //! | `store PATH [sync\|fsync\|munmap\|none]` | makes a file of 1099 pages and 100 bytes with holes but for four pages `write` fills, maps it shared and writable and stores through the mapping: whole pages in the direct (0, 11), single indirect (1035) and double indirect (1036) ranges and the last, partial page, 8 bytes over pages of written data, a `read` into a hole of the mapping (12) and a `write` the mapping sees at once; then does what the second word says (a sync, an fsync, an unmap or nothing), stores byte 17 of those pages again if the mapping is still there, and exits without unmapping or syncing (checks 110-116) |
 //! | `verify PATH [munmap\|none]` | the file has the size and bytes `store` left, in a fresh read-only mapping (the kernel emptied the page cache first, so they come from the disk), with zeros past the end of the last page, and through `read` (120-126) |
 //! | `persist PATH` | the two-boot check: without PATH it does `store ... none` and prints that the stores are made, not synced; with it, it does `verify ... none` and removes it (110-129) |
-//! | `refuse LINKED` | every refusal of a writable `MAP_SHARED` mapping, in the order of `Syscall::Core::mapFrom`: `-EACCES` for a read-only descriptor, `-EBADF`, `-ENODEV` for a directory, `-EFBIG` for a range that reaches past 64 MiB (an offset of 64 MiB, a length of 64 MiB and a byte, an offset just below the overflow) while a range up to 64 MiB maps, `-EROFS` for LINKED, a file with two links, while a read-only shared and a private mapping of it map; the range past 64 MiB maps in an in-memory file; an offset plus length that overflows 64 bits is `-EOVERFLOW` for every file mapping (shared, private, read-only, in memory, a directory), after `-EINVAL` and `-EBADF` and before `-EACCES`, `-ENODEV` and the refusals above, as on Linux, except that a length no address space holds is `-ENOMEM` before that check, also for a range that wraps, and still `-EINVAL` without a wrap (130-139, 249) |
+//! | `refuse LINKED` | every refusal of a writable `MAP_SHARED` mapping, in the order of `Syscall::Core::mapFrom`: `-EACCES` for a read-only descriptor, `-EBADF`, `-ENODEV` for a directory, `-EFBIG` for a range that reaches past 64 MiB (an offset of 64 MiB, a length of 64 MiB and a byte, an offset just below the overflow, and a length of 0xFFFFFFFFFFFFF000 at offset 0, where the 64 MiB limit answers before the length would be `-EINVAL`) while a range up to 64 MiB maps, `-EROFS` for LINKED, a file with two links, while a read-only shared and a private mapping of it map; the range past 64 MiB maps in an in-memory file; an offset plus length that overflows 64 bits is `-EOVERFLOW` for every file mapping (shared, private, read-only, in memory, a directory), after `-EINVAL` and `-EBADF` and before `-EACCES`, `-ENODEV` and the refusals above, as on Linux, except that a length no address space holds is `-ENOMEM` before that check, also for a range that wraps, and still `-EINVAL` without a wrap (130-139, 227, 249) |
 //! | `past-end KIND PATH` | PATH holds a page and 100 bytes; KIND is `shared-read`, `shared-write`, `private-read` or `private-write`: maps three pages, touches the first two and then the third, which lies wholly past the end: the kernel ends the process with SIGBUS (status 135); an in-memory file gives zeros and exit 1. `shared-copy` has `read` fill the third page: `-EFAULT`, exit 0; `boundary-shared` and `boundary-private` (PATH holds two whole pages) map them read-only and read the third, the page that starts exactly at the end of the file: SIGBUS too (140-149) |
 //! | `past-truncate PATH` | PATH holds four pages; the file is mapped shared and writable, page 0 is stored to and page 3 only read, another descriptor cuts the file to a page and 10 bytes (it cuts no page open for writing, so it works): the store to page 0 stays, page 1 keeps its 10 bytes and reads zeros after, page 3, present before the cut, reads zeros, and a store to page 2 ends the process with SIGBUS (135) (150-156) |
 //! | `cut-store PATH` | PATH holds four pages; the file is mapped shared and writable and page 2 is stored to, another descriptor cuts the file to a page and 10 bytes, the page is stored to again, the file grows back if the cut worked, and `fsync`: no store may be lost, whatever the cut did: the second byte is in the mapping, through `read` and (the kernel checks) on the disk; a cut that works is the other outcome the check allows, `cut` pins the refusal (220-226) |
@@ -1319,6 +1320,10 @@ function sharedRefuse(linked: *u8): u64 {
   expect(Sys::mmap(cap + 1, both, Sys::MAP_SHARED, rw as u64, 0), 0 - Sys::EFBIG, 131);
   expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, 0xFFFFFFFFFFFFE000), 0 - Sys::EFBIG, 131);
 
+  // The limit answers first for a length no address space holds too, which
+  // is `-EINVAL` for any other mapping without a wrap (see below).
+  expect(Sys::mmap(0xFFFFFFFFFFFFF000, both, Sys::MAP_SHARED, rw as u64, 0), 0 - Sys::EFBIG, 227);
+
   let edge: i64 = Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, cap - PAGE);
   let whole: i64 = Sys::mmap(cap, both, Sys::MAP_SHARED, rw as u64, 0);
 
@@ -2283,6 +2288,10 @@ function main(count: u64, values: *u64): u64 {
 
   if (count >= 3 && modeIs(Args::get(values, 1), "shared")) {
     return sharedMode(count, values);
+  }
+
+  if (count == 2 && modeIs(Args::get(values, 1), "return-big")) {
+    return 300;
   }
 
   if (count > 1) {

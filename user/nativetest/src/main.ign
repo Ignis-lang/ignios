@@ -47,6 +47,10 @@
 //! | 216-219 | `SPAWN_WITH`: a child sees pipes as its descriptors 0 and 1 (`INFO` kind 4); `/bin/cat` reads `hello\n` from a pipe and writes it to another, then exits 0 at the end of file; a pipe the parent did not pass reaches the end of file when the parent closes its write end while the child runs; a bad descriptor is `BAD_DESCRIPTOR` and starts nothing (`WAIT_ANY` is `NO_CHILD`) |
 //! | 110-115 | `UNLINK` and `REMOVE_DIRECTORY`: a file, then `NOT_FOUND`; a directory as a file `IS_DIRECTORY`; a non-empty directory `NOT_EMPTY`; an open one `BUSY`; a file as a directory `NOT_DIRECTORY`; relative to a directory descriptor |
 //!
+//! `nativetest return-big` returns 300 from `main`: the start code ends the
+//! process with 255 and the message of `Sys::exit`, where the low byte would
+//! be 44. `Tests::User::runNative` requires status 255.
+//!
 //! `nativetest spawn-status PATH STATUS` is the helper of `Tests::DiskProgram`:
 //! `SPAWN` of PATH, with its name as the only argument, must fail with the
 //! native status STATUS (a decimal number) and start nothing. It exits with
@@ -753,6 +757,10 @@ function helper(mode: *u8): u64 {
   if (length == 7 && same(@integerFromPointer(mode), "suicide", 7)) {
     Sys::call1(Sys::KILL, succeed(Sys::call0(Sys::PROCESS_ID), 154));
     return 0;
+  }
+
+  if (length == 10 && same(@integerFromPointer(mode), "return-big", 10)) {
+    return 300;
   }
 
   if (length == 5 && same(@integerFromPointer(mode), "kinds", 5)) {
