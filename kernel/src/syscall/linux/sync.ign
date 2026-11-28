@@ -33,7 +33,11 @@
 //! regular file or not open for writing (`-EINVAL`; a directory is `-EINVAL`,
 //! not `-EISDIR`, as on Linux) and then the file system: `-EFBIG` past 64 MiB,
 //! `-EBUSY` for a file a running program maps, `-EROFS` for a file of a
-//! read-only disk or one with more than one link.
+//! read-only disk or one with more than one link, and `-EBUSY` for a disk file
+//! when the cut would cut a page a writable `MAP_SHARED` mapping may still
+//! store to (wholly or in its tail; nothing changes, and it works once the
+//! mappings are gone). Linux allows that cut and delivers SIGBUS at the next
+//! touch.
 
 import Drivers from "@drivers";
 import Fs from "@fs";

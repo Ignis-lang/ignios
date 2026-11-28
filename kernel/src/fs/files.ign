@@ -78,7 +78,7 @@
 //! | `WRITE`     | the descriptor may write; refused on a directory             |
 //! | `CREATE`    | create a regular file when the name does not exist; `IS_DIRECTORY` when it is a directory |
 //! | `EXCLUSIVE` | with `CREATE`, fail with `EXISTS` when the name exists       |
-//! | `TRUNCATE`  | with `WRITE`, cut a regular file to 0 bytes; `IS_DIRECTORY` on a directory, whatever else is asked |
+//! | `TRUNCATE`  | with `WRITE`, cut a regular file to 0 bytes (`BUSY` for a program's file, and for a disk file a writable shared mapping may still store to); `IS_DIRECTORY` on a directory, whatever else is asked |
 //! | `APPEND`    | every write goes to the end of the file                      |
 //! | `DIRECTORY` | fail with `NOT_DIRECTORY` unless the path is a directory     |
 //! | `NONBLOCK`  | a pipe end that would wait returns `WOULD_BLOCK` instead     |

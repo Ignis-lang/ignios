@@ -119,7 +119,7 @@
 //! | `create` file, mkdir | `Ext2::Writer::createFile` or `makeDirectory`; the node is allocated first, so a failure leaves neither |
 //! | `remove`             | `unlinkFile` or `removeDirectory`; the node (and its dirty pages, not written) goes with the name, also when the failure came after the record was removed |
 //! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`); a write that starts past the end first zeroes the old last block from the old size, as a growth by `truncate` does |
-//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty and open marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) and the cached bytes it covers (`zeroCached`) |
+//! | `truncate`           | a cut that would cut a page with the open mark, wholly or in its tail, is `BUSY` and changes nothing (`cutsOpenPage`); otherwise `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty and open marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) and the cached bytes it covers (`zeroCached`) |
 //! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`) |
 //!
 //! A page of a disk file is dirty when it was written to and not yet written
@@ -185,15 +185,32 @@
 //! (`truncateDisk`, a write past the end): a store through a mapping to
 //! those bytes never reaches the disk or shows in the longer file.
 //!
-//! `truncate` of a mapped file is allowed. A dirty mapped page below the new
+//! A `truncate` (`ftruncate`, or `open` with `O_TRUNC`, which cuts to 0) of a
+//! disk file to a length that would cut a page with the open mark, wholly or
+//! in its tail, is `BUSY` and changes nothing: not the size, the bytes, the
+//! marks, the blocks or the counts (`cutsOpenPage`). An open page is one a
+//! writable shared mapping may store to without a fault, through a page table
+//! entry that is already writable and that the kernel cannot find (there is no
+//! walk from a node to the processes that map it); a cut would leave that
+//! entry on a page the file no longer has, and a store through it would be
+//! lost without a trace, also when the file grows again. The refusal is
+//! checked after the errors the other `truncate` rules give (a directory, a
+//! read-only disk, a pin or a program image, a length past 64 MiB, a file with
+//! more than one link), so those keep their codes. A cut that touches no open
+//! page works: pages that a mapping only reads, pages nothing maps, and cuts
+//! above every open page; and so does every cut once the last writable shared
+//! mapping is gone (`removeSharedWriter` clears the marks). Unlike Linux,
+//! which allows the cut and gives the next touch of a page past the end a bus
+//! error, the cut is refused until the writers unmap or end.
+//!
+//! What a cut that works does to a mapped page: a dirty page below the new
 //! end keeps its bytes and its marks, with the tail of the new last page
 //! zeroed; the pages past it lose their marks and are zeroed, and the ones a
-//! mapping holds stay in the cache as zero pages. Unlike Linux, which drops
-//! such a page from every page table so the next touch is a bus error, a
-//! page that was already present stays present and reads zeros (and its page
-//! table entry may still be writable: a store through it after the cut is not
-//! written, also when the file grows again, which zeros the page once more).
-//! A page that was not present is a bus error at its next touch.
+//! mapping holds stay in the cache as zero pages. Such a page was never
+//! open, so no store can reach it without a fault: a store to one that is
+//! present faults (its entry is read-only), and is written like any other
+//! once the file is long enough again, a bus error otherwise. A page that
+//! was not present is a bus error at its next touch.
 //!
 //! Three counters keep a mapped file whole: `mappings` (the memory regions
 //! that name the node) refuses removal, `images` (the regions of a running
@@ -244,7 +261,7 @@
 //! | `NOT_EMPTY`     | removing a directory that has children     | `ENOTEMPTY` |
 //! | `INVALID`       | a malformed request (an empty name, `..`)  | `EINVAL`  |
 //! | `TOO_LARGE`     | a file would grow past `MAX_FILE_SIZE` (64 MiB) | `EFBIG` |
-//! | `BUSY`          | removing a node that is open, pinned or mapped, or the mount point of a disk; writing or truncating a pinned file or a program image | `EBUSY`   |
+//! | `BUSY`          | removing a node that is open, pinned or mapped, or the mount point of a disk; writing or truncating a pinned file or a program image; cutting a disk file below a page a writable shared mapping may still store to | `EBUSY`   |
 //! | `READ_ONLY`     | changing a node of a read-only mounted disk, or a disk file with more than one link | `EROFS`   |
 //! | `IO`            | a disk request failed or found a corrupt structure | `EIO`   |
 //! | `NO_SPACE`      | the disk has no free block or inode        | `ENOSPC`  |
@@ -1386,8 +1403,34 @@ namespace Fs::Vfs {
     return status;
   }
 
+  /// True when cutting the disk file `node` to `length` would cut a page
+  /// marked open, wholly past `length` or in its tail (the page that holds
+  /// byte `length`): a writable shared mapping may still store to such a
+  /// page with no fault, and the store would be lost, so the cut is refused
+  /// (`truncateDisk`). A `length` of the size or more cuts nothing. The lock
+  /// is held.
+  function cutsOpenPage(node: *mut Fs::Node, length: u64): boolean {
+    if ((*node).openPages == 0 || length >= (*node).size) {
+      return false;
+    }
+
+    let mut page: u64 = length / PAGE_SIZE;
+
+    while (page < (*node).cachePages) {
+      if (isOpen(node, page)) {
+        return true;
+      }
+
+      page += 1;
+    }
+
+    return false;
+  }
+
   /// `truncate` of the file `node` of a read-write disk to `length` (the
-  /// caller checked the limit). `Ext2::Writer::truncate` frees the blocks
+  /// caller checked the limit). A cut that would cut a page open for writing
+  /// (`cutsOpenPage`) is `BUSY` and changes nothing, after the `READ_ONLY` of a
+  /// file with more than one link. `Ext2::Writer::truncate` frees the blocks
   /// past the end and zeroes the tail of the last block on the disk; the
   /// page cache follows: the cached page of that block gets its tail zeroed
   /// too (a dirty one would otherwise write the old bytes back), and the
@@ -1411,6 +1454,10 @@ namespace Fs::Vfs {
 
     if (length == old) {
       return OK;
+    }
+
+    if (cutsOpenPage(node, length)) {
+      return BUSY;
     }
 
     if (length > old) {
@@ -2513,7 +2560,8 @@ namespace Fs::Vfs {
   /// a program image, `TOO_LARGE` past `MAX_FILE_SIZE`, `NO_MEMORY`, or
   /// `READ_ONLY` for a file of a read-only disk or with more than one link.
   /// A disk file is cut or extended on the disk (`truncateDisk`): extending
-  /// leaves holes, and `IO` is possible.
+  /// leaves holes, and `IO` is possible; a cut that would cut a page open for
+  /// writing is `BUSY` too, and changes nothing.
   function truncate(node: *mut Fs::Node, length: u64): u64 {
     requireLock();
 

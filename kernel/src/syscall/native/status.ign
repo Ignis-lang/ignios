@@ -22,7 +22,7 @@
 //! | 6    | `NO_MEMORY`      | no frame, heap block, region or address left         |
 //! | 7    | `NOT_EMPTY`      | the directory has entries                            |
 //! | 8    | `INVALID`        | a malformed argument                                 |
-//! | 9    | `TOO_LARGE`      | a file would grow past its limit                     |
+//! | 9    | `TOO_LARGE`      | a file would grow past its limit, or a file mapping's offset and length overflow 64 bits |
 //! | 10   | `BAD_DESCRIPTOR` | the descriptor is not open, or not for this          |
 //! | 11   | `TOO_MANY_OPEN`  | the descriptor table is full                         |
 //! | 12   | `NOT_SEEKABLE`   | the descriptor cannot seek                           |
@@ -78,7 +78,8 @@ namespace Syscall::Native {
   /// A malformed argument.
   const INVALID: u64 = 8;
 
-  /// A file would grow past its limit.
+  /// A file would grow past its limit, or a file mapping's offset and length
+  /// overflow 64 bits (`Syscall::Core::OVERFLOW`, `-EOVERFLOW` on Linux).
   const TOO_LARGE: u64 = 9;
 
   /// The descriptor is not open, or not for this.
@@ -144,6 +145,7 @@ namespace Syscall::Native {
       Syscall::Core::NO_DEVICE -> NO_DEVICE,
       Syscall::Core::ACCESS -> ACCESS,
       Syscall::Core::NO_CHILD -> NO_CHILD,
+      Syscall::Core::OVERFLOW -> TOO_LARGE,
       Fs::Files::WOULD_BLOCK -> WOULD_BLOCK,
       Fs::Vfs::READ_ONLY -> READ_ONLY,
       Fs::Vfs::IO -> IO,

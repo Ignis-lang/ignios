@@ -93,11 +93,18 @@
 //! touch, and the pages past its end are zero pages. The pages of the bss of a
 //! program image are anonymous parts of an image region, and not file pages.
 //!
-//! A `truncate` of the file under a mapping zeroes the pages past the new end
-//! and drops their marks, but does not take them out of the page tables of the
-//! processes that map them: a page that was present stays present, reads
-//! zeros, and a store to it is not written (Linux would give a bus error at
-//! the next touch). A page that was not present is a bus error.
+//! A `truncate` of the file under a mapping that would cut a page open for
+//! writing, wholly or in its tail, is `BUSY` (`Fs::Vfs::truncate`,
+//! `ftruncate` and `open` with `O_TRUNC`): the kernel cannot take the entry of
+//! that page out of the page tables of the processes that map it (there is no
+//! walk from a node to its mappers), and a store through it after the cut
+//! would be lost. Linux allows the cut and gives a bus error at the next touch;
+//! IgniOS refuses it until the writers unmap or end. Any other cut works: the
+//! pages past the new end lose their marks and are zeroed, but are not taken
+//! out of the page tables of the processes that map them. Such a page was
+//! never open, so its entry is read-only: it stays present and reads zeros,
+//! and a store to it faults and is written like any other once the file is
+//! long enough again. A page that was not present is a bus error.
 //!
 //! ## Program images
 //!

@@ -93,6 +93,10 @@ namespace Syscall::Linux {
   /// Function not implemented (38).
   const ENOSYS: i64 = 38;
 
+  /// Value too large for defined data type (75): a file mapping whose
+  /// offset plus length overflows.
+  const EOVERFLOW: i64 = 75;
+
   /// Directory not empty (39).
   const ENOTEMPTY: i64 = 39;
 
@@ -141,6 +145,7 @@ namespace Syscall::Linux {
       Syscall::Core::NO_DEVICE -> ENODEV,
       Syscall::Core::ACCESS -> EACCES,
       Syscall::Core::NO_CHILD -> ECHILD,
+      Syscall::Core::OVERFLOW -> EOVERFLOW,
       _ -> EINVAL,
     };
   }

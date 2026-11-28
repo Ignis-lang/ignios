@@ -89,6 +89,9 @@ namespace Syscall::Core {
   /// The process is not a child of the caller, or the caller has none.
   const NO_CHILD: u64 = 103;
 
+  /// The offset and length of a file mapping reach past what 64 bits hold.
+  const OVERFLOW: u64 = 104;
+
   /// The most one `read` or `write` moves.
   const MAX_TRANSFER: u64 = 65536;
 
@@ -286,7 +289,9 @@ namespace Syscall::Core {
   /// from `offset` (a page multiple), privately or `shared`, lazily from
   /// the page cache: nothing is copied now. Returns `Fs::Vfs::INVALID` for
   /// a bad length, protection or offset or a shared anonymous mapping,
-  /// `Fs::Files::BAD_DESCRIPTOR`, `NO_DEVICE` for something other than a
+  /// `Fs::Files::BAD_DESCRIPTOR`, then `OVERFLOW` for a file mapping whose
+  /// `offset` plus `length` (rounded up to pages) does not fit in 64 bits,
+  /// `NO_DEVICE` for something other than a
   /// regular file, `ACCESS` for a descriptor not open for reading, or a
   /// writable shared mapping of one not open for writing. A writable shared
   /// mapping is then refused, in this order, with `Fs::Vfs::READ_ONLY` for a
@@ -320,6 +325,18 @@ namespace Syscall::Core {
     return result;
   }
 
+  /// True when `length` bytes rounded up to whole pages, from `offset`, end
+  /// past 2^64. A `length` too large to round up is not decided here.
+  function rangeWraps(offset: u64, length: u64): boolean {
+    if (length > 0xFFFFFFFFFFFFF000) {
+      return false;
+    }
+
+    let rounded: u64 = (length + 4095) & ~4095;
+
+    return offset > 0xFFFFFFFFFFFFFFFF - rounded;
+  }
+
   /// The body of `map`, with the VFS lock held for a file mapping.
   function mapFrom(
     anonymous: boolean,
@@ -344,6 +361,12 @@ namespace Syscall::Core {
 
       if (file == null) {
         return Fs::Files::BAD_DESCRIPTOR;
+      }
+
+      // Linux checks the range of a file mapping before what the file is
+      // and before the access mode of the descriptor.
+      if (rangeWraps(offset, length)) {
+        return OVERFLOW;
       }
 
       if ((*file).kind != Fs::Files::NODE || (*(*file).node).kind != Fs::Vfs::FILE) {

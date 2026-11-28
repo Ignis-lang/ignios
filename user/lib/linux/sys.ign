@@ -332,6 +332,10 @@ export namespace Sys {
   /// Function not implemented (38).
   const ENOSYS: i64 = 38;
 
+  /// Value too large for defined data type (75): a file mapping whose offset
+  /// plus length overflows.
+  const EOVERFLOW: i64 = 75;
+
   /// Interrupted (4): a futex wait ended by a kill.
   const EINTR: i64 = 4;
 
@@ -712,7 +716,8 @@ export namespace Sys {
   /// writing to `length` bytes. 0 or -errno: `-EINVAL` for a negative
   /// `length` (whatever the descriptor), for a descriptor that is not a
   /// regular file (a directory) or not open for writing, `-EBADF`, `-EFBIG`
-  /// past 64 MiB.
+  /// past 64 MiB, `-EBUSY` for a running program's file and for a cut below a
+  /// page a writable shared mapping of a disk file may still store to.
   function truncate(descriptor: u64, length: u64): i64 {
     return call2(FTRUNCATE, descriptor, length);
   }
@@ -776,6 +781,7 @@ export namespace Sys {
       ENOSPC -> "No space left on device",
       EMLINK -> "Too many links",
       ENOSYS -> "Function not implemented",
+      EOVERFLOW -> "Value too large for defined data type",
       _ -> "Unknown error",
     };
   }
