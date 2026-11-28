@@ -290,7 +290,9 @@ namespace Syscall::Core {
   /// the page cache: nothing is copied now. Returns `Fs::Vfs::INVALID` for
   /// a bad length, protection or offset or a shared anonymous mapping,
   /// `Fs::Files::BAD_DESCRIPTOR`, then `OVERFLOW` for a file mapping whose
-  /// `offset` plus `length` (rounded up to pages) does not fit in 64 bits,
+  /// `offset` plus `length` (rounded up to pages) does not fit in 64 bits
+  /// (`Fs::Vfs::NO_MEMORY` when that `length` is more than the mapping area
+  /// holds, `Proc::Memory::isMappable`),
   /// `NO_DEVICE` for something other than a
   /// regular file, `ACCESS` for a descriptor not open for reading, or a
   /// writable shared mapping of one not open for writing. A writable shared
@@ -364,9 +366,10 @@ namespace Syscall::Core {
       }
 
       // Linux checks the range of a file mapping before what the file is
-      // and before the access mode of the descriptor.
+      // and before the access mode of the descriptor, but after it found
+      // that no address space holds the length (`ENOMEM`).
       if (rangeWraps(offset, length)) {
-        return OVERFLOW;
+        return Proc::Memory::isMappable(length) ? OVERFLOW : Fs::Vfs::NO_MEMORY;
       }
 
       if ((*file).kind != Fs::Files::NODE || (*(*file).node).kind != Fs::Vfs::FILE) {

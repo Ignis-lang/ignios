@@ -486,7 +486,7 @@ namespace Proc::Memory {
     shared: boolean,
     address: *mut u64
   ): u64 {
-    if (slot >= MAX_SLOTS || length == 0 || length > MAP_TOP - MAP_BOTTOM || ((protection & WRITE) != 0 && (protection & EXECUTE) != 0)) {
+    if (slot >= MAX_SLOTS || length == 0 || !isMappable(length) || ((protection & WRITE) != 0 && (protection & EXECUTE) != 0)) {
       return INVALID;
     }
 
@@ -500,6 +500,13 @@ namespace Proc::Memory {
     unlockSpace(slot, taken);
 
     return status;
+  }
+
+  /// True when a region of `length` bytes fits in the mapping area at all,
+  /// between `MAP_BOTTOM` and `MAP_TOP`. `map` refuses a longer one as
+  /// `INVALID`.
+  function isMappable(length: u64): boolean {
+    return length <= MAP_TOP - MAP_BOTTOM;
   }
 
   /// `map` with valid arguments and the address space lock held.
