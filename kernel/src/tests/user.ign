@@ -458,7 +458,7 @@ namespace Tests::User {
     if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
       Drivers::Console::writeLine("user: disktest passed, -EROFS for every change under /disk, a second run took no frame or heap byte");
     } else {
-      Drivers::Console::write("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, 100 MiB of a sparse file read past the 64 MiB limit, a second run took no frame or heap byte");
+      Drivers::Console::writeLine("user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk, a full disk and its space back, every errno, 100 MiB of a sparse file read past the 64 MiB limit, a second run took no frame or heap byte");
     }
 
     runDiskFault(disk);
