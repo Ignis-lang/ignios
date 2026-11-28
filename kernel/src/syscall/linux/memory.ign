@@ -65,14 +65,20 @@
 //! system can hold (past 2^63 on most of them); IgniOS answers `-EFBIG` for a
 //! writable shared range past 64 MiB and maps the others. A `length` that no
 //! address space holds (more than the mapping area, 0x6F0000000000 bytes) is
-//! `-ENOMEM` before the range is looked at, as on Linux, so `length`
-//! 0xFFFFFFFFFFFFF000 at `offset` 4096 is `-ENOMEM`, not `-EOVERFLOW`.
+//! `-ENOMEM` here, before the range is looked at, when the range also wraps:
+//! `length` 0xFFFFFFFFFFFFF000 at `offset` 4096 is `-ENOMEM`, not
+//! `-EOVERFLOW`. The area is fixed, so the answer does not depend on what is
+//! mapped. On Linux the `-ENOMEM` depends on the free address space, so a
+//! `length` of exactly the area with an `offset` that wraps is `-EOVERFLOW`
+//! here and `-ENOMEM` on the host.
 //!
 //! Where `mmap` still differs from Linux, from before the overflow check:
 //! - a `length` more than the mapping area holds, when `offset` plus `length`
 //!   does not wrap (`length` 0xFFFFFFFFFFFFF000 at offset 0), and a `length`
 //!   above 0xFFFFFFFFFFFFF000 (it rounds to 0 on Linux) at any offset, anonymous
-//!   mappings included, are `-EINVAL` here and `-ENOMEM` on Linux;
+//!   mappings included, are `-EINVAL` here and `-ENOMEM` on Linux, except a
+//!   writable shared mapping of a disk file, where the 64 MiB limit answers
+//!   first with `-EFBIG`;
 //! - a descriptor that is not a regular file is `-ENODEV` before the access
 //!   mode is looked at, so the write end of a pipe is `-ENODEV` where Linux
 //!   says `-EACCES`;
