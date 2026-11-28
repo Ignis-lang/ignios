@@ -18,9 +18,14 @@
  *
  *   u64 ignis_main(u64 argc, u64 *argv)    System V: rdi, rsi, result in rax
  *
- * and passes the result to exit_group (Linux number 231), which ends every
- * thread of the process; exit (60) would end only the calling thread. ignis_main is the program's
- * `main`, exported with @externName("ignis_main"). */
+ * and passes the result to
+ *
+ *   never ignis_exit(u64 status)           Sys::exitWithMain in user/lib/linux/sys.ign
+ *
+ * which is `Sys::exit`: exit_group (Linux number 231) ends every thread of the
+ * process, where exit (60) would end only the calling thread, and a status
+ * above 255 prints the message of `Sys::exit` and ends with 255. ignis_main is
+ * the program's `main`, exported with @externName("ignis_main"). */
 
 .intel_syntax noprefix
 
@@ -33,9 +38,8 @@ _start:
     lea rsi, [rsp + 8]      /* argv */
     and rsp, -16            /* already aligned by the kernel; kept for safety */
     call ignis_main
-    mov rdi, rax            /* exit_group(status) */
-    mov eax, 231
-    syscall
-    ud2                     /* exit_group does not return */
+    mov rdi, rax            /* ignis_exit(status) */
+    call ignis_exit
+    ud2                     /* ignis_exit does not return */
 
 .section .note.GNU-stack,"",@progbits

@@ -414,6 +414,13 @@ export namespace Sys {
     }
   }
 
+  /// What `_start` (`start.S`) calls with the value `main` returned: `exit`,
+  /// so a value above `MAX_EXIT_STATUS` ends the process the same way.
+  @externName("ignis_exit")
+  function exitWithMain(status: u64): never {
+    exit(status);
+  }
+
   /// Ends the calling thread only, with `status` (`exit`); the process
   /// ends with its last thread.
   function exitThread(status: u64): never {

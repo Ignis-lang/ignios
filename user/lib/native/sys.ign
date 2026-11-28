@@ -594,6 +594,13 @@ export namespace Sys {
     }
   }
 
+  /// What `_start` (`start.S`) calls with the value `main` returned: `exit`,
+  /// so a value above `MAX_EXIT_STATUS` ends the process the same way.
+  @externName("ignis_exit")
+  function exitWithMain(status: u64): never {
+    exit(status);
+  }
+
   /// The id of the calling process.
   function getPid(): i64 {
     return portable(call0(PROCESS_ID));

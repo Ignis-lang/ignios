@@ -17,8 +17,13 @@
  *
  *   u64 ignis_main(u64 argc, u64 *argv)
  *
- * and passes the result to the native EXIT call: number 0 in RAX, the status
- * in RDI. */
+ * and passes the result to
+ *
+ *   never ignis_exit(u64 status)           Sys::exitWithMain in user/lib/native/sys.ign
+ *
+ * which is `Sys::exit`: the native EXIT call (number 0 in RAX, the status in
+ * RDI), and a status above 255 prints the message of `Sys::exit` and ends
+ * with 255. */
 
 .intel_syntax noprefix
 
@@ -40,9 +45,8 @@ _start:
     lea rsi, [rsp + 8]      /* argv */
     and rsp, -16
     call ignis_main
-    mov rdi, rax            /* EXIT(status) */
-    xor eax, eax
-    syscall
-    ud2                     /* EXIT does not return */
+    mov rdi, rax            /* ignis_exit(status) */
+    call ignis_exit
+    ud2                     /* ignis_exit does not return */
 
 .section .note.GNU-stack,"",@progbits
