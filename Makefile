@@ -29,7 +29,9 @@
 # that must not change. After a boot with the data disk, the disk gate checks
 # that the image is a consistent ext2 file system (`e2fsck -fn`) and that
 # `debugfs` reads back the subtree `/dir/kept` the writer self-test leaves; the
-# kernel writes it, so its bytes change. `baddisktest` checks that the disk that is
+# kernel writes it, so its bytes change; it also compares the four files of
+# `/dir/mapped`, which processes wrote through writable shared mappings, byte
+# for byte (storage S6). `baddisktest` checks that the disk that is
 # not ext2 is byte for byte unchanged.
 
 # The Ignis compiler. Override with `make IGNIS=/path/to/ignis`.
@@ -392,6 +394,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^eviction: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^virtio: remote wake self-test skipped, no scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^disk program: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
+			&& grep -q '^disk mapping: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
+			&& ! grep -q '^user: writable shared mappings of disk files' $(SERIAL_LOG) \
 			&& ! grep -q '^user: programs on /disk' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG); \
 	else \
@@ -410,6 +414,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG) \
 			&& grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG) \
+			&& grep -q '^disk mapping: self-test ok, a page is not writable before its first store' $(SERIAL_LOG) \
+			&& grep -q '^user: writable shared mappings of disk files reach the disk: stores in the direct, single and double indirect ranges' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed' $(SERIAL_LOG) \
 			&& grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG) \
 			&& grep -q '^user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before' $(SERIAL_LOG); \
@@ -526,6 +532,8 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
 	grep -q '^mount: self-test ok, .*create, remove, write, truncate and writable opens refused' $(SERIAL_LOG)
 	grep -q '^disk program: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
+	grep -q '^disk mapping: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
+	grep -q '^user: writable shared mappings of disk files skipped, the data disk mounts read-only' $(SERIAL_LOG)
 	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
 	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
 	! grep -q 'read-write' $(SERIAL_LOG)

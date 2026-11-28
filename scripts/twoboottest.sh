@@ -13,6 +13,13 @@
 #     after boot 2   e2fsck -fn returns 0, /dir/persist and /dir/copied are
 #                    gone, the superblock is clean
 #
+# The first boot also types `mmtest shared persist /disk/dir/mapkept`, which
+# stores through a writable shared mapping of a new file and ends without a
+# `sync` or an `munmap`; the sync of its `shutdown` must write the stores, so
+# the second boot's `mmtest shared persist` (the same line) finds the bytes
+# and removes the file, and the gate finds `/dir/mapkept` after the first boot
+# and not after the second (storage S6).
+#
 # The role of each boot comes from the disk, not from the script. The image
 # is not rebuilt between the boots: the second boot's self-tests start from
 # what the first left, which includes a superblock marked clean by the sync
@@ -102,14 +109,18 @@ send_monitor_commands() {
   if [ "$1" = first ]; then
     type_after 1 "disktest persist" || return 0
     wait_for_count "$2" 1 || return 0
-    type_after 2 "cat /bin/hello > /disk/dir/copied" || return 0
-    type_after 3 shutdown || return 0
+    type_after 2 "mmtest shared persist /disk/dir/mapkept" || return 0
+    wait_for_count '^mmtest: the stores through the mapping are made, not synced' 1 || return 0
+    type_after 3 "cat /bin/hello > /disk/dir/copied" || return 0
+    type_after 4 shutdown || return 0
   else
     type_after 1 "/disk/dir/copied one two" || return 0
     type_after 2 "rm /disk/dir/copied" || return 0
     type_after 3 "disktest persist" || return 0
     wait_for_count "$2" 1 || return 0
-    type_after 4 shutdown || return 0
+    type_after 4 "mmtest shared persist /disk/dir/mapkept" || return 0
+    wait_for_count '^mmtest: the stores through the mapping of the previous boot were on the disk' 1 || return 0
+    type_after 5 shutdown || return 0
   fi
 
   wait_for_count 'power: shutting down' 1 || return 0

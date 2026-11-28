@@ -28,6 +28,7 @@
 //! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
 //! | `Tests::Eviction`     | `eviction.ign`      | disk pages evicted from the page cache: a lowered limit holds, mapped pages stay, an allocation failure evicts, dirty pages are written back, a failing disk keeps them, 400 MiB read with the default limit |
 //! | `Tests::DiskProgram`  | `disk_program.ign`  | programs on `/disk`: the seeded `hello` and `fstest` and copies run as those of `/bin`, pages read on first touch only, evictable after, a program over a lowered cache limit, the rules of a running program's file, a failed read at the start (EIO) and at a fault (SIGBUS), files that are not programs; two spaces of a disk program share their text frames |
+//! | `Tests::DiskMapping`  | `disk_mapping.ign`  | writable `MAP_SHARED` mappings of disk files: pages not writable before the first store, dirty and open marks, the block of a hole allocated at the fault, a sync keeping open pages dirty, the last writer's end, a cut and eviction under a mapping, the tail past the end; then processes: stores in every block range read back from the disk, every refusal, SIGBUS past the end, past a cut and on a full disk, peers, a held mapping, the shootdown of the first store, a concurrent run on every processor |
 //! | `Tests::Seeded`       | `seeded.ign`        | not a test: whether the data disk is the seeded image or the compat image (their UUIDs), so the writer test, the three above and the disk run of `Tests::User` skip on any other disk |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
@@ -55,6 +56,7 @@ import _ from "./address_space";
 import _ from "./blocks";
 import _ from "./context";
 import _ from "./cpu_local";
+import _ from "./disk_mapping";
 import _ from "./disk_program";
 import _ from "./eviction";
 import _ from "./ext2";

@@ -33,6 +33,17 @@
 #     empty     0 bytes
 #     sub/deep  "deep\n"
 #
+# `Tests::DiskMapping` (storage S6) leaves `/dir/mapped` with four files of
+# 4501604 bytes that `mmtest shared store` wrote through a writable shared
+# mapping: `ssync`, `sfsync` and `sexit` (two waves of stores around a
+# `sync`, an `fsync` or nothing) and `sunmap` (one wave, then `munmap`), each
+# compared with the bytes `mapped_expected` computes from the rules in
+# `user/mmtest/src/main.ign` (holes in the direct, single and double indirect
+# ranges, pages over written ones, a `read` into the mapping, a last page
+# that ends after 100 bytes). In the two-boot check the first boot's `mmtest
+# shared persist` also leaves `/dir/mapkept`, a file of the same bytes as
+# `sexit` that was stored through a mapping and never synced by its process.
+#
 # The seeded files (`hello.txt`, `dir/sub/note.txt`, `big`, `huge`, `vast`) must be as
 # `scripts/mkdiskroot.py` wrote them, and the seeded programs `hello` and
 # `fstest` the built ELF files (storage S6). Directory records whose inode
@@ -200,6 +211,44 @@ sys.exit(0 if position == size else 1)'; then
 	fi
 }
 
+# Writes to the file $2 the bytes `mmtest shared store` leaves in a file: $1
+# is 1 when the second wave of stores ran, 0 for the variant that unmapped
+# first.
+mapped_expected() {
+	python3 -I -c '
+import sys
+PAGE, PAGES, TAIL = 4096, 1099, 100
+second = sys.argv[1] == "1"
+motd = b"Welcome to IgniOS.\n"
+data = bytearray(PAGES * PAGE + TAIL)
+data.extend(bytes(PAGE))
+def written(p):
+    return bytes((p * 13 + i + 5) & 255 for i in range(PAGE))
+def pattern(p):
+    return bytes((p * 31 + i * 7 + 1) & 255 for i in range(PAGE))
+for p in (2, 700, 5, 1034):
+    data[p * PAGE:(p + 1) * PAGE] = written(p)
+for p in (0, 11, 1035, 1036, PAGES):
+    data[p * PAGE:(p + 1) * PAGE] = pattern(p)
+data[12 * PAGE:(12 + 1) * PAGE] = pattern(12)
+data[12 * PAGE:12 * PAGE + len(motd)] = motd
+for p in (2, 700):
+    data[p * PAGE + 100:p * PAGE + 108] = bytes([0xE0 + (p & 15)]) * 8
+data[5 * PAGE + 200:5 * PAGE + 208] = bytes([0xAB]) * 8
+if second:
+    for p in (0, 11, 12, 1035, 1036, PAGES, 2, 700):
+        data[p * PAGE + 17] = (0x5A ^ p) & 255
+sys.stdout.buffer.write(bytes(data[:PAGES * PAGE + TAIL]))
+' "$1" > "$2"
+}
+
+# Exits 1 unless the file $1 of the image is the bytes `mapped_expected $2`
+# computes.
+same_mapped() {
+	mapped_expected "$2" "$work/mapped.wanted"
+	same_bytes "$1" "$work/mapped.wanted"
+}
+
 # Compares the subtrees the tests leave with what they wrote. `persist` is
 # `present` or `absent`: whether `/dir/persist` must be there.
 content() {
@@ -210,13 +259,22 @@ content() {
 
 	if [ "$persist" = present ]; then
 		expect "the listing of /dir" "$(listing /dir)" \
-			"$(printf '040755 kept\n040755 left\n040755 persist\n040755 sub\n100644 copied %s' "$(wc -c < "$elfs/hello.elf")")"
+			"$(printf '040755 kept\n040755 left\n040755 mapped\n040755 persist\n040755 sub\n100644 copied %s\n100644 mapkept 4501604' "$(wc -c < "$elfs/hello.elf")")"
 		same_bytes /dir/copied "$elfs/hello.elf"
-		expect "the links of /dir" "$(links /dir)" 6
+		same_mapped /dir/mapkept 1
+		expect "the links of /dir" "$(links /dir)" 7
 	else
-		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 sub')"
-		expect "the links of /dir" "$(links /dir)" 5
+		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 mapped\n040755 sub')"
+		expect "the links of /dir" "$(links /dir)" 6
 	fi
+
+	expect "the listing of /dir/mapped" "$(listing /dir/mapped)" \
+		"$(printf '100644 sexit 4501604\n100644 sfsync 4501604\n100644 ssync 4501604\n100644 sunmap 4501604')"
+	expect "the links of /dir/mapped" "$(links /dir/mapped)" 2
+	same_mapped /dir/mapped/ssync 1
+	same_mapped /dir/mapped/sfsync 1
+	same_mapped /dir/mapped/sexit 1
+	same_mapped /dir/mapped/sunmap 0
 
 	expect "the listing of /dir/kept" "$(listing /dir/kept)" \
 		"$(printf '040755 sub\n040755 wide\n100644 blocks 53348\n100644 hello.txt 35')"

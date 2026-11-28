@@ -787,6 +787,7 @@ namespace Tests::DiskProgram {
     checkLoadIsLazy(program);
 
     Tests::ProgramImage::checkPrivateData(program);
+    Tests::ProgramImage::checkSharedWriter(program);
 
     // A program with its entry in its data starts nothing and gives
     // everything back; the starting takes the process table lock, which

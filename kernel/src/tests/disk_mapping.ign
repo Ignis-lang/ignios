@@ -1,0 +1,1009 @@
+//!
+//! # Writable Shared Mappings of Disk Files Self-Test
+//!
+//! Checks that a store through a `MAP_SHARED` mapping of a file on the ext2
+//! disk mounted at `/disk` reaches the disk, and that nothing else does
+//! (storage S6, `odd/tasks/storage-disk-exec-mmap.md` D1-D7).
+//!
+//! ## Overview
+//!
+//! Two parts. `runKernel`, called from `main.ign` right after
+//! `Tests::DiskProgram::runImages`, works on a space of its own and the free
+//! process slot 61 with the VFS lock held, as that test does, and looks at
+//! what ring 3 cannot see: the page table bits, the marks of the node, the
+//! blocks of the inode and the bytes of the disk block read around the page
+//! cache. `run`, called from `Tests::User::runDisk` once the processors and
+//! the scheduler run, makes processes of `mmtest shared ...` store through
+//! mappings and checks what is left, in the cache and on the disk.
+//!
+//! | Check (`runKernel`) | What it proves                                                    |
+//! |---------------------|-------------------------------------------------------------------|
+//! | read                | a read fault maps the cache frame without `WRITABLE` and marks nothing; a read fault of a hole allocates nothing |
+//! | store               | the first store faults: the page becomes writable, dirty and open; a hole gets its block then; one more store needs no fault |
+//! | sync                | a sync writes an open page and keeps it dirty; a store after the sync is written by the next one; the write-back allocates nothing |
+//! | last writer         | after the last writable mapping goes the open marks are gone and the pages stay dirty; the next sync writes them once and cleans them, the one after writes nothing |
+//! | truncate            | a dirty mapped page below the cut keeps its bytes and its marks, only the tail of the new last page is zeroed; the pages past it lose their marks and read zeros while mapped, and a page not yet mapped there is a bus error |
+//! | evict               | a mapped page is never evicted, and the file cannot be removed; once unmapped a dirty page is evicted and its bytes are on the disk first |
+//! | tail                | the bytes of the last page past the end of the file stay zeros on the disk and in a file that grows |
+//! | memory              | a writable shared mapping of an in-memory file is writable at its first touch and marks nothing, and a page past the end is a zero page, as before |
+//!
+//! | Check (`run`)       | What it proves                                                    |
+//! |---------------------|-------------------------------------------------------------------|
+//! | stores              | `mmtest shared store` stores across the direct, single and double indirect ranges, into holes and over written pages, through `read` into the mapping and a `write` seen at once, then a sync, an fsync, a munmap or nothing; the file on the disk has the bytes after another process synced (or, for munmap, after an eviction of its dirty pages) and the cache was emptied; the files are left for the host gate |
+//! | refusals            | every refusal of a writable shared mapping, with its errno (`mmtest shared refuse`) |
+//! | past the end        | a touch wholly past the end of a disk file is SIGBUS for shared and private mappings, read and write; a copy into it is `-EFAULT`; an in-memory file maps zeros there |
+//! | cut file            | a file cut under a mapping: the page stored before stays, a page not yet touched past the cut is SIGBUS |
+//! | peers               | two processes map one file: each sees the other's store at once, and `read` and `write` agree |
+//! | hold                | with a process holding the mapping a sync keeps its pages dirty, eviction and `unlink` leave the file alone; once it is killed the pages are dirty but not open, and a sync cleans them |
+//! | shootdown           | the first store to a page makes it writable and drops the stale entries of the other processors that run the space |
+//! | full disk           | a store to a hole of a full disk ends the process with SIGBUS (135) and leaves the file, its blocks and the image whole; after space is freed the same store works |
+//! | concurrency         | processes and threads store, `write`, `read`, `sync`, `fsync` and `ftruncate` over two files on every processor; the bytes are the expected ones in the cache and, after an eviction, on the disk |
+//!
+//! ```text
+//!   disk mapping: self-test ok ... (runKernel)
+//!   user: writable shared mappings of disk files ... (run)
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Fs from "@fs";
+import Lib from "@lib";
+import Mm from "@mm";
+import Proc from "@proc";
+import Sched from "@sched";
+import Smp from "@smp";
+import _ from "./disk_program";
+import _ from "./seeded";
+
+/// The scratch inode of the checks.
+record DiskMappingState {
+  static mut inode: Ext2::Inode;
+  static mut directory: Ext2::Inode;
+
+  /// Eight bytes read from a file.
+  static mut grown: u8[8];
+}
+
+/// The checks.
+namespace Tests::DiskMapping {
+  /// The process slot `runKernel` uses: free while the boot self-tests run.
+  const SLOT: u64 = 61;
+
+  /// 4 KiB.
+  const PAGE: u64 = 4096;
+
+  /// 128 plus SIGBUS.
+  const KILLED_BY_BUS: u64 = 135;
+
+  /// The directory of the files the checks make, which the host gate reads.
+  const DIRECTORY: str = "/disk/dir/mapped";
+
+  /// The bytes a store writes in `checkSyncMarks`.
+  const BYTES_A: u8 = 0xA5;
+  const BYTES_B: u8 = 0xA6;
+
+  /// Panics with `what` unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("disk mapping self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("disk mapping self-test: a check failed");
+    }
+  }
+
+  /// Panics with `what` unless `got` is `wanted`, after printing both.
+  function expectNumber(got: u64, wanted: u64, what: str): void {
+    if (got != wanted) {
+      Drivers::Console::write("disk mapping self-test: ");
+      Drivers::Console::write(what);
+      Drivers::Console::write(": got ");
+      Drivers::Console::writeDecimal(got);
+      Drivers::Console::write(", expected ");
+      Drivers::Console::writeDecimal(wanted);
+      Drivers::Console::writeLine("");
+      @panic("disk mapping self-test: a number was not the expected one");
+    }
+  }
+
+  /// The length of the NUL-terminated `text`.
+  function lengthOf(text: str): u64 {
+    let mut length: u64 = 0;
+
+    while (*(text as *u8 + length) != 0) {
+      length += 1;
+    }
+
+    return length;
+  }
+
+  // -------------------------------------------------------------------------
+  // The kernel part.
+  // -------------------------------------------------------------------------
+
+  /// Runs the checks that look inside the kernel. Skips unless the data disk
+  /// is the seeded image mounted read-write. Panics on the first violation.
+  function runKernel(): void {
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("disk mapping: self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    if (!Tests::Seeded::isSeeded(Fs::Mount::findDisk())) {
+      Drivers::Console::writeLine("disk mapping: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
+
+    if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
+      Drivers::Console::writeLine("disk mapping: self-test skipped, the data disk mounts read-only");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    // The region table, the marks and the cache tables come from the heap:
+    // make it big enough first so it does not grow inside a count.
+    Mm::Heap::free(Mm::Heap::allocate(65536, 16));
+    Proc::Memory::reset(SLOT);
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
+    let root: u64 = Mm::AddressSpace::create();
+
+    must(root != Mm::Pmm::NO_FRAME, "no address space");
+
+    let node: *mut Fs::Node = makeFile("dmap");
+
+    let region: u64 = checkReadAndStore(root, node);
+
+    checkSyncMarks(root, node, region);
+    checkTruncate(root, node);
+    checkEvict(root, node);
+    checkTail(root);
+    checkMemory(root);
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the test file could not be removed");
+    Proc::Memory::reset(SLOT);
+    Mm::AddressSpace::destroy(root);
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied at the end");
+    must(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages() == freeBefore && Mm::Pmm::reservedFrameCount() == reservedBefore, "frames or reservations leaked");
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("disk mapping: self-test ok, a page is not writable before its first store, a store marks it dirty and open and allocates a hole's block, a sync keeps it dirty while a writer exists and the last writer's end opens none, a cut keeps what is below it, a mapped page stays and an unmapped dirty one is written first, the tail past the end stays zero");
+  }
+
+  /// Creates `/disk/<name>`: four pages of bytes (page `p` is `0x40 + p`),
+  /// then holes to the end of an 8-page file. The lock is held. The pages
+  /// are synced and out of the cache.
+  function makeFile(name: str): *mut Fs::Node {
+    let mut node: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(Fs::Mount::node(), name as *u8, lengthOf(name), Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "the test file could not be created");
+
+    let mut page: u64 = 0;
+
+    while (page < 4) {
+      let mut byte: u8 = (0x40 + page) as u8;
+      let mut offset: u64 = 0;
+
+      while (offset < PAGE) {
+        must(Fs::Vfs::write(node, page * PAGE + offset, &mut byte as *u8, 1) == Fs::Vfs::OK, "the test file could not be written");
+        offset += 512;
+      }
+
+      page += 1;
+    }
+
+    must(Fs::Vfs::truncate(node, 8 * PAGE) == Fs::Vfs::OK, "the test file could not be grown");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+
+    return node;
+  }
+
+  /// Maps `pages` pages of `node`, shared and writable, and returns the
+  /// start.
+  function mapShared(root: u64, node: *mut Fs::Node, pages: u64, shared: boolean, protection: u64): u64 {
+    let mut address: u64 = 0;
+
+    must(Proc::Memory::map(SLOT, root, pages * PAGE, protection, node, 0, shared, &mut address as *mut u64) == Proc::Memory::OK, "a file mapping failed");
+
+    return address;
+  }
+
+  /// Resolves `access` at `address`; panics when it is refused.
+  function touch(root: u64, address: u64, access: u64): void {
+    must(Proc::Memory::resolve(SLOT, root, address, access), "an allowed access was refused");
+  }
+
+  /// True when the page at `address` is present and writable.
+  function isWritable(root: u64, address: u64): boolean {
+    return Mm::AddressSpace::translateUser(root, address, true) != Mm::AddressSpace::NOT_MAPPED;
+  }
+
+  /// True when the page at `address` is present.
+  function isPresent(root: u64, address: u64): boolean {
+    return Mm::AddressSpace::translateUser(root, address, false) != Mm::AddressSpace::NOT_MAPPED;
+  }
+
+  /// The byte at the user address `address` (the page is present).
+  function byteAt(root: u64, address: u64): u8 {
+    let translated: u64 = Mm::AddressSpace::translateUser(root, address, false);
+
+    must(translated != Mm::AddressSpace::NOT_MAPPED, "a resolved page is not mapped");
+
+    return *(Boot::Hhdm::toVirtual(translated) as *mut u8);
+  }
+
+  /// Stores `count` bytes of `value` at the user address `address`, as a
+  /// process would after the fault: the page must be writable.
+  function store(root: u64, address: u64, value: u8, count: u64): void {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      let mut byte: u8 = value;
+
+      must(Mm::AddressSpace::copyToUser(root, address + index, &mut byte as *u8, 1), "a store to a writable page failed");
+      index += 1;
+    }
+  }
+
+  /// The `i_blocks` of `node`: 8 sectors for each block it holds.
+  function sectors(node: *mut Fs::Node): u64 {
+    let mut value: u64 = 0;
+
+    must(Fs::Vfs::sectorsOf(node, &mut value as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+
+    return value;
+  }
+
+  /// The byte `index` of file block `page` of `node` as the disk has it,
+  /// read around the page cache.
+  function blockByte(node: *mut Fs::Node, page: u64, index: u64): u8 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut DiskMappingState::inode as *mut Ext2::Inode;
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    must(frame != Mm::Pmm::NO_FRAME, "no frame for a block");
+    must(Ext2::Reader::readInode(fs, (*node).inode, inode) == Ext2::Reader::OK, "the inode could not be read");
+    must(Ext2::Reader::readFileBlock(fs, inode as *Ext2::Inode, page, frame) == Ext2::Reader::OK, "a block could not be read");
+
+    let value: u8 = *(Boot::Hhdm::toVirtual(frame) + index);
+
+    Mm::Pmm::freeFrame(frame);
+
+    return value;
+  }
+
+  /// Fills file block `page` of `node` on the disk with `value`, around the
+  /// page cache: a marker that the next write-back of the page overwrites.
+  function plant(node: *mut Fs::Node, page: u64, value: u8): void {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut DiskMappingState::inode as *mut Ext2::Inode;
+    let frame: u64 = Mm::Pmm::allocateFrame();
+    let mut block: u64 = 0;
+
+    must(frame != Mm::Pmm::NO_FRAME, "no frame for a block");
+    must(Ext2::Reader::readInode(fs, (*node).inode, inode) == Ext2::Reader::OK, "the inode could not be read");
+    must(Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, page, &mut block as *mut u64) == Ext2::Reader::OK && block != 0, "the block of a page is a hole");
+    Lib::Mem::fill(Boot::Hhdm::toVirtual(frame), value as i32, PAGE);
+    must(Ext2::Writer::writeData(fs, block, frame) == Ext2::Writer::OK, "a marker could not be written");
+    Mm::Pmm::freeFrame(frame);
+  }
+
+  /// D1 and D3: a read marks nothing, the first store marks and allocates.
+  /// Leaves `node` mapped over 8 pages at the returned start with pages 0, 6
+  /// and 7 (holes) written to, in the state `checkSyncMarks` continues.
+  function checkReadAndStore(root: u64, node: *mut Fs::Node): u64 {
+    let blocks: u64 = sectors(node);
+    let region: u64 = mapShared(root, node, 8, true, Proc::Memory::READ | Proc::Memory::WRITE);
+
+    touch(root, region, Proc::Memory::READ);
+    touch(root, region + 6 * PAGE, Proc::Memory::READ);
+
+    must(isPresent(root, region) && !isWritable(root, region) && !isWritable(root, region + 6 * PAGE), "a read fault mapped a page of a writable shared mapping writable");
+    must((*node).dirtyPages == 0 && (*node).openPages == 0, "a read fault marked a page");
+    expectNumber(sectors(node), blocks, "the blocks after the read fault of a hole");
+    must(byteAt(root, region) == 0x40 && byteAt(root, region + 6 * PAGE) == 0, "the pages read wrong");
+
+    touch(root, region, Proc::Memory::WRITE);
+    must(isWritable(root, region), "the first store did not make the page writable");
+    must(Fs::Vfs::isDirty(node, 0) && Fs::Vfs::isOpen(node, 0) && (*node).dirtyPages == 1 && (*node).openPages == 1, "the first store did not mark the page dirty and open");
+    expectNumber(sectors(node), blocks, "the blocks after a store to a page that has its block");
+
+    touch(root, region + 6 * PAGE, Proc::Memory::WRITE);
+    must(isWritable(root, region + 6 * PAGE) && Fs::Vfs::isDirty(node, 6) && Fs::Vfs::isOpen(node, 6), "the first store to a hole did not mark the page");
+    expectNumber(sectors(node), blocks + 8, "the blocks after the first store to a hole");
+    must(!Fs::Vfs::isDirty(node, 1) && !isPresent(root, region + PAGE), "a page nothing touched is mapped or marked");
+
+    // A page nothing touched: the first access is a store, the page is
+    // mapped and made writable in one fault.
+    touch(root, region + 7 * PAGE, Proc::Memory::WRITE);
+    must(isWritable(root, region + 7 * PAGE) && Fs::Vfs::isOpen(node, 7), "a first access that is a store did not leave the page writable and open");
+    expectNumber(sectors(node), blocks + 16, "the blocks after the first store to a second hole");
+
+    return region;
+  }
+
+  /// D2 and D3: what a sync does with open pages and what the last writer's
+  /// end does. Continues from `checkReadAndStore`, whose mapping at `region`
+  /// it removes.
+  function checkSyncMarks(root: u64, node: *mut Fs::Node, region: u64): void {
+    let blocks: u64 = sectors(node);
+
+    store(root, region + 5, BYTES_A, 1);
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK, "the sync failed");
+    expectNumber(blockByte(node, 0, 5) as u64, BYTES_A as u64, "the byte a store wrote to the disk");
+    must((*node).dirtyPages == 3 && (*node).openPages == 3, "a sync cleaned a page a writable mapping may store to again");
+    expectNumber(sectors(node), blocks, "the blocks after the write-back (it allocates nothing)");
+
+    // A store after the sync reaches the disk with the next one.
+    store(root, region + 5, BYTES_B, 1);
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK, "the second sync failed");
+    expectNumber(blockByte(node, 0, 5) as u64, BYTES_B as u64, "the byte a store after a sync wrote to the disk");
+
+    // The last writer goes: the marks open are gone, the pages stay dirty.
+    must(Proc::Memory::unmap(SLOT, root, region, 8 * PAGE) == Proc::Memory::OK, "unmap failed");
+    must((*node).sharedWriters == 0 && (*node).openPages == 0, "the last writer's end left open marks");
+    must((*node).dirtyPages == 3 && Fs::Vfs::isDirty(node, 0) && Fs::Vfs::isDirty(node, 6) && Fs::Vfs::isDirty(node, 7), "the last writer's end cleaned or forgot dirty pages");
+
+    plant(node, 0, 0xEE);
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK && (*node).dirtyPages == 0, "the sync after the last writer left a page dirty");
+    expectNumber(blockByte(node, 0, 5) as u64, BYTES_B as u64, "the byte a store wrote, in the sync after the last writer");
+
+    // Clean now: a further sync writes nothing, so the marker stays.
+    plant(node, 0, 0xEE);
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK, "the third sync failed");
+    expectNumber(blockByte(node, 0, 5) as u64, 0xEE, "a clean page was written again");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+  }
+
+  /// D5: a cut under a mapping.
+  function checkTruncate(root: u64, node: *mut Fs::Node): void {
+    let region: u64 = mapShared(root, node, 8, true, Proc::Memory::READ | Proc::Memory::WRITE);
+    let mut page: u64 = 0;
+
+    while (page < 4) {
+      touch(root, region + page * PAGE, Proc::Memory::WRITE);
+      page += 1;
+    }
+
+    store(root, region + 3, 0x31, 1);
+    store(root, region + PAGE + 9, 0x32, 1);
+    store(root, region + PAGE + 10, 0x33, 1);
+    store(root, region + 3 * PAGE, 0x34, 1);
+
+    must((*node).dirtyPages == 4 && (*node).openPages == 4, "four stores did not mark four pages");
+    must(Fs::Vfs::truncate(node, PAGE + 10) == Fs::Vfs::OK, "the truncate of a mapped file failed");
+
+    must(Fs::Vfs::isDirty(node, 0) && Fs::Vfs::isOpen(node, 0) && Fs::Vfs::isDirty(node, 1) && Fs::Vfs::isOpen(node, 1), "a cut cleared the marks of the pages below it");
+    must(!Fs::Vfs::isDirty(node, 2) && !Fs::Vfs::isOpen(node, 2) && !Fs::Vfs::isDirty(node, 3) && !Fs::Vfs::isOpen(node, 3), "a cut kept the marks of the pages past it");
+    must((*node).dirtyPages == 2 && (*node).openPages == 2, "the counts do not follow the marks after a cut");
+    must(byteAt(root, region + 3) == 0x31 && byteAt(root, region + PAGE + 9) == 0x32, "a cut lost the bytes below it");
+    must(byteAt(root, region + PAGE + 10) == 0, "a cut did not zero the tail of the new last page");
+    must(isPresent(root, region + 3 * PAGE) && byteAt(root, region + 3 * PAGE) == 0, "a mapped page past the cut does not read zeros");
+
+    // A page nothing mapped there can no longer be: a bus error, read or
+    // write, and the file is not grown by the attempt.
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, region + 4 * PAGE, Proc::Memory::READ), Proc::Memory::BUS_ERROR, "a read fault wholly past the end of a cut file");
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, region + 5 * PAGE, Proc::Memory::WRITE), Proc::Memory::BUS_ERROR, "a write fault wholly past the end of a cut file");
+    must((*node).size == PAGE + 10 && !isPresent(root, region + 4 * PAGE), "the failed faults changed the file or the page table");
+
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK, "the sync after the cut failed");
+    expectNumber(blockByte(node, 0, 3) as u64, 0x31, "a byte below the cut on the disk");
+    expectNumber(blockByte(node, 1, 9) as u64, 0x32, "a byte below the cut in the last page on the disk");
+    expectNumber(blockByte(node, 1, 10) as u64, 0, "the zeroed tail of the last page on the disk");
+    expectNumber(sectors(node), 16, "the blocks after the cut");
+
+    // Growing again: the pages past the old end read zeros, also the one a
+    // mapping kept.
+    must(Fs::Vfs::truncate(node, 4 * PAGE) == Fs::Vfs::OK, "the growth failed");
+    store(root, region + 3 * PAGE + 7, 0x35, 1);
+    must(Fs::Vfs::truncate(node, PAGE + 10) == Fs::Vfs::OK && Fs::Vfs::truncate(node, 4 * PAGE) == Fs::Vfs::OK, "a cut and a growth failed");
+    must(byteAt(root, region + 3 * PAGE + 7) == 0, "a page a cut left mapped read the bytes stored after the cut once the file grew again");
+
+    // The same for a write that starts past the end: the gap is zeros.
+    must(Fs::Vfs::truncate(node, PAGE + 10) == Fs::Vfs::OK, "the second cut failed");
+    store(root, region + 3 * PAGE + 9, 0x36, 1);
+    must(Fs::Vfs::write(node, 5 * PAGE, "z" as *u8, 1) == Fs::Vfs::OK, "a write past the end of a cut file failed");
+    must(byteAt(root, region + 3 * PAGE + 9) == 0, "a page a cut left mapped read the bytes stored after the cut once a write past the end covered it");
+
+    must(Proc::Memory::unmap(SLOT, root, region, 8 * PAGE) == Proc::Memory::OK, "unmap failed");
+    must(Fs::Vfs::truncate(node, 8 * PAGE) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+  }
+
+  /// D7 and the rules of eviction and removal.
+  function checkEvict(root: u64, node: *mut Fs::Node): void {
+    let region: u64 = mapShared(root, node, 8, true, Proc::Memory::READ | Proc::Memory::WRITE);
+
+    touch(root, region, Proc::Memory::WRITE);
+    touch(root, region + PAGE, Proc::Memory::WRITE);
+    store(root, region + 7, 0x51, 1);
+    store(root, region + PAGE + 7, 0x52, 1);
+
+    // Mapped: the pages stay, dirty, and the file stays.
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the eviction failed");
+    must(Fs::Vfs::cachedFrame(node, 0) != 0 && Fs::Vfs::cachedFrame(node, 1) != 0 && Fs::Vfs::isDirty(node, 0) && Fs::Vfs::isOpen(node, 1), "a mapped page was evicted");
+    must(Fs::Vfs::remove(node) == Fs::Vfs::BUSY, "a file mapped writable and shared was removed");
+
+    // Unmapped but not synced: dirty pages are written before they go.
+    must(Proc::Memory::unmap(SLOT, root, region, 8 * PAGE) == Proc::Memory::OK && (*node).openPages == 0 && (*node).dirtyPages == 2, "unmap changed the dirty pages");
+
+    let before: u64 = Fs::Vfs::evictedDirtyPageCount();
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the eviction of unmapped dirty pages failed");
+    must(Fs::Vfs::evictedDirtyPageCount() == before + 2 && (*node).dirtyPages == 0 && Fs::Vfs::cachedFrame(node, 0) == 0, "the dirty unmapped pages were not evicted");
+    expectNumber(blockByte(node, 0, 7) as u64, 0x51, "a byte of an evicted dirty page on the disk");
+    expectNumber(blockByte(node, 1, 7) as u64, 0x52, "a second byte of an evicted dirty page on the disk");
+  }
+
+  /// D4: the bytes past the end of the last page never reach the disk and
+  /// the file never grows through a mapping.
+  function checkTail(root: u64): void {
+    let mut tail: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(Fs::Mount::node(), "dtail" as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut tail as *mut *mut Fs::Node) == Fs::Vfs::OK, "the tail file could not be created");
+
+    let mut byte: u8 = 0x61;
+    let mut written: u64 = 0;
+
+    while (written < 100) {
+      must(Fs::Vfs::write(tail, written, &mut byte as *u8, 1) == Fs::Vfs::OK, "the tail file could not be written");
+      written += 1;
+    }
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+
+    let shared: u64 = mapShared(root, tail, 2, true, Proc::Memory::READ | Proc::Memory::WRITE);
+    let own: u64 = mapShared(root, tail, 2, false, Proc::Memory::READ | Proc::Memory::WRITE);
+
+    touch(root, shared, Proc::Memory::WRITE);
+    store(root, shared, 0xCC, PAGE);
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, shared + PAGE, Proc::Memory::READ), Proc::Memory::BUS_ERROR, "a shared read fault wholly past the end of a disk file");
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, shared + PAGE, Proc::Memory::WRITE), Proc::Memory::BUS_ERROR, "a shared write fault wholly past the end of a disk file");
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, own + PAGE, Proc::Memory::READ), Proc::Memory::BUS_ERROR, "a private read fault wholly past the end of a disk file");
+    expectNumber(Proc::Memory::resolveStatus(SLOT, root, own + PAGE, Proc::Memory::WRITE), Proc::Memory::BUS_ERROR, "a private write fault wholly past the end of a disk file");
+    must(Proc::Memory::resolve(SLOT, root, own, Proc::Memory::WRITE) && (*tail).size == 100, "a private write fault of the page that holds the end failed");
+
+    must(Fs::Vfs::syncNode(tail) == Fs::Vfs::OK, "the sync of the tail file failed");
+    expectNumber(blockByte(tail, 0, 99) as u64, 0xCC, "the last byte of the file on the disk");
+    expectNumber(blockByte(tail, 0, 100) as u64, 0, "a byte past the end of the file on the disk");
+    expectNumber(blockByte(tail, 0, 4095) as u64, 0, "the last byte of the block of the file on the disk");
+    expectNumber(byteAt(root, shared + 100) as u64, 0, "a byte past the end of the file in the mapped page after the write-back");
+
+    // The file grows: what the mapping stored past the end is not there.
+    store(root, shared + 200, 0xDD, 1);
+
+    let grown: *mut u8 = &mut DiskMappingState::grown as *mut u8;
+    let mut copied: u64 = 0;
+
+    Lib::Mem::fill(grown, 0xFF, 8);
+
+    must(Fs::Vfs::truncate(tail, 5000) == Fs::Vfs::OK, "the growth of the tail file failed");
+    must(Fs::Vfs::read(tail, 196, grown, 8, &mut copied as *mut u64) == Fs::Vfs::OK && copied == 8, "the grown tail file could not be read");
+    must(*(grown + 4) == 0 && *grown == 0, "a byte a mapping stored past the end showed in the file after it grew");
+
+    must(Proc::Memory::unmap(SLOT, root, shared, 2 * PAGE) == Proc::Memory::OK && Proc::Memory::unmap(SLOT, root, own, 2 * PAGE) == Proc::Memory::OK, "unmap failed");
+    must(Fs::Vfs::remove(tail) == Fs::Vfs::OK, "the tail file could not be removed");
+  }
+
+  /// An in-memory file keeps what it had: a writable shared page is
+  /// writable at its first touch and marks nothing, and a page past the end
+  /// is a zero page.
+  function checkMemory(root: u64): void {
+    let mut memory: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(Fs::Vfs::root(), "dmem" as *u8, 4, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut memory as *mut *mut Fs::Node) == Fs::Vfs::OK, "the in-memory file could not be created");
+    must(Fs::Vfs::write(memory, 0, "in memory" as *u8, 9) == Fs::Vfs::OK, "the in-memory file could not be written");
+
+    let region: u64 = mapShared(root, memory, 2, true, Proc::Memory::READ | Proc::Memory::WRITE);
+
+    touch(root, region, Proc::Memory::READ);
+    must(isWritable(root, region), "the first read of a writable shared page of an in-memory file did not map it writable");
+    must((*memory).dirtyPages == 0 && (*memory).openPages == 0, "an in-memory file got a mark");
+    touch(root, region + PAGE, Proc::Memory::WRITE);
+    must(isWritable(root, region + PAGE) && byteAt(root, region + PAGE) == 0, "a page past the end of an in-memory file is not a writable zero page");
+
+    must(Proc::Memory::unmap(SLOT, root, region, 2 * PAGE) == Proc::Memory::OK && Fs::Vfs::remove(memory) == Fs::Vfs::OK, "the in-memory file could not be unmapped and removed");
+  }
+
+  // -------------------------------------------------------------------------
+  // The process part.
+  // -------------------------------------------------------------------------
+
+  /// A process of the line `line` (words separated by spaces) started and
+  /// not waited for: its id.
+  function startLine(line: str): u64 {
+    let length: u64 = lengthOf(line);
+    let strings: *mut u8 = Mm::Heap::allocate(length + 1, 16);
+    let mut used: u64 = 0;
+
+    must(strings != null, "no heap for a command line");
+
+    let count: u64 = Proc::Programs::split(line as *u8, length, strings, &mut used as *mut u64);
+    let id: u64 = Proc::Programs::start(strings as *u8, used, count);
+
+    Mm::Heap::free(strings);
+    must(id != Proc::Process::NO_PROCESS, "a program could not be started");
+
+    return id;
+  }
+
+  /// Runs the checks that need processes. `disk` is the index of the data
+  /// disk. Skips on a read-only mount. Panics on the first violation.
+  function run(disk: u64): void {
+    if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
+      Drivers::Console::writeLine("user: writable shared mappings of disk files skipped, the data disk mounts read-only");
+      return;
+    }
+
+    Tests::DiskProgram::settle();
+    prepareDirectory();
+    Tests::DiskProgram::settle();
+
+    let framesBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
+    let slotsBefore: u64 = Proc::Process::usedSlots();
+    let filesBefore: u64 = Fs::Files::liveCount();
+    let pipesBefore: u64 = Fs::Pipes::liveCount();
+
+    checkStores();
+    checkRefusals();
+    checkPastEnd();
+    checkCutFile();
+    checkPeers();
+    checkHold();
+    checkShootdown();
+    checkFull();
+    checkChurn();
+    removeScratch();
+    Tests::DiskProgram::settle();
+
+    Fs::Vfs::lock();
+
+    let dirty: u64 = Fs::Vfs::dirtyPageCount();
+
+    Fs::Vfs::unlock();
+    must(dirty == 0, "a dirty page is left");
+
+    // The four files the host gate reads stay in the tree, so the heap is
+    // not compared.
+    expectNumber(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages(), framesBefore, "the frames after the whole run");
+    expectNumber(Mm::Pmm::reservedFrameCount(), reservedBefore, "the reservations after the whole run");
+    expectNumber(Proc::Process::usedSlots(), slotsBefore, "the process slots after the whole run");
+    expectNumber(Fs::Files::liveCount(), filesBefore, "the open files after the whole run");
+    expectNumber(Fs::Pipes::liveCount(), pipesBefore, "the pipes after the whole run");
+
+    Drivers::Console::writeLine("user: writable shared mappings of disk files reach the disk: stores in the direct, single and double indirect ranges, into holes and over written pages, through read and write, synced, fsynced, unmapped, or left mapped at exit, and read back after the cache was emptied; every refusal, SIGBUS past the end, past a cut and on a full disk, two processes on one file, a held mapping, the shootdown of the first store, and processes storing, writing, syncing and cutting on every processor");
+  }
+
+  /// `/disk/dir/mapped`, new and empty.
+  function prepareDirectory(): void {
+    let mut made: *mut Fs::Node = null;
+    let parent: *mut Fs::Node = Tests::DiskProgram::findOrPanic("/disk/dir");
+    let old: *mut Fs::Node = Tests::DiskProgram::find(DIRECTORY);
+
+    Fs::Vfs::lock();
+
+    // A directory a previous boot left: its names are read first (`child`).
+    if (old != null) {
+      let mut first: *mut Fs::Node = Fs::Vfs::child(old, 0);
+
+      while (first != null) {
+        must(Fs::Vfs::remove(first) == Fs::Vfs::OK, "a file the previous boot left could not be removed");
+        first = Fs::Vfs::child(old, 0);
+      }
+
+      must(Fs::Vfs::remove(old) == Fs::Vfs::OK, "the directory the previous boot left could not be removed");
+    }
+
+    must(Fs::Vfs::create(parent, "mapped" as *u8, 6, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::OK, "the directory of the check could not be made");
+    Fs::Vfs::unlock();
+  }
+
+  /// A file `name` in the directory of the checks of `pages` full pages
+  /// (page `p` holds the byte `first + p`) and `tail` bytes of the byte after
+  /// them. `path` is its path.
+  function makePages(path: str, name: str, pages: u64, tail: u64, first: u8): *mut Fs::Node {
+    let size: u64 = pages * PAGE + tail;
+    let bytes: *mut u8 = Mm::Heap::allocate(size == 0 ? 1 : size, 16);
+
+    must(bytes != null, "no heap for a file");
+
+    let mut index: u64 = 0;
+
+    while (index < size) {
+      *(bytes + index) = (first as u64 + index / PAGE) as u8;
+      index += 1;
+    }
+
+    let node: *mut Fs::Node = Tests::DiskProgram::writeFile(Tests::DiskProgram::findOrPanic(DIRECTORY), path, name, bytes as *u8, size);
+
+    Mm::Heap::free(bytes);
+
+    return node;
+  }
+
+  /// The byte `offset` of the file at `path`, read through the page cache.
+  function fileByte(node: *mut Fs::Node, offset: u64): u8 {
+    let mut byte: u8 = 0xFF;
+    let mut copied: u64 = 0;
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::read(node, offset, &mut byte as *mut u8, 1, &mut copied as *mut u64) == Fs::Vfs::OK && copied == 1, "a file could not be read");
+    Fs::Vfs::unlock();
+
+    return byte;
+  }
+
+  /// The dirty pages of the whole disk.
+  function dirtyPages(): u64 {
+    Fs::Vfs::lock();
+
+    let dirty: u64 = Fs::Vfs::dirtyPageCount();
+
+    Fs::Vfs::unlock();
+
+    return dirty;
+  }
+
+  /// `mmtest shared store` in four files, each read back by `mmtest shared
+  /// verify` after what the way it ended calls for: another process syncs,
+  /// or (for `munmap`) the dirty pages are evicted unsynced. The cache is
+  /// empty when the file is verified, so the bytes come from the disk. The
+  /// files stay for the host gate.
+  function checkStores(): void {
+    storeAndVerify("mmtest shared store /disk/dir/mapped/ssync sync", "mmtest shared verify /disk/dir/mapped/ssync none", false);
+    storeAndVerify("mmtest shared store /disk/dir/mapped/sfsync fsync", "mmtest shared verify /disk/dir/mapped/sfsync none", false);
+    storeAndVerify("mmtest shared store /disk/dir/mapped/sunmap munmap", "mmtest shared verify /disk/dir/mapped/sunmap munmap", true);
+    storeAndVerify("mmtest shared store /disk/dir/mapped/sexit none", "mmtest shared verify /disk/dir/mapped/sexit none", false);
+  }
+
+  /// One file of `checkStores`: `store` ends, `verify` is run on a cold
+  /// cache. `unmapped` for the file whose pages are evicted dirty.
+  function storeAndVerify(store: str, verify: str, unmapped: boolean): void {
+    Tests::DiskProgram::expectStatus(store, 0);
+    must(dirtyPages() > 0, "a process that stored through a mapping left no dirty page");
+
+    if (unmapped) {
+      let before: u64 = Fs::Vfs::evictedDirtyPageCount();
+
+      Fs::Vfs::lock();
+      must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the dirty pages of an unmapped file could not be evicted");
+      must(Fs::Vfs::evictedDirtyPageCount() > before && Fs::Vfs::dirtyPageCount() == 0, "the eviction did not write the dirty unmapped pages");
+      Fs::Vfs::unlock();
+    } else {
+      // Another process syncs.
+      Tests::DiskProgram::expectStatus("sync", 0);
+      must(dirtyPages() == 0, "a sync left a page dirty after the mapping's process ended");
+    }
+
+    Tests::DiskProgram::settle();
+    Tests::DiskProgram::expectStatus(verify, 0);
+  }
+
+  /// Every refusal of a writable shared mapping, in `mmtest shared refuse`,
+  /// with a file of two links made here the way `Tests::Mount` makes one.
+  function checkRefusals(): void {
+    let probe: *mut Fs::Node = makePages("/disk/dir/mapped/linked", "linked", 1, 0, 0x30);
+    let directory: *mut Fs::Node = Tests::DiskProgram::findOrPanic(DIRECTORY);
+    let fs: *Ext2::FileSystem = (*directory).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut DiskMappingState::inode as *mut Ext2::Inode;
+    let parent: *mut Ext2::Inode = &mut DiskMappingState::directory as *mut Ext2::Inode;
+
+    Fs::Vfs::lock();
+    must(Ext2::Reader::readInode(fs, (*probe).inode, inode) == Ext2::Reader::OK && Ext2::Reader::readInode(fs, (*directory).inode, parent) == Ext2::Reader::OK, "the inodes of the linked file did not read");
+    must(Ext2::Writer::addEntry(fs, parent, "twin" as *u8, 4, (*probe).inode, Ext2::Reader::FILE_TYPE_FILE) == Ext2::Writer::OK, "addEntry of the twin failed");
+    (*inode).linksCount = 2;
+    must(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) == Ext2::Writer::OK, "the link count was not written");
+    (*directory).size = (*parent).size;
+    Fs::Vfs::unlock();
+
+    Tests::DiskProgram::expectStatus("mmtest shared refuse /disk/dir/mapped/linked", 0);
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::remove(probe) == Fs::Vfs::OK, "one of the two names of the linked file was not removed");
+    must(Ext2::Reader::readInode(fs, (*directory).inode, parent) == Ext2::Reader::OK, "the directory did not read");
+    must(Ext2::Writer::unlinkFile(fs, parent, "twin" as *u8, 4, Fs::Vfs::NO_CLOCK) == Ext2::Writer::OK, "unlink of the twin failed");
+    (*directory).size = (*parent).size;
+    Fs::Vfs::unlock();
+
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/refuse");
+  }
+
+  /// D4: a touch wholly past the end of a disk file is SIGBUS, shared and
+  /// private, read and write; `read` into such a page is `-EFAULT`; the
+  /// file is not changed but by the store the process made inside it; an
+  /// in-memory file gives zero pages as before.
+  function checkPastEnd(): void {
+    let node: *mut Fs::Node = makePages("/disk/dir/mapped/pend", "pend", 1, 100, 0x41);
+    let mut blocks: u64 = 0;
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::sectorsOf(node, &mut blocks as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+    Fs::Vfs::unlock();
+
+    Tests::DiskProgram::expectStatus("mmtest shared past-end shared-read /disk/dir/mapped/pend", KILLED_BY_BUS);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end shared-write /disk/dir/mapped/pend", KILLED_BY_BUS);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end private-read /disk/dir/mapped/pend", KILLED_BY_BUS);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end private-write /disk/dir/mapped/pend", KILLED_BY_BUS);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end shared-copy /disk/dir/mapped/pend", 0);
+    Tests::DiskProgram::settle();
+
+    let mut after: u64 = 0;
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::sectorsOf(node, &mut after as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+    expectNumber((*node).size, PAGE + 100, "the size of a file a mapping touched past its end");
+    Fs::Vfs::unlock();
+    expectNumber(after, blocks, "the blocks of a file a mapping touched past its end");
+    expectNumber(fileByte(node, PAGE + 7) as u64, 0x37, "a store inside the file made before the bus error");
+    expectNumber(fileByte(node, PAGE + 99) as u64, 0x42, "the end of the file after the stores");
+
+    // The same file in memory: zero pages, nothing ends the process.
+    Tests::DiskProgram::removeIfThere("/pendmem");
+
+    let bytes: *mut u8 = Mm::Heap::allocate(PAGE + 100, 16);
+    let mut index: u64 = 0;
+
+    while (index < PAGE + 100) {
+      *(bytes + index) = (0x41 + index / PAGE) as u8;
+      index += 1;
+    }
+
+    Tests::DiskProgram::writeFile(Fs::Vfs::root(), "/pendmem", "pendmem", bytes as *u8, PAGE + 100);
+    Mm::Heap::free(bytes);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end shared-write /pendmem", 1);
+    Tests::DiskProgram::expectStatus("mmtest shared past-end private-read /pendmem", 1);
+    Tests::DiskProgram::removeIfThere("/pendmem");
+  }
+
+  /// D5: a file cut under a mapping that stored to it.
+  function checkCutFile(): void {
+    let node: *mut Fs::Node = makePages("/disk/dir/mapped/ptrunc", "ptrunc", 4, 0, 0x41);
+
+    Tests::DiskProgram::expectStatus("mmtest shared past-truncate /disk/dir/mapped/ptrunc", KILLED_BY_BUS);
+    Tests::DiskProgram::settle();
+
+    let mut blocks: u64 = 0;
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::sectorsOf(node, &mut blocks as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+    expectNumber((*node).size, PAGE + 10, "the size of a cut file");
+    Fs::Vfs::unlock();
+    expectNumber(blocks, 16, "the blocks of a cut file");
+    expectNumber(fileByte(node, 5) as u64, 0x11, "a store below the cut");
+    expectNumber(fileByte(node, 4) as u64, 0x41, "a byte next to the store below the cut");
+    expectNumber(fileByte(node, PAGE + 9) as u64, 0x42, "the last byte kept by the cut");
+  }
+
+  /// Two processes on one file see each other's stores at once.
+  function checkPeers(): void {
+    makePages("/disk/dir/mapped/peer", "peer", 2, 0, 0);
+
+    let first: u64 = startLine("mmtest shared peer 0 /disk/dir/mapped/peer");
+    let second: u64 = startLine("mmtest shared peer 1 /disk/dir/mapped/peer");
+
+    expectNumber(Proc::Process::wait(first), 0, "the first process of two on one file");
+    expectNumber(Proc::Process::wait(second), 0, "the second process of two on one file");
+
+    let node: *mut Fs::Node = Tests::DiskProgram::findOrPanic("/disk/dir/mapped/peer");
+
+    Tests::DiskProgram::settle();
+    expectNumber(fileByte(node, 0) as u64, 0xA1, "the first process's store");
+    expectNumber(fileByte(node, PAGE) as u64, 0xA2, "the second process's store");
+    expectNumber(fileByte(node, 1) as u64, 0xC0, "the first process's write");
+    expectNumber(fileByte(node, PAGE + 1) as u64, 0xC1, "the second process's write");
+  }
+
+  /// A process that holds a mapping: a sync keeps its pages dirty and open,
+  /// eviction and removal leave the file alone; once it is killed the pages
+  /// are dirty and not open, and a sync cleans them.
+  function checkHold(): void {
+    let node: *mut Fs::Node = makePages("/disk/dir/mapped/hold", "hold", 2, 0, 0);
+    let holder: u64 = startLine("mmtest shared hold-map /disk/dir/mapped/hold");
+    let mut ticks: u64 = 0;
+
+    Fs::Vfs::lock();
+
+    while ((*node).openPages < 2 && ticks < 500) {
+      Fs::Vfs::unlock();
+      Sched::Scheduler::sleep(1);
+      Fs::Vfs::lock();
+      ticks += 1;
+    }
+
+    must((*node).openPages == 2 && (*node).sharedWriters == 1, "the process did not store to its two pages");
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK && Fs::Vfs::cachedFrame(node, 0) != 0 && Fs::Vfs::cachedFrame(node, 1) != 0, "a page a process maps was evicted");
+    must(Fs::Vfs::remove(node) == Fs::Vfs::BUSY, "a file a process maps writable was removed");
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK && (*node).dirtyPages == 2 && (*node).openPages == 2, "a sync cleaned or closed pages a process may store to");
+    Fs::Vfs::unlock();
+    expectNumber(fileByte(node, 0) as u64, 0x42, "the byte the process stored, in the cache");
+    Fs::Vfs::lock();
+    expectNumber(blockByte(node, 0, 0) as u64, 0x42, "the byte the process stored, on the disk after the sync");
+    expectNumber(blockByte(node, 1, 0) as u64, 0x43, "the second byte the process stored, on the disk after the sync");
+    Fs::Vfs::unlock();
+
+    must(Proc::Process::kill(holder) == Proc::Process::KILL_OK && Proc::Process::wait(holder) == Proc::Process::KILLED, "the holder was not killed");
+
+    Fs::Vfs::lock();
+    must((*node).sharedWriters == 0 && (*node).mappings == 0 && (*node).openPages == 0 && (*node).dirtyPages == 2, "the end of the last writer left open marks or cleaned pages");
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK && (*node).dirtyPages == 0, "the sync after the process ended left pages dirty");
+    Fs::Vfs::unlock();
+  }
+
+  /// The first store to a page of a writable shared mapping sends a
+  /// shootdown to the other processor that runs a sibling thread (`mmtest
+  /// shared threads` ends with 77 when its threads did not run on two
+  /// processors at once). With one processor it is not run: the spinning
+  /// thread would hold the processor for a whole slice at every wake of the
+  /// first one, and no processor can be the other.
+  function checkShootdown(): void {
+    if (Smp::onlineCount() < 2) {
+      return;
+    }
+
+    makePages("/disk/dir/mapped/thr", "thr", 1, 0, 0x30);
+
+    let before: u64 = Sched::Shootdown::sentCount();
+    let status: u64 = Proc::Programs::runNamed("mmtest shared threads /disk/dir/mapped/thr");
+
+    must(status == 0 || status == 77 || status == 3, "mmtest shared threads failed");
+
+    if (status == 0) {
+      must(Sched::Shootdown::sentCount() > before, "the first store to a page made it writable with a sibling on another processor and sent no shootdown");
+    }
+
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/thr");
+  }
+
+  /// D3: a store to a hole of a full disk ends the process with SIGBUS, and
+  /// the file, its blocks and the cache are as they were; after the space
+  /// is back the same store works.
+  function checkFull(): void {
+    let node: *mut Fs::Node = makePages("/disk/dir/mapped/fullf", "fullf", 1, 0, 0x30);
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::truncate(node, 8 * PAGE) == Fs::Vfs::OK, "the file could not be grown");
+    Fs::Vfs::unlock();
+    Tests::DiskProgram::settle();
+
+    let filler: *mut Fs::Node = makePages("/disk/dir/mapped/filler", "filler", 0, 0, 0);
+    let buffer: *mut u8 = Mm::Heap::allocate(65536, 16);
+
+    must(buffer != null, "no heap for the filler");
+    Lib::Mem::fill(buffer, 0x5A, 65536);
+
+    let mut offset: u64 = 0;
+    let mut done: u64 = 0;
+    let mut status: u64 = Fs::Vfs::OK;
+
+    // 64 KiB at a time until the disk is full, then a block at a time.
+    Fs::Vfs::lock();
+
+    while (status == Fs::Vfs::OK && offset < Fs::Vfs::MAX_FILE_SIZE - 65536) {
+      status = Fs::Vfs::writeAt(filler, offset, buffer as *u8, 65536, &mut done as *mut u64);
+      offset += done;
+    }
+
+    must(status == Fs::Vfs::NO_SPACE, "the disk did not fill");
+
+    // The blocks the big file could not use (it may have needed an indirect
+    // block): a second file takes them one at a time.
+    let rest: *mut Fs::Node = makeOnDisk("filler2");
+    let mut at: u64 = 0;
+
+    while (status == Fs::Vfs::NO_SPACE && at < 64 * PAGE) {
+      status = Fs::Vfs::writeAt(rest, at, buffer as *u8, PAGE, &mut done as *mut u64);
+      at += PAGE;
+    }
+
+    status = Fs::Vfs::writeAt(rest, at, buffer as *u8, PAGE, &mut done as *mut u64);
+    must(status == Fs::Vfs::NO_SPACE && done == 0, "the disk is not full");
+
+    let mut blocks: u64 = 0;
+
+    must(Fs::Vfs::sectorsOf(node, &mut blocks as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+    Fs::Vfs::unlock();
+    Mm::Heap::free(buffer);
+
+    Tests::DiskProgram::expectStatus("mmtest shared full /disk/dir/mapped/fullf", KILLED_BY_BUS);
+
+    let mut after: u64 = 0;
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::sectorsOf(node, &mut after as *mut u64) == Fs::Vfs::OK, "the inode could not be read");
+    expectNumber((*node).size, 8 * PAGE, "the size of a file a failed store touched");
+    expectNumber(after, blocks, "the blocks of a file a failed store touched");
+    must((*node).openPages == 0 && (*node).sharedWriters == 0 && (*node).mappings == 0, "the killed process left counts on the file");
+    Fs::Vfs::unlock();
+
+    // The space comes back: the store that failed works.
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/filler");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/filler2");
+    Tests::DiskProgram::expectStatus("mmtest shared full-after /disk/dir/mapped/fullf", 0);
+    Tests::DiskProgram::settle();
+    expectNumber(fileByte(node, 3) as u64, 0x6C, "a store to a block the file had, after a full disk");
+    expectNumber(fileByte(node, 5 * PAGE + 9) as u64, 0x6D, "a store to a hole, after the space came back");
+    Fs::Vfs::lock();
+    expectNumber(blockByte(node, 5, 9) as u64, 0x6D, "a store to a hole on the disk, after the space came back");
+    Fs::Vfs::unlock();
+  }
+
+  /// Processes and threads on every processor: the processes of `mmtest
+  /// shared churn` store through mappings of two files, `write` and `read`
+  /// them, sync and fsync, and cut and grow the second file, all at once; the
+  /// bytes are the expected ones in the cache and, after an eviction, from
+  /// the disk (`mmtest shared churn-verify`).
+  function checkChurn(): void {
+    let a: *mut Fs::Node = makePages("/disk/dir/mapped/churna", "churna", 0, 0, 0);
+    let b: *mut Fs::Node = makePages("/disk/dir/mapped/churnb", "churnb", 0, 0, 0);
+
+    makePages("/disk/dir/mapped/sink", "sink", 0, 0, 0);
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::truncate(a, 16 * PAGE) == Fs::Vfs::OK && Fs::Vfs::truncate(b, 16 * PAGE) == Fs::Vfs::OK, "the files of the concurrent check could not be grown");
+    Fs::Vfs::unlock();
+    Tests::DiskProgram::settle();
+
+    let w0: u64 = startLine("mmtest shared churn w0");
+    let w1: u64 = startLine("mmtest shared churn w1");
+    let w2: u64 = startLine("mmtest shared churn w2");
+    let copier: u64 = startLine("mmtest shared churn copy");
+    let syncer: u64 = startLine("mmtest shared churn sync");
+    let cutter: u64 = startLine("mmtest shared churn trunc");
+
+    expectNumber(Proc::Process::wait(w0), 0, "the first writer of the concurrent check");
+    expectNumber(Proc::Process::wait(w1), 0, "the second writer of the concurrent check");
+    expectNumber(Proc::Process::wait(w2), 0, "the third writer of the concurrent check");
+    expectNumber(Proc::Process::wait(copier), 0, "the copier of the concurrent check");
+    expectNumber(Proc::Process::wait(syncer), 0, "the syncer of the concurrent check");
+    expectNumber(Proc::Process::wait(cutter), 0, "the cutter of the concurrent check");
+
+    Fs::Vfs::lock();
+    must((*a).sharedWriters == 0 && (*b).sharedWriters == 0 && (*a).openPages == 0 && (*b).openPages == 0 && (*a).mappings == 0 && (*b).mappings == 0, "the processes of the concurrent check left counts");
+    expectNumber((*b).size, 16 * PAGE, "the size of the file that was cut and grown");
+    Fs::Vfs::unlock();
+
+    // The cache first, then the disk.
+    Tests::DiskProgram::expectStatus("mmtest shared churn-verify", 0);
+    Tests::DiskProgram::expectStatus("sync", 0);
+    must(dirtyPages() == 0, "the concurrent check left a dirty page after a sync");
+    Tests::DiskProgram::settle();
+    Tests::DiskProgram::expectStatus("mmtest shared churn-verify", 0);
+  }
+
+  /// A new empty file `name` in the directory of the checks, created with
+  /// the VFS lock held.
+  function makeOnDisk(name: str): *mut Fs::Node {
+    let mut node: *mut Fs::Node = null;
+    let mut directory: *mut Fs::Node = null;
+
+    must(Fs::Vfs::lookup(Fs::Vfs::root(), DIRECTORY as *u8, lengthOf(DIRECTORY), &mut directory as *mut *mut Fs::Node) == Fs::Vfs::OK, "the directory of the checks is missing");
+    must(Fs::Vfs::create(directory, name as *u8, lengthOf(name), Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "a file could not be created");
+
+    return node;
+  }
+
+  /// Removes the files of the checks the host gate does not read.
+  function removeScratch(): void {
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/linked");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/refuse");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/pend");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/ptrunc");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/peer");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/hold");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/thr");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/fullf");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/filler");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/filler2");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/churna");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/churnb");
+    Tests::DiskProgram::removeIfThere("/disk/dir/mapped/sink");
+  }
+}
