@@ -36,6 +36,13 @@
 //!   pages past the new end leave the cache with their dirty marks, a page a
 //!   mapping holds (a second frame reference) stays, zeroed and clean, and
 //!   the next write reaches the same frame; growing leaves holes;
+//! - the order of a sync as the disk sees it (`Virtio::Block::lastWriteSector`,
+//!   `Dev::Blocks::lastWrittenBlock`): `syncNode`, `syncAll` and
+//!   `syncAndMarkValid` each write the dirty data page of a new block first and
+//!   the dirty metadata blocks after it, ascending, so the last block the disk
+//!   sees is a metadata block, and with `syncAndMarkValid` it is the
+//!   superblock, already marked valid when it is written and written after
+//!   everything else;
 //! - a file that grows past its end reads zeros where the block it ends in
 //!   held other bytes (hello.txt, whose block has 0xAA from byte 21: the image
 //!   is made so), by `truncate` and by a `write` that starts past the end,
@@ -116,6 +123,9 @@ namespace Tests::Mount {
 
   /// Bytes of a page.
   const PAGE: u64 = 4096;
+
+  /// The file of `checkSyncOrder`.
+  const ORDER: str = "order";
 
   /// The probe file and its second name.
   const PROBE: str = "probe";
@@ -270,6 +280,7 @@ namespace Tests::Mount {
     let probe: *mut Fs::Node = checkCreate(root, fs);
 
     checkWriteAndSync(disk, fs, probe, frame);
+    checkSyncOrder(disk, fs, root, frame);
     checkGrowth(disk, fs, hello, frame);
     checkTruncate(disk, fs, probe, frame);
     checkMappedPage(probe);
@@ -363,6 +374,61 @@ namespace Tests::Mount {
     must(Ext2::Writer::flushCount() == flushes + 1, "a sync of file data only sent no FLUSH");
     expect(Fs::Vfs::syncNode(probe), Fs::Vfs::OK, "sync of nothing");
     must(Ext2::Writer::flushCount() == flushes + 1, "a sync with nothing to write sent a FLUSH");
+  }
+
+  /// A sync writes the data pages before the metadata, and the superblock of
+  /// `syncAndMarkValid` last. On a new file, each of `syncNode`, `syncAll` and
+  /// `syncAndMarkValid` is given a dirty page of a block it allocated, so
+  /// there are dirty metadata blocks too (bitmap, group descriptors, superblock
+  /// counts, the inode); the block cache writes them in ascending order, and the
+  /// disk must see one of them last (a data block is above them all), the
+  /// superblock for `syncAndMarkValid`.
+  function checkSyncOrder(disk: u64, fs: *Ext2::FileSystem, root: *mut Fs::Node, frame: u64): void {
+    let mut file: *mut Fs::Node = null;
+
+    expect(Fs::Vfs::create(root, ORDER as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut file as *mut *mut Fs::Node), Fs::Vfs::OK, "create of order");
+    orderedSync(disk, fs, file, 0, frame);
+    orderedSync(disk, fs, file, 1, frame);
+    orderedSync(disk, fs, file, 2, frame);
+    expect(Fs::Vfs::remove(file), Fs::Vfs::OK, "remove of order");
+    expect(Fs::Vfs::syncAll(), Fs::Vfs::OK, "sync after order");
+  }
+
+  /// One sync of `checkSyncOrder`: `kind` 0 is `syncNode`, 1 `syncAll`, 2
+  /// `syncAndMarkValid`. The page `kind` of `file` gets a new block.
+  function orderedSync(disk: u64, fs: *Ext2::FileSystem, file: *mut Fs::Node, kind: u64, frame: u64): void {
+    let inode: *mut Ext2::Inode = &mut MountTestState::inode as *mut Ext2::Inode;
+    let pattern: *mut u8 = &mut MountTestState::pattern as *mut u8;
+    let mut block: u64 = 0;
+
+    expect(Fs::Vfs::write(file, kind * PAGE, pattern as *u8, PAGE), Fs::Vfs::OK, "write of a page of order");
+    must(Fs::Vfs::isDirty(file, kind), "a written page of order is not dirty");
+    must(Ext2::Reader::readInode(fs, (*file).inode, inode) == Ext2::Reader::OK
+      && Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, kind, &mut block as *mut u64) == Ext2::Reader::OK && block != 0,
+      "the page of order has no block");
+
+    let writes: u64 = Virtio::Block::writeCount(disk);
+
+    if (kind == 0) {
+      expect(Fs::Vfs::syncNode(file), Fs::Vfs::OK, "syncNode of order");
+    } else if (kind == 1) {
+      expect(Fs::Vfs::syncAll(), Fs::Vfs::OK, "syncAll with order dirty");
+    } else {
+      expect(Fs::Vfs::syncAndMarkValid(), Fs::Vfs::OK, "syncAndMarkValid with order dirty");
+    }
+
+    let last: u64 = Virtio::Block::lastWriteSector(disk) / Dev::Blocks::SECTORS_PER_BLOCK;
+
+    must(Virtio::Block::writeCount(disk) >= writes + 2, "a sync of a data page and metadata wrote fewer than two blocks");
+    readRaw(disk, block, frame);
+    must(sameBytes(rawBytes() as *u8, pattern as *u8, PAGE), "the data page is not on the disk after the sync");
+    must(last != block && last == Dev::Blocks::lastWrittenBlock(),
+      "the disk saw a data block after the metadata blocks: a sync must write the data pages first");
+
+    if (kind == 2) {
+      must(last == 0 && rawState(disk, frame) == 1, "the superblock was not the last block written, marked valid");
+      expect(Fs::Vfs::resumeDisk(), Fs::Vfs::OK, "resumeDisk after the ordered sync");
+    }
   }
 
   /// A file that grows past its end shows zeros where its last block held

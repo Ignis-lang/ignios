@@ -101,6 +101,13 @@
 //! deasserts the line before the end of interrupt, and simply returns when
 //! none was set.
 //!
+//! ## Test Hooks
+//!
+//! `markBroken` makes the disk unusable, as a timeout does (every request is
+//! `NOT_READY`). `writeCount` and `lastWriteSector` count the completed writes
+//! and name the last one, so a test can tell in which order the disk saw
+//! blocks written by different paths (file data pages and the block cache).
+//!
 //! ## Results
 //!
 //! `OK`, `IOERR`, `UNSUPP` (also for a flush the device did not offer),
@@ -183,6 +190,11 @@ record VirtioBlockState {
 
   /// 1 while a routed disk is forced to poll (`setPolling`).
   static mut polling: u8[4];
+
+  /// Per disk, for the self-tests: the write requests that completed and
+  /// the first sector of the last one.
+  static mut writes: u64[4];
+  static mut lastWrite: u64[4];
 
   /// Entries to `handleInterrupt`, shared or not.
   static mut vectorEntries: u64 = 0;
@@ -353,6 +365,12 @@ namespace Virtio::Block {
 
     submit(disk, kind, sector, buffer, length);
     let result: u64 = wait(disk);
+
+    if (kind == T_OUT && result == OK) {
+      VirtioBlockState::writes[disk] += 1;
+      VirtioBlockState::lastWrite[disk] = sector;
+    }
+
     Sched::Mutex::unlock(lock);
 
     return result;
@@ -567,6 +585,19 @@ namespace Virtio::Block {
   /// again. Call it with no request in flight.
   function markBroken(disk: u64, on: boolean): void {
     VirtioBlockState::broken[disk] = on ? 1 : 0;
+  }
+
+  /// Test observation: the write requests of `disk` that completed since
+  /// the boot. A write that failed is not counted.
+  function writeCount(disk: u64): u64 {
+    return VirtioBlockState::writes[disk];
+  }
+
+  /// Test observation: the first sector of the last write request of `disk`
+  /// that completed (0 before any). With one writer at a time, which is what
+  /// the self-tests that use it run, it tells which block the disk saw last.
+  function lastWriteSector(disk: u64): u64 {
+    return VirtioBlockState::lastWrite[disk];
   }
 
   /// The GSI of a disk in interrupt mode.
