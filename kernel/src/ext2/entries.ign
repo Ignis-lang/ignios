@@ -356,7 +356,10 @@ namespace Ext2::Writer {
   /// link and, when none is left, frees its blocks and inode
   /// (`destroyInode`, `i_dtime` from `now`). A directory name, `.` and `..`
   /// included, is `IS_DIRECTORY`; an inode that is neither a file nor a
-  /// directory is `UNSUPPORTED`. `NOT_FOUND`, `BAD_NAME`, `NAME_TOO_LONG`,
+  /// directory is `UNSUPPORTED`. When the last link goes, the inode's
+  /// extended attribute block is checked before the record is removed
+  /// (`Ext2::Writer::checkAttributes`): a corrupt one is `CORRUPT` and
+  /// nothing changes. `NOT_FOUND`, `BAD_NAME`, `NAME_TOO_LONG`,
   /// `NOT_DIRECTORY`, `CORRUPT`, `IO`.
   function unlinkFile(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, now: u64): u64 {
     let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
@@ -376,6 +379,14 @@ namespace Ext2::Writer {
 
     if ((*inode).number < (*fs).firstInode || (*inode).linksCount == 0) {
       return Ext2::Writer::CORRUPT;
+    }
+
+    if ((*inode).linksCount == 1 && (*inode).fileAcl != 0) {
+      let attributes: u64 = Ext2::Writer::checkAttributes(fs, (*inode).fileAcl);
+
+      if (attributes != Ext2::Writer::OK) {
+        return attributes;
+      }
     }
 
     let mut removed: u64 = 0;
@@ -398,8 +409,10 @@ namespace Ext2::Writer {
   /// Removes the empty directory `name` (only `.` and `..`) from `*parent`:
   /// the record, the parent's link and the used-directories count go back,
   /// and its block and inode are freed. A file is `NOT_DIRECTORY`, a
-  /// directory with other records `NOT_EMPTY`, `.` and `..` `BAD_NAME`.
-  /// `NOT_FOUND`, `NAME_TOO_LONG`, `CORRUPT`, `IO`.
+  /// directory with other records `NOT_EMPTY`, `.` and `..` `BAD_NAME`. An
+  /// extended attribute block that is corrupt is `CORRUPT`, found before the
+  /// record is removed, so nothing changes. `NOT_FOUND`, `NAME_TOO_LONG`,
+  /// `CORRUPT`, `IO`.
   function removeDirectory(fs: *Ext2::FileSystem, parent: *mut Ext2::Inode, name: *u8, length: u64,
     now: u64): u64 {
     if (!Ext2::Reader::isDirectory(parent as *Ext2::Inode)) {
@@ -435,6 +448,14 @@ namespace Ext2::Writer {
 
     if ((*inode).number < (*fs).firstInode || (*parent).linksCount < 2) {
       return Ext2::Writer::CORRUPT;
+    }
+
+    if ((*inode).fileAcl != 0) {
+      let attributes: u64 = Ext2::Writer::checkAttributes(fs, (*inode).fileAcl);
+
+      if (attributes != Ext2::Writer::OK) {
+        return attributes;
+      }
     }
 
     let mut removed: u64 = 0;

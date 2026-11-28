@@ -81,7 +81,9 @@
 //! attributes (`i_file_acl`, `Ext2::Inode.fileAcl`), whose header holds a
 //! magic number (0xEA020000) and a reference count: several inodes may share
 //! one block. `destroyInode` checks the block first (inside the disk, the
-//! magic, a count of at least 1: otherwise `CORRUPT` and nothing is freed),
+//! magic, a count of at least 1: otherwise `CORRUPT` and nothing is freed;
+//! `unlinkFile` and `removeDirectory` make the same check before they remove
+//! the directory record, so a refused call leaves the name too),
 //! and after it wrote the inode drops one reference: with a count above 1
 //! the count goes down and the block stays, with the last reference the
 //! block is freed (counts and bitmap as any block) and `i_blocks` loses its 8
