@@ -71,6 +71,11 @@ links() {
 	debugfs -R "stat $1" "$image" 2> /dev/null | sed -n 's/.*Links: \([0-9]*\).*/\1/p'
 }
 
+# Prints `Blockcount` (`i_blocks`, 512-byte units) of PATH in the image.
+sectors() {
+	debugfs -R "stat $1" "$image" 2> /dev/null | sed -n 's/.*Blockcount: \([0-9]*\).*/\1/p' | head -1
+}
+
 # expect WHAT ACTUAL WANTED: exits 1 unless the two strings are equal.
 expect() {
 	if [ "$2" != "$3" ]; then
@@ -112,6 +117,11 @@ tree() {
 		exit 1
 	fi
 
+	# The numbers `disktest` expects of `fstat` (D22): 1104 blocks for the
+	# file of 1101 data blocks and its three indirect ones, 2 for the sparse one.
+	expect "the Blockcount of $dir/blocks" "$(sectors "$dir/blocks")" 8832
+	expect "the Blockcount of $dir/sparse" "$(sectors "$dir/sparse")" 16
+
 	expect "the size of $dir/empty" "$(debugfs -R "stat $dir/empty" "$image" 2> /dev/null | sed -n 's/.*Size: \([0-9]*\).*/\1/p' | head -1)" 0
 }
 
@@ -135,6 +145,11 @@ seeded() {
 			echo "disk gate: the seeded file /$name in $image changed" >&2
 			exit 1
 		fi
+	done
+
+	# The `i_blocks` that `disktest` expects of `fstat` (D22).
+	for file in hello.txt:8 empty:0 big:128 huge:10264 vast:40; do
+		expect "the Blockcount of /${file%%:*}" "$(sectors "/${file%%:*}")" "${file##*:}"
 	done
 
 	# The sparse file: 100 bytes at 64 MiB and the last 300 bytes, holes

@@ -936,6 +936,30 @@ namespace Fs::Vfs {
     return (*node).backing == EXT2 && (*(*node).fileSystem).readOnly;
   }
 
+  /// Puts in `*sectors` the 512-byte blocks `stat` reports for `node`: for
+  /// a disk node `i_blocks` of its inode (read from the disk, so a growth
+  /// that is still in the cache is counted: the writer changes the inode at
+  /// once), for any other node its size rounded up. `IO` when the inode
+  /// cannot be read. The lock is held.
+  function sectorsOf(node: *mut Fs::Node, sectors: *mut u64): u64 {
+    requireLock();
+
+    if ((*node).backing != EXT2) {
+      *sectors = ((*node).size + 511) / 512;
+      return OK;
+    }
+
+    let inode: *mut Ext2::Inode = &mut VfsState::diskInode as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode((*node).fileSystem as *Ext2::FileSystem, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    *sectors = (*inode).sectors;
+
+    return OK;
+  }
+
   /// The inode number `stat` reports for `node`: the ext2 inode number of a
   /// disk node, the node id otherwise.
   function inodeNumber(node: *mut Fs::Node): u64 {

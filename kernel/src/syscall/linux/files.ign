@@ -36,7 +36,7 @@
 //! | `O_RDWR`      | 2         | read and write                           |
 //! | `O_CREAT`     | `0x40`    | create a regular file if missing         |
 //! | `O_EXCL`      | `0x80`    | with `O_CREAT`, `-EEXIST` if it exists   |
-//! | `O_TRUNC`     | `0x200`   | cut a regular file opened for writing    |
+//! | `O_TRUNC`     | `0x200`   | cut a regular file opened for writing; `-EISDIR` on a directory |
 //! | `O_APPEND`    | `0x400`   | write at the end                         |
 //! | `O_DIRECTORY` | `0x10000` | `-ENOTDIR` unless a directory            |
 //!
@@ -56,7 +56,7 @@
 //! | 40     | `st_rdev`    | `0x501` (major 5, minor 1) for the console, else 0    |
 //! | 48     | `st_size`    | the file size; the bytes buffered in a pipe; the inode size of a `/disk` directory; 0 otherwise |
 //! | 56     | `st_blksize` | 4096                                                  |
-//! | 64     | `st_blocks`  | 512-byte blocks: size rounded up                      |
+//! | 64     | `st_blocks`  | 512-byte blocks: for a node of `/disk`, `i_blocks` of its inode (the data, indirect and attribute blocks it holds, so a hole counts for nothing); for any other file the size rounded up |
 //! | 72-119 | the three times | 0, there is no clock date yet                      |
 //!
 //! ## `struct linux_dirent64`
@@ -249,7 +249,9 @@ namespace Syscall::Linux {
     }
 
     if ((*file).kind == Fs::Files::PIPE_READ || (*file).kind == Fs::Files::PIPE_WRITE) {
-      return writeStatBits(S_IFIFO, 1, 0, (*(*file).pipe).id, Fs::Pipes::MODE, Fs::Pipes::buffered((*file).pipe), buffer);
+      let buffered: u64 = Fs::Pipes::buffered((*file).pipe);
+
+      return writeStatBits(S_IFIFO, 1, 0, (*(*file).pipe).id, Fs::Pipes::MODE, buffered, (buffered + 511) / 512, buffer);
     }
 
     return Linux::failure(Linux::EBADF);
@@ -549,29 +551,38 @@ namespace Syscall::Linux {
   }
 
   /// Fills the STAT part of the scratch area for `node` and copies it to
-  /// the user address `buffer`.
+  /// the user address `buffer`. `-EIO` when the inode of a disk node cannot
+  /// be read.
   function writeStat(node: *mut Fs::Node, buffer: u64): u64 {
-    return writeStatOf((*node).kind, Fs::Vfs::inodeNumber(node), (*node).mode, (*node).size, buffer);
+    let mut sectors: u64 = 0;
+    let status: u64 = Fs::Vfs::sectorsOf(node, &mut sectors as *mut u64);
+
+    if (status != Fs::Vfs::OK) {
+      return Linux::failureFor(status);
+    }
+
+    return writeStatOf((*node).kind, Fs::Vfs::inodeNumber(node), (*node).mode, (*node).size, sectors, buffer);
   }
 
   /// `writeStat` for the console open file of the standard descriptors,
   /// which has no node.
   function writeConsoleStat(buffer: u64): u64 {
-    return writeStatOf(Fs::Vfs::DEVICE, 0, Fs::Vfs::CONSOLE_MODE, 0, buffer);
+    return writeStatOf(Fs::Vfs::DEVICE, 0, Fs::Vfs::CONSOLE_MODE, 0, 0, buffer);
   }
 
   /// Fills the STAT part of the scratch area with a node `kind`, `id`,
-  /// `mode` and `size` and copies it to the user address `buffer`.
-  function writeStatOf(kind: u64, id: u64, mode: u64, size: u64, buffer: u64): u64 {
+  /// `mode`, `size` and `sectors` (512-byte blocks) and copies it to the user
+  /// address `buffer`.
+  function writeStatOf(kind: u64, id: u64, mode: u64, size: u64, sectors: u64, buffer: u64): u64 {
     let typeBits: u64 = kind == Fs::Vfs::DIRECTORY ? S_IFDIR : (kind == Fs::Vfs::DEVICE ? S_IFCHR : S_IFREG);
 
-    return writeStatBits(typeBits, kind == Fs::Vfs::DIRECTORY ? 2 : 1, kind == Fs::Vfs::DEVICE ? CONSOLE_RDEV : 0, id, mode, size, buffer);
+    return writeStatBits(typeBits, kind == Fs::Vfs::DIRECTORY ? 2 : 1, kind == Fs::Vfs::DEVICE ? CONSOLE_RDEV : 0, id, mode, size, sectors, buffer);
   }
 
   /// Fills the STAT part of the scratch area with the file type bits
-  /// `typeBits`, the link count `links`, `rdev`, `id`, `mode` and `size`
-  /// and copies it to the user address `buffer`.
-  function writeStatBits(typeBits: u64, links: u64, rdev: u64, id: u64, mode: u64, size: u64, buffer: u64): u64 {
+  /// `typeBits`, the link count `links`, `rdev`, `id`, `mode`, `size` and
+  /// `sectors` (512-byte blocks) and copies it to the user address `buffer`.
+  function writeStatBits(typeBits: u64, links: u64, rdev: u64, id: u64, mode: u64, size: u64, sectors: u64, buffer: u64): u64 {
     let stat: *mut u8 = Syscall::Scratch::at(Syscall::Scratch::STAT);
 
     Lib::Mem::fill(stat, 0, STAT_SIZE);
@@ -582,7 +593,7 @@ namespace Syscall::Linux {
     putWord(stat, 40, rdev);
     putWord(stat, 48, size);
     putWord(stat, 56, 4096);
-    putWord(stat, 64, (size + 511) / 512);
+    putWord(stat, 64, sectors);
 
     if (!Proc::User::copyToUser(Proc::Process::currentRoot(), buffer, stat as *u8, STAT_SIZE)) {
       return Linux::failure(Linux::EFAULT);

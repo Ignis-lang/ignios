@@ -78,7 +78,7 @@
 //! | `WRITE`     | the descriptor may write; refused on a directory             |
 //! | `CREATE`    | create a regular file when the name does not exist; `IS_DIRECTORY` when it is a directory |
 //! | `EXCLUSIVE` | with `CREATE`, fail with `EXISTS` when the name exists       |
-//! | `TRUNCATE`  | with `WRITE`, cut a regular file to 0 bytes                  |
+//! | `TRUNCATE`  | with `WRITE`, cut a regular file to 0 bytes; `IS_DIRECTORY` on a directory, whatever else is asked |
 //! | `APPEND`    | every write goes to the end of the file                      |
 //! | `DIRECTORY` | fail with `NOT_DIRECTORY` unless the path is a directory     |
 //! | `NONBLOCK`  | a pipe end that would wait returns `WOULD_BLOCK` instead     |
@@ -506,8 +506,8 @@ namespace Fs::Files {
   /// lookup or the creation, `TOO_MANY_OPEN` before anything is created,
   /// `NOT_DIRECTORY` for `DIRECTORY` on something else, `IS_DIRECTORY` for
   /// `WRITE` on a directory, `CREATE` on a directory or on a path that ends
-  /// with `/`, `IS_DIRECTORY` for `TRUNCATE` on a directory of a read-only
-  /// mount, `READ_ONLY` for `WRITE`, `TRUNCATE` or `CREATE` under a
+  /// with `/`, `IS_DIRECTORY` for `TRUNCATE` on a directory (any backing,
+  /// before the read-only mount is looked at), `READ_ONLY` for `WRITE`, `TRUNCATE` or `CREATE` under a
   /// read-only mount, `NO_MEMORY`, and `BAD_DESCRIPTOR` for a `table` that
   /// is not a process slot.
   function open(
@@ -581,9 +581,9 @@ namespace Fs::Files {
       return Fs::Vfs::IS_DIRECTORY;
     }
 
-    // Linux answers `O_TRUNC` on a directory with `EISDIR` before the
-    // read-only mount; for an in-memory directory it is ignored, as before.
-    if ((flags & TRUNCATE) != 0 && (*node).kind == Fs::Vfs::DIRECTORY && Fs::Vfs::isReadOnly(node)) {
+    // Linux's `may_open` answers `O_TRUNC` on a directory with `EISDIR`,
+    // whatever the access mode, before the read-only mount.
+    if ((flags & TRUNCATE) != 0 && (*node).kind == Fs::Vfs::DIRECTORY) {
       return Fs::Vfs::IS_DIRECTORY;
     }
 

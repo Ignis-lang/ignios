@@ -2,8 +2,9 @@
 //! # Seeded Image Check
 //!
 //! Tells whether the data disk is the seeded image the Makefile builds
-//! (storage S4, decision D10), so the self-tests that expect its contents
-//! run only on it.
+//! (storage S4, decision D10) or the compatibility image of `make compattest`
+//! (storage S5, decision D21), so the self-tests that expect the contents of
+//! one run only on it.
 //!
 //! ## Overview
 //!
@@ -15,6 +16,14 @@
 //! bytes differ is not the seeded image. `Tests::Blocks`, `Tests::Ext2`, `Tests::Writer`,
 //! `Tests::Mount` and `Tests::User`'s disk run skip with a line ending in
 //! `the data disk is not the seeded image` when it returns false.
+//!
+//! The compatibility image has a UUID of its own, `COMPAT_UUID` of the
+//! Makefile, `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a62` (the last byte is the
+//! only difference), which `scripts/compatgate.sh build` is given.
+//! `isCompat` compares the same bytes. Only a disk with that UUID gets
+//! `disktest compat`: a disk that is neither image is not written by any
+//! test, whatever files it has. If the two UUIDs drift apart `make compattest`
+//! fails, since the run it requires is skipped.
 
 import Arch from "@arch";
 import Boot from "@boot";
@@ -32,10 +41,23 @@ namespace Tests::Seeded {
   const UUID_LOW: u64 = 0x8A4E3B5D2C0E1F6A;
   const UUID_HIGH: u64 = 0x605A4F3E2D1B7F9C;
 
-  /// True when `disk` holds the seeded image's UUID. Turns interrupts on
-  /// for the read (the driver sleeps on its interrupt) and leaves them as
-  /// it found them.
+  /// The same for the compatibility image (`COMPAT_UUID`).
+  const COMPAT_HIGH: u64 = 0x625A4F3E2D1B7F9C;
+
+  /// True when `disk` holds the seeded image's UUID.
   function isSeeded(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, UUID_HIGH);
+  }
+
+  /// True when `disk` holds the UUID of the compatibility image.
+  function isCompat(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, COMPAT_HIGH);
+  }
+
+  /// True when `disk` holds the UUID `low`, `high` (as `UUID_LOW` and
+  /// `UUID_HIGH`). Turns interrupts on for the read (the driver sleeps on
+  /// its interrupt) and leaves them as it found them.
+  function hasUuid(disk: u64, low: u64, high: u64): boolean {
     if (disk >= Virtio::Block::count()) {
       return false;
     }
@@ -57,7 +79,7 @@ namespace Tests::Seeded {
     }
 
     let words: *u64 = (Boot::Hhdm::toVirtual(frame) + UUID_OFFSET) as *u64;
-    let seeded: boolean = status == Virtio::Block::OK && *words == UUID_LOW && *(words + 1) == UUID_HIGH;
+    let seeded: boolean = status == Virtio::Block::OK && *words == low && *(words + 1) == high;
 
     Mm::Pmm::freeFrame(frame);
 

@@ -10,12 +10,12 @@
 //! |--------|---------------------------------------------------------------------|
 //! | 10-15  | `openat` of `/etc/motd` gives descriptor 3; `read` in pieces, then 0 at the end |
 //! | 20-24  | `lseek` from the start, the current offset and the end; -1 is `-EINVAL`; the console is `-ESPIPE` |
-//! | 30-32  | `fstat`: size 19, mode `S_IFREG` 0644, an inode number              |
+//! | 30-33  | `fstat`: size 19, mode `S_IFREG` 0644, an inode number, 1 block of 512 bytes (a file in memory reports its size rounded up) |
 //! | 40-43  | `write` to a read-only descriptor is `-EBADF`; `close` twice, `read` after `close` |
 //! | 50-56  | `openat` errors: `-ENOENT`, `-ENOTDIR` (twice), `-EISDIR`, `-EFAULT`, access mode 3 `-EINVAL`, a 4096-byte path `-ENAMETOOLONG` |
 //! | 60-62  | `mkdirat` of `/fstest`, again `-EEXIST`, under a missing directory `-ENOENT` |
 //! | 70-76  | `O_CREAT`, `O_EXCL`, `write`, `O_APPEND`, `O_TRUNC`, reading back what was written |
-//! | 80-85  | relative paths from a directory descriptor, `newfstatat`, `AT_EMPTY_PATH`, an empty path `-ENOENT` |
+//! | 80-85  | relative paths from a directory descriptor, `newfstatat` (size 3 is 1 block, a directory in memory 0), `AT_EMPTY_PATH`, an empty path `-ENOENT` |
 //! | 90-95  | `getdents64` lists `.`, `..`, `a` and `b` with their types, then 0; a small buffer is `-EINVAL`; a file is `-ENOTDIR` |
 //! | 100    | 256 descriptors per process (the table grows from 16 as files are opened), then `-EMFILE` |
 //! | 110-111 | descriptors 0 to 2: `fstat` says character device `0x501` (reading descriptor 0 waits for the keyboard; `make shelltest` checks it) |
@@ -27,13 +27,14 @@
 //! | 230-233 | `kill`: pid 0 or a negative pid `-EINVAL`; an unknown signal `-EINVAL`; signal 0 of itself 0, of an unknown pid `-ESRCH`; signal 9 of an unknown pid `-ESRCH` |
 //! | 220-224 | `reboot` with a wrong first or second magic number, or an unknown command, is `-EINVAL`; `getcwd` into 1 byte `-ERANGE`, into 2 bytes 2; `unlinkat(".", AT_REMOVEDIR)` `-EINVAL`; `chdir("")` and `unlink("")` `-ENOENT` |
 //! | 150-153 | `pipe2`: bytes written come out of the read end in order; once the only write end is closed, a read returns the rest, then 0 |
-//! | 154-156 | `pipe`: `fstat` of an end is `S_IFIFO` 0600 (`0x1180`) with the bytes buffered as its size; `lseek` `-ESPIPE`; `getdents64` `-ENOTDIR`; `mmap` `-ENODEV`; reading the write end or writing the read end `-EBADF` |
+//! | 154-156 | `pipe`: `fstat` of an end is `S_IFIFO` 0600 (`0x1180`) with the bytes buffered as its size and as many 512-byte blocks as they fill (1 for 5 bytes); `lseek` `-ESPIPE`; `getdents64` `-ENOTDIR`; `mmap` `-ENODEV`; reading the write end or writing the read end `-EBADF` |
 //! | 157    | `pipe2` with a flag other than `O_CLOEXEC` and `O_NONBLOCK` is `-EINVAL`, into a bad pointer `-EFAULT`; neither leaves a descriptor open |
 //! | 158-159 | `O_NONBLOCK`: a read of an empty pipe and a write to a full one (4096 bytes buffered) are `-EAGAIN`; `O_CLOEXEC` is accepted |
 //! | 160-161 | `dup` shares the offset of a file; `dup2` onto the only write end of a pipe closes it, so the reader sees the end |
 //! | 162-163 | `dup2(fd, fd)` is `fd`; a bad old descriptor or a new one past 255 is `-EBADF`; `dup2` to 200 grows the table; `dup3(fd, fd)` and `dup3` with a flag other than `O_CLOEXEC` are `-EINVAL` |
 //! | 164-165 | a write of 8192 bytes to a pipe, more than it holds, returns 8192 while a thread reads every byte in order |
 //! | 166    | an open `/dev/console` keeps its node: removing it is `-EBUSY` |
+//! | 261    | the same on a directory in memory: `open` with `O_RDONLY \| O_TRUNC`, `O_WRONLY`, `O_RDWR \| O_TRUNC`, `O_DIRECTORY \| O_TRUNC` is `-EISDIR` (Linux compared on the host), `O_DIRECTORY \| O_TRUNC` of a file `-ENOTDIR`; `O_RDONLY` still opens it |
 //! | 250-260 | `fsync`, `fdatasync` and `sync` of a file in memory are 0; `fsync` of a bad descriptor is `-EBADF`, of the console and of a pipe end `-EINVAL`; `ftruncate` cuts a file (the bytes after the cut read as zeros when it grows again) and extends it; for a descriptor not open for writing it is `-EINVAL`, for a directory `-EINVAL` (as on Linux), for a negative length `-EINVAL`, also for a bad descriptor (260: Linux checks the length first), past 64 MiB `-EFBIG`, for a bad descriptor with a valid length `-EBADF`, and each leaves the size |
 //! | 130-138 | `unlinkat`: a file, then `-ENOENT`; a directory without `AT_REMOVEDIR` `-EISDIR`; a non-empty one `-ENOTEMPTY`; an open one `-EBUSY`, then 0 once closed; a file with `AT_REMOVEDIR` `-ENOTDIR`; `/` and an unknown flag `-EINVAL`; a file named with a trailing `/` `-ENOTDIR`; an open file `-EBUSY` |
 //!
@@ -191,6 +192,7 @@ function checkReading(): void {
   expect(Sys::fstat(fd as u64, stat()), 0, 30);
   require(word(stat(), 48) == MOTD_LENGTH && half(stat(), 24) == MODE_REGULAR_644, 31);
   require(word(stat(), 8) != 0, 32);
+  expect(word(stat(), 64) as i64, 1, 33);
 
   expect(Sys::write(fd as u64, "x" as *u8, 1), 0 - Sys::EBADF, 40);
   expect(Sys::close(fd as u64), 0, 41);
@@ -252,6 +254,17 @@ function checkWriting(): void {
   expect(Sys::close(truncated as u64), 0, 76);
 }
 
+/// Check 261: `O_TRUNC` on a directory.
+function checkDirectoryTruncate(): void {
+  expect(Sys::open("/fstest" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 261);
+  expect(Sys::open("/fstest" as *u8, Sys::O_WRONLY, 0), 0 - Sys::EISDIR, 261);
+  expect(Sys::open("/fstest" as *u8, Sys::O_RDWR | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 261);
+  expect(Sys::open("/fstest" as *u8, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 261);
+  expect(Sys::open("/fstest/" as *u8, Sys::O_RDONLY | Sys::O_TRUNC, 0), 0 - Sys::EISDIR, 261);
+  expect(Sys::open("/etc/motd" as *u8, Sys::O_DIRECTORY | Sys::O_TRUNC, 0), 0 - Sys::ENOTDIR, 261);
+  expect(Sys::close(Sys::open("/fstest" as *u8, Sys::O_RDONLY, 0) as u64), 0, 261);
+}
+
 /// Paths relative to a directory descriptor, `newfstatat` and
 /// `getdents64`.
 function checkDirectories(): void {
@@ -265,9 +278,9 @@ function checkDirectories(): void {
   expect(Sys::close(made as u64), 0, 81);
 
   expect(Sys::statAt(directory as u64, "a" as *u8, stat(), 0), 0, 82);
-  require(word(stat(), 48) == 3 && half(stat(), 24) == MODE_REGULAR_644, 82);
+  require(word(stat(), 48) == 3 && half(stat(), 24) == MODE_REGULAR_644 && word(stat(), 64) == 1, 82);
   expect(Sys::statAt(Sys::AT_FDCWD, "/fstest" as *u8, stat(), 0), 0, 83);
-  require((half(stat(), 24) & MODE_TYPE_MASK) == MODE_DIRECTORY, 83);
+  require((half(stat(), 24) & MODE_TYPE_MASK) == MODE_DIRECTORY && word(stat(), 64) == 0, 83);
   expect(Sys::statAt(directory as u64, "" as *u8, stat(), Sys::AT_EMPTY_PATH), 0, 84);
   require((half(stat(), 24) & MODE_TYPE_MASK) == MODE_DIRECTORY, 84);
   expect(Sys::statAt(Sys::AT_FDCWD, "" as *u8, stat(), 0), 0 - Sys::ENOENT, 85);
@@ -569,7 +582,7 @@ function checkPipeDescription(): void {
   expect(Sys::pipe(&mut State::ends as *mut i32), 0, 154);
   expect(Sys::write(writeEnd(), "hello" as *u8, 5), 5, 154);
   expect(Sys::fstat(readEnd(), stat()), 0, 154);
-  require(half(stat(), 24) == MODE_FIFO_600 && word(stat(), 48) == 5, 154);
+  require(half(stat(), 24) == MODE_FIFO_600 && word(stat(), 48) == 5 && word(stat(), 64) == 1, 154);
   expect(Sys::fstat(writeEnd(), stat()), 0, 154);
   require(half(stat(), 24) == MODE_FIFO_600, 154);
 
@@ -739,6 +752,7 @@ function main(count: u64, values: *u64): u64 {
   checkCreateDirectory();
   checkRemove();
   checkSyncAndTruncate();
+  checkDirectoryTruncate();
   checkCurrentDirectory();
   checkLimits();
   checkKillCall();

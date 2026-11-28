@@ -182,9 +182,17 @@ JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),for
 # does not model, `dir_index` (a directory with an htree index) and `ext_attr`
 # (files that carry extended attributes, some sharing a block), which the
 # kernel changes and `e2fsck -fn` must still accept. scripts/compatgate.sh
-# builds it, boots it and checks it.
+# builds it, boots it and checks it. The kernel runs `disktest compat` only
+# on a disk with COMPAT_UUID (superblock bytes 104-119), so it must match
+# Tests::Seeded::COMPAT_HIGH; if it does not the run never happens and the
+# target fails.
 COMPAT_IMAGE := $(BUILD)/compat.img
+COMPAT_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a62
+FOREIGN_IMAGE := $(BUILD)/foreign.img
+FOREIGN_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a63
 COMPAT_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(COMPAT_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+FOREIGN_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(FOREIGN_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
@@ -507,16 +515,27 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 # read-write, `disktest compat` changes its htree directory and unlinks files
 # that carry extended attributes, `shutdown` syncs and marks it clean, and the
 # gate requires `e2fsck -fn` to return 0, the free counts to agree and the
-# names to be the ones the program left.
+# names to be the ones the program left. A second boot, of an image with
+# another UUID and a file `/compat`, must leave it as it was but for the write
+# time and mount count of its superblock (D21).
 compattest: $(IMAGE) $(OVMF_VARS_COPY) scratch
 	rm -f $(COMPAT_IMAGE) $(SERIAL_LOG)
-	scripts/compatgate.sh build $(COMPAT_IMAGE)
+	scripts/compatgate.sh build $(COMPAT_IMAGE) $(COMPAT_UUID)
 	scripts/compatgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_BASE) $(COMPAT_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG)
 	cat $(SERIAL_LOG)
 	grep -q '^vfs: mounted ext2 at /disk, 4096 blocks, read-write' $(SERIAL_LOG)
 	grep -q '^user: disktest compat passed' $(SERIAL_LOG)
 	scripts/compatgate.sh check $(COMPAT_IMAGE)
+	rm -f $(FOREIGN_IMAGE) $(SERIAL_LOG)
+	scripts/compatgate.sh foreign $(FOREIGN_IMAGE) $(FOREIGN_UUID)
+	scripts/compatgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+		$(QEMU) $(QEMU_BASE) $(FOREIGN_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG)
+	cat $(SERIAL_LOG)
+	grep -q '^vfs: mounted ext2 at /disk, 4096 blocks, read-write' $(SERIAL_LOG)
+	grep -q '^user: disktest skipped, the data disk is not the seeded image' $(SERIAL_LOG)
+	! grep -q '^user: disktest compat' $(SERIAL_LOG)
+	scripts/compatgate.sh check-foreign $(FOREIGN_IMAGE)
 
 # Regenerates the committed console font from the Spleen BDF in the devShell.
 font:
