@@ -555,6 +555,28 @@ namespace Mm::Vmm {
     return old;
   }
 
+  /// Sets the writable bit of the present 4 KiB page at `virtualAddress` in
+  /// the space `root`, keeping the rest of the entry, and drops the local TLB
+  /// entry. Returns false, changing nothing, when no 4 KiB page is present
+  /// there. Other processors that may hold the old entry are the caller's
+  /// business (`Sched::Shootdown::flush`).
+  function allowWriteIn(root: u64, virtualAddress: u64): boolean {
+    Arch::Spin::lockIrq(tableLock());
+
+    let entry: *mut u64 = findSmallEntry(root, virtualAddress);
+    let mut changed: boolean = false;
+
+    if (entry != null && (*entry & PRESENT) != 0) {
+      *entry = *entry | WRITABLE;
+      flush(virtualAddress);
+      changed = true;
+    }
+
+    Arch::Spin::unlockIrq(tableLock());
+
+    return changed;
+  }
+
   /// The physical address `virtualAddress` maps to, offset included, or
   /// `NOT_MAPPED`.
   function translate(virtualAddress: u64): u64 {

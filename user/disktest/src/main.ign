@@ -89,7 +89,7 @@
 //! | 110-119 | `O_TRUNC`; `ftruncate` down and up: the bytes between the cut and the old end read as zeros when the file grows again (the tail of a page); `-EINVAL`, as on Linux, for a descriptor not open for writing, for a directory (116) and for a negative length (117, also for a descriptor that is not open: 119), `-EBADF`, `-EFBIG` past 64 MiB, each leaving the size |
 //! | 120-139 | a file of 1100 blocks and 123 bytes written in pieces of 3000 bytes crosses the direct (blocks 0-11), single indirect (12-1035) and double indirect (1036 on) ranges and reads back byte for byte; cut to 12 blocks and a byte and grown again, the new part reads zeros; the middle rewritten; `unlink` |
 //! | 140-149 | a file with holes: a write at block 1500 (double indirect) leaves blocks 0-1499 as zeros (`st_blocks` 24: the data block and two indirect ones), more writes in the direct and the single indirect range (48); a write ending at 64 MiB works, one byte more is `-EFBIG` and changes nothing; the last 4 bytes read back |
-//! | 150-189 | errno: `-ENOENT` (open, `O_CREAT`, `mkdir`, `unlink` and `rmdir` of what is not there), `-ENOTDIR` (a file used as a directory by `open`, `O_CREAT`, `mkdir`, `unlink`, and `rmdir` of a file, a trailing slash), `-EISDIR` (`O_WRONLY`, `O_CREAT`, `unlink` of a directory), `-ENOTEMPTY` (the directory and its file stay), `-EEXIST`, `-ENAMETOOLONG` (256 bytes; 255 work), `-EBUSY` (`unlink` of an open and of a mapped file, `rmdir` of the current directory, `rmdir /disk`), a writable `MAP_SHARED` mapping of a disk file is `-ENODEV` and a private one never reaches the file |
+//! | 150-189 | errno: `-ENOENT` (open, `O_CREAT`, `mkdir`, `unlink` and `rmdir` of what is not there), `-ENOTDIR` (a file used as a directory by `open`, `O_CREAT`, `mkdir`, `unlink`, and `rmdir` of a file, a trailing slash), `-EISDIR` (`O_WRONLY`, `O_CREAT`, `unlink` of a directory), `-ENOTEMPTY` (the directory and its file stay), `-EEXIST`, `-ENAMETOOLONG` (256 bytes; 255 work), `-EBUSY` (`unlink` of an open and of a mapped file, `rmdir` of the current directory, `rmdir /disk`), a writable `MAP_SHARED` mapping of a disk file maps (177: a store is seen by `read` at once; `mmtest shared` checks what reaches the disk) and a private one never reaches the file |
 //! | 190-199 | `sync`, `fsync` and `fdatasync` of a file, a directory and an in-memory file are 0, `fsync` of a bad descriptor is `-EBADF` and of the console `-EINVAL` |
 //! | 200-219 | a full disk (not in `quick`): files of 64 KiB writes until the disk is full: the last `write` is short (as Linux) and the next is `-ENOSPC`, a write that starts in the last block and ends in one that does not fit returns the bytes that fit, an overwrite of a written block still works, a new file takes no byte (`-ENOSPC`), `mkdir` is `-ENOSPC` and leaves no name, every file reads back byte for byte, `unlink` returns the space (a write works again), and a second fill takes exactly as many bytes as the first |
 //! | 220-229 | `/disk/dir/left`: a tree left by the previous run, if there is one, is checked byte for byte and removed; this run's tree is made, synced and left (see below) |
@@ -1456,11 +1456,19 @@ function checkErrors(): void {
   expect(Sys::changeDirectory("/" as *u8), 0, 176);
   expect(Sys::removeDirectory("/disk/work/cwd" as *u8), 0, 176);
 
-  // A shared writable mapping of a disk file is refused; a private one
-  // never reaches the file.
+  // A shared writable mapping of a disk file maps: a store through it is seen
+  // by `read` at once (the stores that reach the disk are `mmtest shared`'s);
+  // a private one never reaches the file.
   let rw: u64 = openWith("/disk/work/file" as *u8, Sys::O_RDWR, 177);
+  let sharedMap: i64 = Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, rw, 0);
 
-  expect(Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, rw, 0), 0 - Sys::ENODEV, 177);
+  require(sharedMap > 0, 177);
+  @writeVolatile<u8>(@pointerFromInteger<*mut u8>(sharedMap as u64), 0x46);
+  expect(Sys::seek(rw, 0, Sys::SEEK_SET), 0, 177);
+  expect(Sys::read(rw, buffer(), 1), 1, 177);
+  require(@readVolatile<u8>(buffer()) == 0x46, 177);
+  @writeVolatile<u8>(@pointerFromInteger<*mut u8>(sharedMap as u64), 0x66);
+  expect(Sys::munmap(sharedMap as u64, PAGE), 0, 177);
 
   let copy: i64 = Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_PRIVATE, rw, 0);
 

@@ -288,10 +288,14 @@ namespace Syscall::Core {
   /// a bad length, protection or offset or a shared anonymous mapping,
   /// `Fs::Files::BAD_DESCRIPTOR`, `NO_DEVICE` for something other than a
   /// regular file, `ACCESS` for a descriptor not open for reading, or a
-  /// writable shared mapping of one not open for writing, `Fs::Vfs::BUSY`
-  /// for a writable shared mapping of a running program's file or one being
-  /// loaded (Linux `ETXTBSY`, reported as `EBUSY`), and
-  /// `Fs::Vfs::NO_MEMORY` when frames or region entries run out.
+  /// writable shared mapping of one not open for writing. A writable shared
+  /// mapping is then refused, in this order, with `Fs::Vfs::READ_ONLY` for a
+  /// file of a read-only mount, or a disk file with more than one link,
+  /// `Fs::Vfs::TOO_LARGE` for a disk file's range that reaches past
+  /// 64 MiB, and `Fs::Vfs::BUSY` for a running program's file or one being
+  /// loaded (Linux `ETXTBSY`, reported as `EBUSY`); and `Fs::Vfs::NO_MEMORY`
+  /// when frames or region entries run out. `Fs::Vfs::IO` when the inode of
+  /// a disk file cannot be read.
   function map(
     anonymous: boolean,
     shared: boolean,
@@ -362,13 +366,17 @@ namespace Syscall::Core {
         return Fs::Vfs::READ_ONLY;
       }
 
-      // A page of a disk file that a shared mapping writes would have to be
-      // marked dirty on the store, which no fault tells the kernel: refused.
-      if (shared && (protection & Proc::Memory::WRITE) != 0 && (*(*file).node).backing == Fs::Vfs::EXT2) {
-        return NO_DEVICE;
-      }
-
       node = (*file).node;
+
+      // A disk file with more than one link, or a range past what a write
+      // makes (64 MiB), is refused, in this order after the checks above.
+      if (shared && (protection & Proc::Memory::WRITE) != 0) {
+        let checked: u64 = Fs::Vfs::checkSharedWriter(node, offset, length);
+
+        if (checked != Fs::Vfs::OK) {
+          return checked;
+        }
+      }
 
       // Its stores would change the text of a running program, or of one
       // being loaded (Linux `ETXTBSY`).

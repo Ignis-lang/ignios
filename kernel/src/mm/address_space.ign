@@ -251,6 +251,19 @@ namespace Mm::AddressSpace {
     return entry;
   }
 
+  /// Makes the present 4 KiB user page at `virtualAddress` writable, as
+  /// `freePage` and `detachPage` change what is mapped there: the entry
+  /// keeps its frame and the local TLB entry is dropped. The caller holds
+  /// the address space lock and sends `Sched::Shootdown::flush` after.
+  /// Returns false when no 4 KiB user page is present there.
+  function makeWritable(root: u64, virtualAddress: u64): boolean {
+    if (virtualAddress >= USER_LIMIT || (Mm::Vmm::leafEntryIn(root, virtualAddress) & Mm::Vmm::USER) == 0) {
+      return false;
+    }
+
+    return Mm::Vmm::allowWriteIn(root, virtualAddress);
+  }
+
   /// True when the byte range lies entirely below `USER_LIMIT`.
   function isUserRange(address: u64, length: u64): boolean {
     if (address >= USER_LIMIT || length > USER_LIMIT - address) {

@@ -33,7 +33,8 @@
 //! frame per page of the file, 0 for a page not cached. `pageFrame` fills a
 //! page on demand, copying the file bytes of that page from `data` and
 //! zeroing the rest of the frame; a page past the end of the file is all
-//! zeros (a shared mapping may reach it). The memory mappings take their
+//! zeros (a shared mapping of an in-memory file may reach it; one of a disk
+//! file may not, see Mapped stores). The memory mappings take their
 //! pages from it, so every mapping of a file sees the same frame.
 //!
 //! ```text
@@ -118,12 +119,12 @@
 //! | `create` file, mkdir | `Ext2::Writer::createFile` or `makeDirectory`; the node is allocated first, so a failure leaves neither |
 //! | `remove`             | `unlinkFile` or `removeDirectory`; the node (and its dirty pages, not written) goes with the name, also when the failure came after the record was removed |
 //! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`); a write that starts past the end first zeroes the old last block from the old size, as a growth by `truncate` does |
-//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) |
+//! | `truncate`           | `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty and open marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) and the cached bytes it covers (`zeroCached`) |
 //! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`) |
 //!
 //! A page of a disk file is dirty when it was written to and not yet written
-//! back: `Fs::Node.dirty` has one byte per cache entry and `dirtyPages` counts
-//! the marks. The block of a dirty page is already allocated, and a page
+//! back: `Fs::Node.dirty` has one byte per cache entry (bit 0 dirty, bit 1
+//! open, see Mapped stores) and `dirtyPages` counts the dirty marks. The block of a dirty page is already allocated, and a page
 //! whose block is a hole is written to no block (a page left behind by a
 //! failed truncation). Write-back happens in `syncNode`, `syncAll` and
 //! `syncAndMarkValid`, and when the cache is over its limit or out of frames
@@ -138,8 +139,7 @@
 //! test) is `READ_ONLY` for `write` and `truncate`: two nodes would cache one
 //! inode's pages. Unlinking one of its names works. No time is stored but
 //! `NO_CLOCK` (0), and a new file is rw-r--r--, a directory rwxr-xr-x
-//! whatever mode is asked. A writable `MAP_SHARED` mapping of a disk file
-//! stays refused (`Syscall::Core::map`).
+//! whatever mode is asked.
 //!
 //! On a read-only mount (a journal, an unknown read-only feature) every
 //! change of an `EXT2` node is `READ_ONLY`: `create` of a new name
@@ -147,6 +147,53 @@
 //! `remove`, `write` and `truncate` of a disk node, and in
 //! `Fs::Files` an open for writing, with `CREATE` or `TRUNCATE`; nothing
 //! writes the disk. Removing the mount point itself is `BUSY` on both.
+//!
+//! ## Mapped stores
+//!
+//! A writable `MAP_SHARED` mapping of a disk file (`Proc::Memory`) stores
+//! into the cache frame, which no code of the kernel sees, so the pages of
+//! such a mapping are mapped without the writable bit and the first store to
+//! each one faults (`openForStore`): the page must lie within the file (a page
+//! wholly past the end is a bus error, `INVALID` here), its block is
+//! allocated now if it is a hole (`Ext2::Writer::mapBlock`: a full disk is
+//! `NO_SPACE` at the fault, the process gets SIGBUS, and the write-back never
+//! allocates), and the page is marked dirty and open; only then does the
+//! fault make the page writable. A kernel copy into the mapping (`read` into
+//! a mapped buffer) takes the same fault path. A read never marks a page.
+//!
+//! ```text
+//!   page state     dirty  open   written by a sync   after the sync
+//!   clean            0      0          no                 clean
+//!   dirty            1      0          yes                clean
+//!   open             1      1          yes                still open and dirty
+//! ```
+//!
+//! An open page may be stored to again with no fault, so a sync writes it and
+//! keeps it dirty. There is no walk from a node to the processes that map it,
+//! so a mapping is not write-protected again after a sync: while the node has
+//! a writable shared mapping (`sharedWriters`) every sync writes again the
+//! pages that were stored to. When the last such mapping goes (`munmap`, the
+//! end of the process, a region cut away; `removeSharedWriter`) the open marks
+//! are cleared (`closeOpenPages`) and the pages stay dirty, so the next sync
+//! writes them once more and cleans them. A page nothing maps and whose mark
+//! is open or dirty can be evicted, which writes it first. Stores reach the
+//! disk at `sync`, `fsync` and `fdatasync` of a descriptor of the file and
+//! the sync of a reboot or shutdown; there is no `msync`.
+//!
+//! The bytes of the last page past the size are zeroed before the page is
+//! written (`writeBackPage`), and when the file grows over them
+//! (`truncateDisk`, a write past the end): a store through a mapping to
+//! those bytes never reaches the disk or shows in the longer file.
+//!
+//! `truncate` of a mapped file is allowed. A dirty mapped page below the new
+//! end keeps its bytes and its marks, with the tail of the new last page
+//! zeroed; the pages past it lose their marks and are zeroed, and the ones a
+//! mapping holds stay in the cache as zero pages. Unlike Linux, which drops
+//! such a page from every page table so the next touch is a bus error, a
+//! page that was already present stays present and reads zeros (and its page
+//! table entry may still be writable: a store through it after the cut is not
+//! written, also when the file grows again, which zeros the page once more).
+//! A page that was not present is a bus error at its next touch.
 //!
 //! Three counters keep a mapped file whole: `mappings` (the memory regions
 //! that name the node) refuses removal, `images` (the regions of a running
@@ -283,14 +330,20 @@ namespace Fs {
     /// the ones past `cachePages` are 0.
     public cacheCapacity: u64;
 
-    /// One byte per page of `cache`, 1 for a page written to since it was
-    /// last written to its disk: the dirty marks of a disk file. A heap
-    /// array of at least `cachePages` entries, null until the first write to
-    /// the file.
+    /// One byte per page of `cache`: bit 0 for a page written to since it
+    /// was last written to its disk (`Fs::Vfs::DIRTY_MARK`), bit 1 for a page
+    /// also open for writing (`Fs::Vfs::OPEN_MARK`), the dirty marks of a disk
+    /// file. A heap array of at least `cachePages` entries, null until the
+    /// first write to the file.
     public dirty: *mut u8;
 
     /// The pages marked in `dirty`.
     public dirtyPages: u64;
+
+    /// The pages of `dirty` that are also open for writing (a writable
+    /// shared mapping may store to them without a fault): always dirty
+    /// too. The mark is bit 1 of the entry, the dirty mark bit 0.
+    public openPages: u64;
 
     /// The memory regions that name the node. While above 0 the node cannot
     /// be removed (`BUSY`).
@@ -472,6 +525,14 @@ namespace Fs::Vfs {
   /// The fewest entries a cache table is allocated with.
   const MIN_CACHE_ENTRIES: u64 = 16;
 
+  /// Bit 0 of an entry of `Fs::Node.dirty`: the page was written to and not
+  /// yet written back.
+  const DIRTY_MARK: u8 = 1;
+
+  /// Bit 1 of an entry of `Fs::Node.dirty`: the page is also open for
+  /// writing. An open page is dirty.
+  const OPEN_MARK: u8 = 2;
+
   /// ASCII `/`.
   const SLASH: u8 = 0x2F;
 
@@ -634,6 +695,10 @@ namespace Fs::Vfs {
     }
 
     (*node).sharedWriters -= 1;
+
+    if ((*node).sharedWriters == 0) {
+      closeOpenPages(node);
+    }
   }
 
   /// The cache frame of page `page` of file `node`, or 0 when that page is
@@ -1269,6 +1334,8 @@ namespace Fs::Vfs {
       if (zeroed != OK) {
         return zeroed;
       }
+
+      zeroCached(node, (*node).size, offset - (*node).size);
     }
 
     let mut written: u64 = 0;
@@ -1352,6 +1419,8 @@ namespace Fs::Vfs {
       if (zeroed != OK) {
         return zeroed;
       }
+
+      zeroCached(node, old, length - old);
     }
 
     let result: u64 = Ext2::Writer::truncate(fs, inode, length);
@@ -1376,11 +1445,12 @@ namespace Fs::Vfs {
   /// grows past `size`. The block can hold other bytes there (an image made
   /// by another system, whose last block is not zeroed past the end of the
   /// file), which the longer file would show. The cached page of that block
-  /// already holds zeros there (a page is filled with zeros past the end of
-  /// the file, and a cut zeroes its tail), so it is only marked dirty: the
-  /// write-back puts the zeros on the disk. An uncached block is zeroed on
-  /// the disk (`Ext2::Writer::zeroTail`). A size at the start of a block has
-  /// nothing to zero. `NO_MEMORY`, `IO`.
+  /// is only marked dirty: the callers zero its bytes past `size` with the
+  /// rest of the cached bytes the growth covers (`zeroCached`, since a store
+  /// through a mapping may have put bytes past the end), and the write-back
+  /// puts the zeros on the disk. An uncached block is zeroed on the disk
+  /// (`Ext2::Writer::zeroTail`). A size at the start of a block has nothing
+  /// to zero. `NO_MEMORY`, `IO`.
   function zeroGrowthTail(node: *mut Fs::Node, inode: *Ext2::Inode, size: u64): u64 {
     let tail: u64 = size % PAGE_SIZE;
 
@@ -1400,6 +1470,81 @@ namespace Fs::Vfs {
     }
 
     markDirty(node, page);
+
+    return OK;
+  }
+
+  /// What a writable shared mapping needs of the disk file `node` before
+  /// its first store to page `page` (cached, mapped by a region that holds
+  /// `addSharedWriter`) may reach the page: the page is wholly within the
+  /// file (`INVALID` past the end, a page a cut left mapped as a zero page),
+  /// its block is allocated now (`Ext2::Writer::mapBlock`, so a full disk
+  /// is `NO_SPACE` here and the write-back never allocates), and its marks
+  /// are set: dirty, so a sync writes it, and open, so a sync keeps it
+  /// dirty while a mapping may store again (`closeOpenPages`). Nothing
+  /// stays allocated or marked after a failure: `NO_SPACE`, `IO`,
+  /// `NO_MEMORY`. The lock is held.
+  function openForStore(node: *mut Fs::Node, page: u64): u64 {
+    requireLock();
+
+    if ((*node).backing != EXT2 || cachedFrame(node, page) == 0) {
+      return INVALID;
+    }
+
+    if (page * PAGE_SIZE >= (*node).size) {
+      return INVALID;
+    }
+
+    if (!ensureMarks(node)) {
+      return NO_MEMORY;
+    }
+
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut VfsState::diskFile as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode(fs, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    let mut block: u64 = 0;
+    let mapped: u64 = Ext2::Writer::mapBlock(fs, inode, page, &mut block as *mut u64);
+
+    if (mapped != Ext2::Writer::OK) {
+      return statusOfDisk(mapped);
+    }
+
+    markDirty(node, page);
+    markOpen(node, page);
+
+    return OK;
+  }
+
+  /// The checks of a writable `MAP_SHARED` mapping of the disk file `node`
+  /// that need more than the descriptor: `READ_ONLY` for a file with more
+  /// than one link (two nodes would cache one inode's pages, as for `write`),
+  /// `TOO_LARGE` for a range `[offset, offset + length)` that reaches past
+  /// `MAX_FILE_SIZE`, the largest file a write makes, and `IO` when the
+  /// inode cannot be read. `OK` for any other node. The lock is held.
+  function checkSharedWriter(node: *mut Fs::Node, offset: u64, length: u64): u64 {
+    requireLock();
+
+    if ((*node).backing != EXT2) {
+      return OK;
+    }
+
+    let inode: *mut Ext2::Inode = &mut VfsState::diskFile as *mut Ext2::Inode;
+
+    if (Ext2::Reader::readInode((*node).fileSystem as *Ext2::FileSystem, (*node).inode, inode) != Ext2::Reader::OK) {
+      return IO;
+    }
+
+    if ((*inode).linksCount > 1) {
+      return READ_ONLY;
+    }
+
+    if (length > MAX_FILE_SIZE || offset > MAX_FILE_SIZE || offset + (length + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE > MAX_FILE_SIZE) {
+      return TOO_LARGE;
+    }
 
     return OK;
   }
@@ -1458,8 +1603,12 @@ namespace Fs::Vfs {
   }
 
   /// Writes the dirty page `page` of the disk file `node`, whose inode is
-  /// `*inode`, to its block and clears its mark; a page whose block is gone
-  /// has nothing to write. Allocates nothing. Returns `OK` or `IO`; a
+  /// `*inode`, to its block and clears its mark, unless the page is open
+  /// for writing (a writable shared mapping may store to it again, so it
+  /// stays dirty until the last such mapping goes); a page whose block is
+  /// gone has nothing to write. The bytes of the last page past the size
+  /// are zeroed first, so a store through a mapping never reaches the disk
+  /// past the end of the file. Allocates nothing. Returns `OK` or `IO`; a
   /// failure leaves the mark.
   function writeBackPage(fs: *Ext2::FileSystem, inode: *Ext2::Inode, node: *mut Fs::Node, page: u64): u64 {
     let frame: u64 = *((*node).cache + page);
@@ -1469,11 +1618,21 @@ namespace Fs::Vfs {
       return IO;
     }
 
-    if (block != 0 && frame != 0 && Ext2::Writer::writeData(fs, block, frame) != Ext2::Writer::OK) {
-      return IO;
+    if (block != 0 && frame != 0) {
+      let start: u64 = page * PAGE_SIZE;
+
+      if (start < (*node).size && (*node).size - start < PAGE_SIZE) {
+        Lib::Mem::fill(Boot::Hhdm::toVirtual(frame) + ((*node).size - start), 0, PAGE_SIZE - ((*node).size - start));
+      }
+
+      if (Ext2::Writer::writeData(fs, block, frame) != Ext2::Writer::OK) {
+        return IO;
+      }
     }
 
-    clearDirty(node, page);
+    if (!isOpen(node, page)) {
+      clearDirty(node, page);
+    }
 
     return OK;
   }
@@ -1757,23 +1916,72 @@ namespace Fs::Vfs {
       @panic("vfs: a page was marked dirty without a cache entry or table");
     }
 
-    if (*((*node).dirty + page) == 0) {
-      *((*node).dirty + page) = 1;
+    if (!isDirty(node, page)) {
+      *((*node).dirty + page) = DIRTY_MARK;
       (*node).dirtyPages += 1;
     }
   }
 
   /// True when page `page` of `node` is marked dirty.
   function isDirty(node: *mut Fs::Node, page: u64): boolean {
-    return (*node).dirty != null && page < (*node).cachePages && *((*node).dirty + page) != 0;
+    return (*node).dirty != null && page < (*node).cachePages && (*((*node).dirty + page) & DIRTY_MARK) != 0;
   }
 
-  /// Clears the dirty mark of page `page` of `node`, if it has one.
+  /// True when page `page` of `node` is open for writing: a writable shared
+  /// mapping may store to it with no fault, so it stays dirty (`openForStore`).
+  function isOpen(node: *mut Fs::Node, page: u64): boolean {
+    return (*node).dirty != null && page < (*node).cachePages && (*((*node).dirty + page) & OPEN_MARK) != 0;
+  }
+
+  /// The pages of `node` that are open for writing.
+  function openPageCount(node: *mut Fs::Node): u64 {
+    return (*node).openPages;
+  }
+
+  /// Clears the dirty mark of page `page` of `node`, and its open mark, if
+  /// it has them.
   function clearDirty(node: *mut Fs::Node, page: u64): void {
     if (isDirty(node, page)) {
+      if (isOpen(node, page)) {
+        (*node).openPages -= 1;
+      }
+
       *((*node).dirty + page) = 0;
       (*node).dirtyPages -= 1;
     }
+  }
+
+  /// Marks the dirty page `page` of `node` open for writing.
+  function markOpen(node: *mut Fs::Node, page: u64): void {
+    if (!isDirty(node, page)) {
+      @panic("vfs: a page that is not dirty was opened for writing");
+    }
+
+    if (!isOpen(node, page)) {
+      *((*node).dirty + page) = *((*node).dirty + page) | OPEN_MARK;
+      (*node).openPages += 1;
+    }
+  }
+
+  /// Clears every open mark of `node`: its last writable shared mapping
+  /// went, so nothing can store without a fault. The pages stay dirty, and
+  /// the next write-back cleans them.
+  function closeOpenPages(node: *mut Fs::Node): void {
+    if ((*node).openPages == 0) {
+      return;
+    }
+
+    let mut page: u64 = 0;
+
+    while (page < (*node).cachePages) {
+      if (isOpen(node, page)) {
+        *((*node).dirty + page) = DIRTY_MARK;
+      }
+
+      page += 1;
+    }
+
+    (*node).openPages = 0;
   }
 
   /// Drops the cache's reference to every frame of `node` and frees the
@@ -1808,6 +2016,7 @@ namespace Fs::Vfs {
     (*node).cacheCapacity = 0;
     (*node).dirty = null;
     (*node).dirtyPages = 0;
+    (*node).openPages = 0;
   }
 
   /// `VfsState::lock`.
@@ -2549,6 +2758,7 @@ namespace Fs::Vfs {
     (*node).cacheCapacity = 0;
     (*node).dirty = null;
     (*node).dirtyPages = 0;
+    (*node).openPages = 0;
     (*node).mappings = 0;
     (*node).images = 0;
     (*node).sharedWriters = 0;

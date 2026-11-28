@@ -12,6 +12,12 @@
 //! | `fdatasync(fd)` | the same as `fsync`: the metadata that locates the data is needed anyway | as `fsync` |
 //! | `ftruncate(fd, length)` | cuts or extends the file open for writing to `length` bytes | `-EINVAL`, `-EBADF`, `-EFBIG`, `-ENOSPC`, `-EROFS`, `-EIO`, `-EBUSY` |
 //!
+//! The stores of a writable `MAP_SHARED` mapping of a file reach the disk with
+//! these calls too (there is no `msync`): `sync` writes every page stored to,
+//! `fsync` and `fdatasync` those of their file, also after `munmap` and after
+//! the process ended; a mapping that still exists keeps its pages dirty, so
+//! every call writes them again (`Fs::Vfs`, Mapped stores).
+//!
 //! None of the sync calls marks the superblock clean: that is the sync of
 //! `reboot` (`Syscall::Core::syncForPower`). A file that lives in memory has
 //! nothing to write, so `fsync` of it is 0, and so is `sync` without a disk or

@@ -53,7 +53,8 @@
 //! | private file      | backed       | read, fetch   | the cache frame, read-only (shared with every mapping) |
 //! | private file      | backed       | write         | a copy of the cache page in a frame of the reservation, writable |
 //! | private file      | not backed   | any           | a frame of the reservation: the file bytes, zeros after |
-//! | shared file       | any          | any           | the cache frame, writable when the region is   |
+//! | shared file       | any          | any           | the cache frame, writable when the region is; for a disk file mapped writable, read-only until the first store (see Writable shared mappings of disk files) |
+//! | disk file         | wholly past the end of the file | any | a bus error (SIGBUS); an image region's bss is not a file page |
 //!
 //! A write to a present read-only page of a writable private region (copy
 //! on write) copies the cache page, takes the cache frame out of the page
@@ -64,6 +65,39 @@
 //! not, as on Linux. A shared region writes the cache frame itself, which
 //! `read` sees; past the end of the file it reaches cache pages that `read`
 //! never shows, zeroed at the fill and again when `truncate` cuts the file.
+//!
+//! ## Writable shared mappings of disk files
+//!
+//! A store into the cache frame of a disk file would reach the disk only if
+//! the kernel knew the page was written, so the pages of a writable shared
+//! region of a disk file are mapped without `WRITABLE` and the first store to
+//! each faults (`resolveSharedDisk`). The fault, under the VFS and address
+//! space locks, calls `Fs::Vfs::openForStore` (the page must lie within the
+//! file, its block is allocated if it is a hole, it is marked dirty and open;
+//! see Mapped stores in `Fs::Vfs`), sets the writable bit
+//! (`Mm::AddressSpace::makeWritable`) and drops the stale entries of the
+//! other processors that run the space (`Sched::Shootdown::flush`). A first
+//! access that is a store maps the page and does all of it at once. A kernel
+//! copy into the mapping (`read` into a mapped buffer) resolves the page for
+//! writing first, so it takes the same path; a read never changes a mark.
+//! Another thread that faults on the same page finds it writable and goes on.
+//! `Fs::Vfs::addSharedWriter` counts the region, and the last region that
+//! goes (`unmap`, `teardown`) closes the open marks of the node.
+//!
+//! A fault wholly past the end of a disk file, shared or private, read or
+//! write, is a bus error (`BUS_ERROR`, SIGBUS as on Linux): a mapping never
+//! grows the file, and the bytes of the last page past the end are zeros that
+//! never reach the disk. A store to a hole of a full disk is a bus error too,
+//! and leaves the file, the cache and the disk as they were. An in-memory file
+//! is not changed by any of this: its shared pages are writable at the first
+//! touch, and the pages past its end are zero pages. The pages of the bss of a
+//! program image are anonymous parts of an image region, and not file pages.
+//!
+//! A `truncate` of the file under a mapping zeroes the pages past the new end
+//! and drops their marks, but does not take them out of the page tables of the
+//! processes that map them: a page that was present stays present, reads
+//! zeros, and a store to it is not written (Linux would give a bus error at
+//! the next touch). A page that was not present is a bus error.
 //!
 //! ## Program images
 //!
@@ -175,7 +209,8 @@
 //! The threads of a process may run on several processors at once, each
 //! with translations of the space in its TLB. A page `unmap` removes or copy
 //! on write replaces is taken out in three steps, all under the address
-//! space lock:
+//! space lock (the first store to a page of a writable shared mapping of a
+//! disk file only adds the writable bit, and sends the same flush after it):
 //!
 //! ```text
 //!   detach   Mm::AddressSpace::detachPage   not present, local invlpg,
@@ -355,6 +390,12 @@ namespace Proc::Memory {
   /// is killed with SIGBUS (the page fault handler), a copy fails like
   /// `REFUSED`.
   const IO_FAILED: u64 = 6;
+
+  /// `resolveHeld`, `resolveStatus`: the access is allowed but the page
+  /// cannot exist: it lies wholly past the end of a disk file, or a store
+  /// to a hole found no free block. A process that faults on it is killed
+  /// with SIGBUS, as on Linux; a copy fails like `REFUSED`.
+  const BUS_ERROR: u64 = 7;
 
   /// Sets up the address space mutex of every slot. Called once the
   /// scheduler runs; until then nothing is locked.
@@ -990,14 +1031,27 @@ namespace Proc::Memory {
 
   /// `resolveLocked` for a page of a file region whose protection allows
   /// `access`. `present` is true for a write to a present read-only page:
-  /// a private region copies it, a shared one refuses. Returns `IO_FAILED`
-  /// when the disk could not give the page of a disk file, `REFUSED` when
-  /// the cache has no frame or heap for it.
+  /// a private region copies it, a shared one refuses (a shared region of a
+  /// disk file mapped writable makes the page writable instead,
+  /// `resolveSharedDisk`). Returns `IO_FAILED` when the disk could not give
+  /// the page of a disk file, `BUS_ERROR` for a page wholly past the end of
+  /// a disk file, `REFUSED` when the cache has no frame or heap for it.
   function resolveFile(region: *mut Proc::Region, root: u64, page: u64, access: u64, present: boolean): u64 {
     let within: u64 = page - (*region).start;
     let flags: u64 = pageFlags((*region).protection);
 
+    // A disk file never grows through a mapping: a page wholly past its
+    // end, shared or private, is a bus error. The bss of a program image
+    // is not a file page and lies past the file's bytes by design.
+    if ((*(*region).node).backing == Fs::Vfs::EXT2 && (*region).image == 0 && (*region).offset + within >= (*(*region).node).size) {
+      return BUS_ERROR;
+    }
+
     if ((*region).shared != 0) {
+      if ((*(*region).node).backing == Fs::Vfs::EXT2 && (flags & Mm::Vmm::WRITABLE) != 0) {
+        return resolveSharedDisk(region, root, page, access, present);
+      }
+
       if (present) {
         return REFUSED;
       }
@@ -1052,6 +1106,56 @@ namespace Proc::Memory {
     Mm::AddressSpace::mapPrepared(root, page, frame, flags);
 
     return OK;
+  }
+
+  /// `resolveFile` for a page of a writable shared region of a disk file,
+  /// which no store may reach before the kernel knows: the page is mapped
+  /// without `WRITABLE`, and the first store faults here. Then the page's
+  /// block is allocated, its dirty and open marks are set
+  /// (`Fs::Vfs::openForStore`), and only then it becomes writable, with
+  /// the stale entries of every processor that runs the space dropped
+  /// (`Sched::Shootdown::flush`). A read never changes a mark. A store that
+  /// finds the disk full is `BUS_ERROR`; the file, its counts and the page
+  /// stay as they were. Two threads that fault on the same page both end
+  /// here in turn: the second finds it writable (`resolveLocked`).
+  function resolveSharedDisk(region: *mut Proc::Region, root: u64, page: u64, access: u64, present: boolean): u64 {
+    let readOnlyFlags: u64 = pageFlags((*region).protection) & ~Mm::Vmm::WRITABLE;
+    let writing: boolean = (access & WRITE) != 0;
+
+    if (!present) {
+      let mapped: u64 = mapCacheFrame(region, root, page, readOnlyFlags);
+
+      if (mapped != OK || !writing) {
+        return mapped;
+      }
+    } else if (!writing) {
+      return OK;
+    }
+
+    let taken: boolean = Fs::Vfs::lockUnlessHeld();
+    let status: u64 = Fs::Vfs::openForStore((*region).node, ((*region).offset + page - (*region).start) / PAGE_SIZE);
+
+    Fs::Vfs::unlockIfTaken(taken);
+
+    if (status != Fs::Vfs::OK) {
+      return storeStatus(status);
+    }
+
+    Mm::AddressSpace::makeWritable(root, page);
+    Sched::Shootdown::flush(root);
+
+    return OK;
+  }
+
+  /// The status of a failed `Fs::Vfs::openForStore`: `IO_FAILED` for a disk
+  /// that failed, `REFUSED` when the heap has no room for the marks, and
+  /// `BUS_ERROR` for a full disk or a page past the end.
+  function storeStatus(status: u64): u64 {
+    if (status == Fs::Vfs::IO) {
+      return IO_FAILED;
+    }
+
+    return status == Fs::Vfs::NO_MEMORY ? REFUSED : BUS_ERROR;
   }
 
   /// Maps the cache frame of `page` of a file region with `flags`, taking a

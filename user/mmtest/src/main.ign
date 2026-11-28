@@ -33,6 +33,25 @@
 //! `hold` sleeps for 100 seconds, for a kernel test that needs a process that
 //! stays alive and kills it (`Tests::DiskProgram`).
 //!
+//! `shared MODE ...` checks writable `MAP_SHARED` mappings of files on the data
+//! disk (storage S6); `Tests::DiskMapping` runs each mode and checks what it
+//! leaves, and exits 0 unless the table says otherwise. The files are in
+//! `/disk/dir/mapped`; the numbers are the check that failed.
+//!
+//! | Mode | Does |
+//! |------|------|
+//! | `store PATH [sync\|fsync\|munmap\|none]` | makes a file of 1099 pages and 100 bytes with holes but for four pages `write` fills, maps it shared and writable and stores through the mapping: whole pages in the direct (0, 11), single indirect (1035) and double indirect (1036) ranges and the last, partial page, 8 bytes over pages of written data, a `read` into a hole of the mapping (12) and a `write` the mapping sees at once; then does what the second word says (a sync, an fsync, an unmap or nothing), stores byte 17 of those pages again if the mapping is still there, and exits without unmapping or syncing (checks 110-116) |
+//! | `verify PATH [munmap\|none]` | the file has the size and bytes `store` left, in a fresh read-only mapping (the kernel emptied the page cache first, so they come from the disk), with zeros past the end of the last page, and through `read` (120-126) |
+//! | `persist PATH` | the two-boot check: without PATH it does `store ... none` and prints that the stores are made, not synced; with it, it does `verify ... none` and removes it (110-129) |
+//! | `refuse LINKED` | every refusal of a writable `MAP_SHARED` mapping, in the order of `Syscall::Core::mapFrom`: `-EACCES` for a read-only descriptor, `-EBADF`, `-ENODEV` for a directory, `-EFBIG` for a range that reaches past 64 MiB (an offset of 64 MiB, a length of 64 MiB and a byte, an offset that overflows) while a range up to 64 MiB maps, `-EROFS` for LINKED, a file with two links, while a read-only shared and a private mapping of it map; the range past 64 MiB maps in an in-memory file (130-136) |
+//! | `past-end KIND PATH` | PATH holds a page and 100 bytes; KIND is `shared-read`, `shared-write`, `private-read` or `private-write`: maps three pages, touches the first two and then the third, which lies wholly past the end: the kernel ends the process with SIGBUS (status 135); an in-memory file gives zeros and exit 1. `shared-copy` has `read` fill the third page: `-EFAULT`, exit 0 (140-145) |
+//! | `past-truncate PATH` | PATH holds four pages; the file is mapped shared and writable, pages 0 and 3 are stored to, another descriptor cuts the file to a page and 10 bytes: the store to page 0 stays, page 1 keeps its 10 bytes and reads zeros after, page 3, present before the cut, reads zeros, and a store to page 2 ends the process with SIGBUS (135) (150-155) |
+//! | `full PATH`, `full-after PATH` | on a disk with no free block: a store to a page that has its block works, reading a hole maps zeros, and a store to a hole ends the process with SIGBUS (135); `full-after` (space freed) stores to the hole and exits 0 (160-164) |
+//! | `peer ROLE PATH` | two processes (ROLE 0 and 1) map one file of two pages: each stores to its page and sees the other's store at once, `read` sees both, and each `write`s a byte the other sees in its mapping (170-175) |
+//! | `hold-map PATH` | maps two pages, stores to both, and sleeps for the kernel to kill it (180-181) |
+//! | `threads PATH` | a second thread reads a page of a shared mapping on another processor while the first stores to it: the store's shootdown. Exits 0 when they ran on two processors, 77 when they did not, 3 when the second never ran (190-193) |
+//! | `churn ROLE`, `churn-verify` | the concurrent mode: `w0`, `w1`, `w2` (each with a second thread) store to their own bytes of two files through mappings, `copy` `write`s its own bytes and writes from pages file B is cut under (`-EFAULT` or the bytes), `sync` syncs and fsyncs, `trunc` cuts file B to its stable pages and 10 bytes and grows it back; `churn-verify` checks every byte (200-214) |
+//!
 //! `rules busy|free FILE` checks what may be done to the file FILE of a
 //! program, which `Tests::DiskProgram` makes a copy of `/bin/mmtest` on
 //! `/disk` for. It runs as that copy, so the file is the running program's
@@ -48,7 +67,7 @@
 //! | 22     | `open` with `O_WRONLY \| O_TRUNC` is `-EBUSY`                         |
 //! | 23     | `ftruncate` to 0, to the size and past it is `-EBUSY`                |
 //! | 24     | `unlink` is `-EBUSY`, before the program opens or maps the file itself (so no descriptor or mapping of its own is the reason) and again after it closed and unmapped it |
-//! | 25     | a writable `MAP_SHARED` mapping is refused (a negative result: the errno depends on the file system, `-ENODEV` for a disk file) |
+//! | 25     | a writable `MAP_SHARED` mapping is refused with `-EBUSY` (Linux says `ETXTBSY`), for a disk file as for one in memory |
 //! | 26     | after all of that the size and the bytes are the same (a digest of the whole file), and a `PROT_READ` private mapping still shows the ELF header |
 //!
 //! | Status | `rules free`: the same file once nothing runs it                     |
@@ -88,6 +107,7 @@ import Alloc from "std::alloc";
 import Args from "std::args";
 import Io from "std::io";
 import Sys from "std::sys";
+import Thread from "std::thread";
 import _ from "std::panic";
 
 /// 4 KiB.
@@ -767,7 +787,7 @@ function rulesBusy(path: *u8): u64 {
     return 23;
   }
 
-  if (Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0) >= 0) {
+  if (Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0) != 0 - Sys::EBUSY) {
     return 25;
   }
 
@@ -908,6 +928,977 @@ function diskTouch(path: *u8, writable: boolean, copy: boolean): u64 {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Writable shared mappings of files on the data disk (storage S6).
+// ---------------------------------------------------------------------------
+
+/// The full pages of the file `createShared` makes; one more page holds
+/// `SHARED_TAIL` bytes, so the file ends inside a page.
+const SHARED_PAGES: u64 = 1099;
+
+/// The bytes in the last page of that file.
+const SHARED_TAIL: u64 = 100;
+
+/// The bytes of that file.
+const SHARED_SIZE: u64 = SHARED_PAGES * PAGE + SHARED_TAIL;
+
+/// The bytes of its mapping: every page that holds file bytes.
+const SHARED_MAP: u64 = (SHARED_PAGES + 1) * PAGE;
+
+/// What `kindOf` says of a page.
+const KIND_HOLE: u64 = 0;
+const KIND_FULL: u64 = 1;
+const KIND_COPY: u64 = 2;
+const KIND_PARTIAL: u64 = 3;
+const KIND_WRITTEN: u64 = 4;
+
+/// What happens between the two waves of stores of `sharedStore`.
+const HOW_SYNC: u64 = 0;
+const HOW_FSYNC: u64 = 1;
+const HOW_UNMAP: u64 = 2;
+const HOW_NONE: u64 = 3;
+
+/// The files and rounds of the concurrent mode.
+const CHURN_PAGES: u64 = 16;
+const CHURN_STABLE: u64 = 8;
+const CHURN_ROUNDS: u64 = 120;
+const CHURN_SLOTS: u64 = 7;
+
+/// What the threads of a mode share.
+record Shared {
+  /// One page of bytes, for `read` and `write`.
+  static mut bytes: u8[4096];
+
+  /// The mappings of the concurrent mode.
+  static mut mapA: u64;
+  static mut mapB: u64;
+
+  /// 1 once the second thread of `sharedThreads` runs, and the processor
+  /// it runs on; 1 when it must stop (never set: the process ends first).
+  static mut ready: u64;
+  static mut cpu: u64;
+  static mut stop: u64;
+}
+
+/// What the page `page` of the file of `createShared` is made of: the page
+/// at 0, 11, 1035, 1036 and the last one are stored whole through the
+/// mapping (holes of the file, whose blocks the fault allocates, in the
+/// direct, single and double indirect ranges), 12 is filled by `read` into
+/// the mapping and then stored, 2 and 700 hold bytes `write` made and get
+/// 8 bytes stored over them, 5 and 1034 hold such bytes, 5 gets 8 bytes
+/// changed by `write` and 1034 stays as it was; every other page is a hole.
+function kindOf(page: u64): u64 {
+  if (page == 0 || page == 11 || page == 1035 || page == 1036 || page == SHARED_PAGES) {
+    return KIND_FULL;
+  }
+
+  if (page == 12) {
+    return KIND_COPY;
+  }
+
+  if (page == 2 || page == 700) {
+    return KIND_PARTIAL;
+  }
+
+  if (page == 5 || page == 1034) {
+    return KIND_WRITTEN;
+  }
+
+  return KIND_HOLE;
+}
+
+/// The pages `createShared` fills with `write`.
+function writtenPage(at: u64): u64 {
+  return at == 0 ? 2 : at == 1 ? 700 : at == 2 ? 5 : 1034;
+}
+
+/// The byte `index` of a page that `write` filled.
+function writtenByte(page: u64, index: u64): u8 {
+  return ((page * 13 + index + 5) & 255) as u8;
+}
+
+/// The byte `index` of a page stored whole through the mapping.
+function patternByte(page: u64, index: u64): u8 {
+  return ((page * 31 + index * 7 + 1) & 255) as u8;
+}
+
+/// The byte `index` of the page `page` once `sharedStore` is done: the
+/// second wave stored byte 17 of the pages it reaches unless the mapping
+/// was gone (`second` false).
+function expectedByte(page: u64, index: u64, second: boolean): u8 {
+  let kind: u64 = kindOf(page);
+  let mut value: u8 = 0;
+
+  if (kind == KIND_FULL) {
+    value = patternByte(page, index);
+  } else if (kind == KIND_COPY) {
+    value = index < MOTD_LENGTH ? *(MOTD as *u8 + index) : patternByte(page, index);
+  } else if (kind == KIND_PARTIAL) {
+    value = index >= 100 && index < 108 ? (0xE0 + (page & 15)) as u8 : writtenByte(page, index);
+  } else if (kind == KIND_WRITTEN) {
+    value = page == 5 && index >= 200 && index < 208 ? 0xAB : writtenByte(page, index);
+  }
+
+  if (second && index == 17 && (kind == KIND_FULL || kind == KIND_COPY || kind == KIND_PARTIAL)) {
+    value = ((0x5A ^ page) & 255) as u8;
+  }
+
+  return value;
+}
+
+/// Creates (or empties) the file at `path` as `SHARED_SIZE` bytes: holes
+/// but for the pages `write` fills. Returns its descriptor, open for reading
+/// and writing.
+function createShared(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR | Sys::O_CREAT | Sys::O_TRUNC, 0x1A4);
+
+  require(fd >= 0, 110);
+  expect(Sys::truncate(fd as u64, SHARED_SIZE), 0, 110);
+
+  let mut at: u64 = 0;
+
+  while (at < 4) {
+    let page: u64 = writtenPage(at);
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      *(&mut Shared::bytes as *mut u8 + index) = writtenByte(page, index);
+      index += 1;
+    }
+
+    expect(Sys::seek(fd as u64, (page * PAGE) as i64, Sys::SEEK_SET), (page * PAGE) as i64, 110);
+    expect(Sys::write(fd as u64, &Shared::bytes as *u8, PAGE), PAGE as i64, 110);
+    at += 1;
+  }
+
+  return fd as u64;
+}
+
+/// Stores the pattern of `kind` FULL in the whole page `page` of the
+/// mapping at `map`.
+function storeWhole(map: u64, page: u64, start: u64): void {
+  let mut index: u64 = start;
+
+  while (index < PAGE) {
+    poke(map + page * PAGE + index, patternByte(page, index));
+    index += 1;
+  }
+}
+
+/// The second wave: byte 17 of every page the first one stored to.
+function storeSecond(map: u64): void {
+  let mut page: u64 = 0;
+
+  while (page <= SHARED_PAGES) {
+    let kind: u64 = kindOf(page);
+
+    if (kind == KIND_FULL || kind == KIND_COPY || kind == KIND_PARTIAL) {
+      poke(map + page * PAGE + 17, ((0x5A ^ page) & 255) as u8);
+    }
+
+    page += 1;
+  }
+}
+
+/// `store PATH HOW`: makes the file, maps it shared and writable, stores the
+/// first wave (the stores of `kindOf`, a `read` into the mapping and a
+/// `write` the mapping sees at once), does `how` (a sync, an fsync, a
+/// munmap or nothing), stores the second wave if the mapping is still there
+/// and exits without unmapping and without syncing again. Checks 110-119.
+function sharedStore(path: *u8, how: u64): u64 {
+  let fd: u64 = createShared(path);
+  let mapped: i64 = Sys::mmap(SHARED_MAP, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd, 0);
+
+  require(mapped > 0, 111);
+
+  let map: u64 = mapped as u64;
+  let motd: i64 = Sys::open("/etc/motd" as *u8, Sys::O_RDONLY, 0);
+
+  require(motd >= 0, 111);
+
+  storeWhole(map, 0, 0);
+
+  // The same frame: `read` sees the stores at once.
+  expect(Sys::seek(fd, 0, Sys::SEEK_SET), 0, 112);
+  expect(Sys::read(fd, &mut Shared::bytes as *mut u8, 64), 64, 112);
+
+  let mut index: u64 = 0;
+
+  while (index < 64) {
+    require(*(&Shared::bytes as *u8 + index) == patternByte(0, index), 112);
+    index += 1;
+  }
+
+  storeWhole(map, 11, 0);
+  storeWhole(map, 1035, 0);
+  storeWhole(map, 1036, 0);
+  storeWhole(map, SHARED_PAGES, 0);
+
+  // A copy of the kernel into a page that was never touched, a hole.
+  expect(Sys::read(motd as u64, @pointerFromInteger<*mut u8>(map + 12 * PAGE), MOTD_LENGTH), MOTD_LENGTH as i64, 114);
+  storeWhole(map, 12, MOTD_LENGTH);
+
+  let mut stored: u64 = 0;
+
+  while (stored < 8) {
+    poke(map + 2 * PAGE + 100 + stored, (0xE0 + 2) as u8);
+    poke(map + 700 * PAGE + 100 + stored, (0xE0 + 12) as u8);
+    stored += 1;
+  }
+
+  // And `write` is seen through the mapping at once.
+  *(&mut Shared::bytes as *mut u8) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 1) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 2) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 3) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 4) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 5) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 6) = 0xAB;
+  *(&mut Shared::bytes as *mut u8 + 7) = 0xAB;
+
+  expect(Sys::seek(fd, (5 * PAGE + 200) as i64, Sys::SEEK_SET), (5 * PAGE + 200) as i64, 113);
+  expect(Sys::write(fd, &Shared::bytes as *u8, 8), 8, 113);
+  require(peek(map + 5 * PAGE + 200) == 0xAB && peek(map + 5 * PAGE + 207) == 0xAB, 113);
+
+  let mut second: boolean = true;
+
+  if (how == HOW_SYNC) {
+    expect(Sys::sync(), 0, 115);
+  } else if (how == HOW_FSYNC) {
+    expect(Sys::fsync(fd), 0, 115);
+  } else if (how == HOW_UNMAP) {
+    expect(Sys::munmap(map, SHARED_MAP), 0, 116);
+    second = false;
+  }
+
+  if (second) {
+    storeSecond(map);
+  }
+
+  return 0;
+}
+
+/// `verify PATH HOW`: the file is what `sharedStore` with `how` left: its
+/// size, the bytes of a fresh mapping (first, the kernel emptied the page
+/// cache before) and of `read`, and zeros in the mapping past the end.
+/// Checks 120-129.
+function sharedVerify(path: *u8, how: u64): u64 {
+  let second: boolean = how != HOW_UNMAP;
+  let fd: i64 = Sys::open(path, Sys::O_RDONLY, 0);
+
+  require(fd >= 0, 120);
+  expect(Sys::seek(fd as u64, 0, Sys::SEEK_END), SHARED_SIZE as i64, 120);
+
+  let mapped: i64 = Sys::mmap(SHARED_MAP, Sys::PROT_READ, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 121);
+
+  let map: u64 = mapped as u64;
+  let mut page: u64 = 0;
+
+  while (page <= SHARED_PAGES) {
+    let have: u64 = page < SHARED_PAGES ? PAGE : SHARED_TAIL;
+    let mut index: u64 = 0;
+
+    while (index < PAGE) {
+      let wanted: u8 = index < have ? expectedByte(page, index, second) : 0;
+
+      if (peek(map + page * PAGE + index) != wanted) {
+        Io::print("mmtest: the mapping of the page ");
+        Io::printNumber(page as i64);
+        Io::print(" differs at byte ");
+        Io::printNumber(index as i64);
+        Io::print("\n");
+        Sys::exit(index < have ? 122 : 123);
+      }
+
+      index += 1;
+    }
+
+    page += 1;
+  }
+
+  expect(Sys::seek(fd as u64, 0, Sys::SEEK_SET), 0, 124);
+  page = 0;
+
+  while (page <= SHARED_PAGES) {
+    let have: u64 = page < SHARED_PAGES ? PAGE : SHARED_TAIL;
+
+    expect(Sys::read(fd as u64, &mut Shared::bytes as *mut u8, PAGE), have as i64, 124);
+
+    let mut index: u64 = 0;
+
+    while (index < have) {
+      if (*(&Shared::bytes as *u8 + index) != expectedByte(page, index, second)) {
+        Io::print("mmtest: read of the page ");
+        Io::printNumber(page as i64);
+        Io::print(" differs\n");
+        return 125;
+      }
+
+      index += 1;
+    }
+
+    page += 1;
+  }
+
+  expect(Sys::read(fd as u64, &mut Shared::bytes as *mut u8, PAGE), 0, 126);
+  expect(Sys::munmap(map, SHARED_MAP), 0, 126);
+  expect(Sys::close(fd as u64), 0, 126);
+
+  return 0;
+}
+
+/// `persist PATH`: the role comes from the disk. Without the file it makes
+/// it, stores through a mapping and exits without a sync or an unmap; with
+/// it, checks the bytes and removes it. Checks 110-129.
+function sharedPersist(path: *u8): u64 {
+  let probe: i64 = Sys::open(path, Sys::O_RDONLY, 0);
+
+  if (probe < 0) {
+    let status: u64 = sharedStore(path, HOW_NONE);
+
+    if (status == 0) {
+      Io::print("mmtest: the stores through the mapping are made, not synced\n");
+    }
+
+    return status;
+  }
+
+  Sys::close(probe as u64);
+
+  let status: u64 = sharedVerify(path, HOW_NONE);
+
+  if (status != 0) {
+    return status;
+  }
+
+  expect(Sys::unlink(path), 0, 127);
+  Io::print("mmtest: the stores through the mapping of the previous boot were on the disk\n");
+
+  return 0;
+}
+
+/// `refuse LINKED`: the refusals of a writable `MAP_SHARED` mapping, in the
+/// order of `Syscall::Core::mapFrom`. `LINKED` names a disk file with two
+/// links, made by the kernel. Checks 130-139.
+function sharedRefuse(linked: *u8): u64 {
+  let rw: i64 = Sys::open("/disk/dir/mapped/refuse" as *u8, Sys::O_RDWR | Sys::O_CREAT | Sys::O_TRUNC, 0x1A4);
+
+  require(rw >= 0, 130);
+  expect(Sys::truncate(rw as u64, PAGE), 0, 130);
+
+  let ro: i64 = Sys::open("/disk/dir/mapped/refuse" as *u8, Sys::O_RDONLY, 0);
+  let directory: i64 = Sys::open("/disk" as *u8, Sys::O_RDONLY, 0);
+  let both: u64 = Sys::PROT_READ | Sys::PROT_WRITE;
+  let cap: u64 = 67108864;
+
+  // The descriptor first (Linux checks the access mode before anything
+  // else), then what the file is.
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, ro as u64, 0), 0 - Sys::EACCES, 130);
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, 99, 0), 0 - Sys::EBADF, 130);
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, directory as u64, 0), 0 - Sys::ENODEV, 130);
+
+  // The range reaches past 64 MiB, the most a write makes: EFBIG, whatever
+  // the file holds. Up to the cap it maps.
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, cap), 0 - Sys::EFBIG, 131);
+  expect(Sys::mmap(cap + 1, both, Sys::MAP_SHARED, rw as u64, 0), 0 - Sys::EFBIG, 131);
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, 0xFFFFFFFFFFFFF000), 0 - Sys::EFBIG, 131);
+
+  let edge: i64 = Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, cap - PAGE);
+  let whole: i64 = Sys::mmap(cap, both, Sys::MAP_SHARED, rw as u64, 0);
+
+  require(edge > 0 && whole > 0, 132);
+  expect(Sys::munmap(edge as u64, PAGE), 0, 132);
+  expect(Sys::munmap(whole as u64, cap), 0, 132);
+
+  // A private mapping and a read-only shared one are not limited.
+  let big: i64 = Sys::mmap(PAGE, both, Sys::MAP_PRIVATE, rw as u64, cap);
+  let view: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_SHARED, ro as u64, cap);
+
+  require(big > 0 && view > 0, 133);
+  expect(Sys::munmap(big as u64, PAGE), 0, 133);
+  expect(Sys::munmap(view as u64, PAGE), 0, 133);
+
+  // A file with two links: EROFS for a writable shared mapping (as for
+  // `write`), the access check of the descriptor first, and the other
+  // mappings work.
+  let twice: i64 = Sys::open(linked, Sys::O_RDWR, 0);
+  let twiceRead: i64 = Sys::open(linked, Sys::O_RDONLY, 0);
+
+  require(twice >= 0 && twiceRead >= 0, 134);
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, twice as u64, 0), 0 - Sys::EROFS, 134);
+  expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, twiceRead as u64, 0), 0 - Sys::EACCES, 134);
+
+  let shared: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_SHARED, twice as u64, 0);
+  let own: i64 = Sys::mmap(PAGE, both, Sys::MAP_PRIVATE, twice as u64, 0);
+
+  require(shared > 0 && own > 0, 135);
+  expect(Sys::munmap(shared as u64, PAGE), 0, 135);
+  expect(Sys::munmap(own as u64, PAGE), 0, 135);
+
+  // The same range in an in-memory file maps, as before.
+  let memory: i64 = Sys::open("/mmrefuse" as *u8, Sys::O_RDWR | Sys::O_CREAT | Sys::O_TRUNC, 0x1A4);
+
+  require(memory >= 0, 136);
+
+  let far: i64 = Sys::mmap(PAGE, both, Sys::MAP_SHARED, memory as u64, cap + PAGE);
+
+  require(far > 0, 136);
+  expect(Sys::munmap(far as u64, PAGE), 0, 136);
+  expect(Sys::close(memory as u64), 0, 136);
+  expect(Sys::unlink("/mmrefuse" as *u8), 0, 136);
+
+  return 0;
+}
+
+/// `past-end KIND PATH`: PATH holds a page of 0x41 and 100 bytes of 0x42. Maps three
+/// pages, `shared` or `private`, `read` or `write` access (KIND is the two
+/// words joined by `-`), touches the first two (the second reads zeros past
+/// the 100 bytes) and then the third, which lies wholly past the end: the
+/// kernel ends the process with SIGBUS (135). `shared-copy` has `read` fill
+/// the third page instead, which is `-EFAULT` and does not end the process
+/// (exit 0). Exits 1 when the touch worked.
+function sharedPastEnd(kind: *u8, path: *u8): u64 {
+  let writing: boolean = modeIs(kind, "shared-write") || modeIs(kind, "private-write");
+  let shared: boolean = modeIs(kind, "shared-read") || modeIs(kind, "shared-write") || modeIs(kind, "shared-copy");
+  let fd: i64 = Sys::open(path, writing || modeIs(kind, "shared-copy") ? Sys::O_RDWR : Sys::O_RDONLY, 0);
+
+  require(fd >= 0, 140);
+
+  let protection: u64 = writing || modeIs(kind, "shared-copy") ? Sys::PROT_READ | Sys::PROT_WRITE : Sys::PROT_READ;
+  let mapped: i64 = Sys::mmap(3 * PAGE, protection, shared ? Sys::MAP_SHARED : Sys::MAP_PRIVATE, fd as u64, 0);
+
+  require(mapped > 0, 141);
+
+  let map: u64 = mapped as u64;
+
+  require(peek(map) == 0x41 && peek(map + PAGE - 1) == 0x41, 142);
+  require(peek(map + PAGE) == 0x42 && peek(map + PAGE + 99) == 0x42 && isZero(map + PAGE + 100, PAGE - 100), 143);
+
+  if (writing) {
+    poke(map + PAGE + 7, 0x37);
+    require(peek(map + PAGE + 7) == 0x37, 144);
+  }
+
+  if (modeIs(kind, "shared-copy")) {
+    let motd: i64 = Sys::open("/etc/motd" as *u8, Sys::O_RDONLY, 0);
+
+    expect(Sys::read(motd as u64, @pointerFromInteger<*mut u8>(map + 2 * PAGE), 16), 0 - Sys::EFAULT, 145);
+
+    return 0;
+  }
+
+  if (writing) {
+    poke(map + 2 * PAGE, 0x55);
+  } else {
+    peek(map + 2 * PAGE);
+  }
+
+  Io::print("mmtest: the kernel allowed a touch past the end of the file\n");
+
+  return 1;
+}
+
+/// `past-truncate PATH`: PATH holds four pages of 0x41 to 0x44. The file is
+/// mapped shared and writable; pages 0 and 3 are stored to; another
+/// descriptor cuts the file to a page and 10 bytes. The stored byte of page
+/// 0 stays, page 1 reads its 10 bytes then zeros, page 3, which was present,
+/// still reads zeros, and a store to page 2, which was not, ends the process
+/// with SIGBUS (135). Checks 150-159.
+function sharedPastTruncate(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+  let cutter: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0 && cutter >= 0, 150);
+
+  let mapped: i64 = Sys::mmap(4 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 151);
+
+  let map: u64 = mapped as u64;
+
+  poke(map + 5, 0x11);
+  poke(map + 3 * PAGE, 0x77);
+  poke(map + 3 * PAGE + 4095, 0x78);
+  expect(Sys::truncate(cutter as u64, PAGE + 10), 0, 152);
+
+  require(peek(map + 5) == 0x11 && peek(map + 4) == 0x41, 153);
+  require(peek(map + PAGE + 9) == 0x42 && peek(map + PAGE + 10) == 0 && peek(map + 2 * PAGE - 1) == 0, 154);
+  require(peek(map + 3 * PAGE) == 0 && peek(map + 3 * PAGE + 4095) == 0, 155);
+
+  poke(map + 2 * PAGE, 0x66);
+  Io::print("mmtest: the kernel allowed a store past the end of a cut file\n");
+
+  return 1;
+}
+
+/// `full PATH`: PATH is a file of 8 pages whose page 0 is written and the
+/// others holes, on a disk with no free block. A store to page 0 works (its
+/// block exists), reading the hole page 4 maps zeros and allocates nothing,
+/// and a store to the hole page 5 ends the process with SIGBUS (135).
+/// `full-after` (space freed again) stores to page 5 and exits 0.
+/// Checks 160-169.
+function sharedFull(path: *u8, after: boolean): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 160);
+
+  let mapped: i64 = Sys::mmap(8 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 161);
+
+  let map: u64 = mapped as u64;
+
+  poke(map + 3, 0x6C);
+  require(peek(map + 3) == 0x6C, 162);
+  require(peek(map + 4 * PAGE) == 0 && peek(map + 4 * PAGE + 4095) == 0, 163);
+
+  if (after) {
+    poke(map + 5 * PAGE + 9, 0x6D);
+    require(peek(map + 5 * PAGE + 9) == 0x6D, 164);
+
+    return 0;
+  }
+
+  poke(map + 5 * PAGE, 0x6D);
+  Io::print("mmtest: the kernel allowed a store to a hole of a full disk\n");
+
+  return 1;
+}
+
+/// `peer ROLE PATH`: two processes (ROLE 0 and 1) map the same two-page
+/// file shared and writable. Each stores to its own page and waits for the
+/// other's store to show in its mapping, which the same frame does at once,
+/// then `write`s a byte that the other sees in its mapping and reads the
+/// other's byte with `read`. Checks 170-179.
+function sharedPeer(role: u64, path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 170);
+
+  let mapped: i64 = Sys::mmap(2 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 171);
+
+  let map: u64 = mapped as u64;
+  let mine: u64 = role * PAGE;
+  let theirs: u64 = (1 - role) * PAGE;
+
+  poke(map + mine, (0xA1 + role) as u8);
+  require(waitFor(map + theirs, (0xA1 + (1 - role)) as u8), 172);
+
+  // `read` sees both stores.
+  expect(Sys::seek(fd as u64, theirs as i64, Sys::SEEK_SET), theirs as i64, 173);
+  expect(Sys::read(fd as u64, &mut Shared::bytes as *mut u8, 1), 1, 173);
+  require(*(&Shared::bytes as *u8) == (0xA1 + (1 - role)) as u8, 173);
+
+  // `write` is seen through the other's mapping.
+  *(&mut Shared::bytes as *mut u8) = (0xC0 + role) as u8;
+  expect(Sys::seek(fd as u64, (mine + 1) as i64, Sys::SEEK_SET), (mine + 1) as i64, 174);
+  expect(Sys::write(fd as u64, &Shared::bytes as *u8, 1), 1, 174);
+  require(waitFor(map + theirs + 1, (0xC0 + (1 - role)) as u8), 175);
+
+  return 0;
+}
+
+/// True once the byte at `address` reads `value`, within 5 seconds.
+function waitFor(address: u64, value: u8): boolean {
+  let mut tries: u64 = 0;
+
+  while (tries < 500) {
+    if (peek(address) == value) {
+      return true;
+    }
+
+    Sys::sleep(0, 10000000);
+    tries += 1;
+  }
+
+  return false;
+}
+
+/// `hold-map PATH`: maps the file of two pages shared and writable, stores
+/// to both, writes `go` in the first byte of the file's third page (through
+/// `write`), and sleeps for the kernel to kill it.
+function sharedHold(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 180);
+
+  let mapped: i64 = Sys::mmap(2 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 181);
+  poke(mapped as u64, 0x42);
+  poke(mapped as u64 + PAGE, 0x43);
+  Io::print("mmtest: the mapping holds two stored pages\n");
+
+  return hold();
+}
+
+/// The second thread of `sharedThreads`: says which processor it is on, then
+/// reads the page in a loop, in ring 3 only (a system call would wait for the
+/// address space lock the first thread's fault holds, and the processor
+/// would leave the space), until told to stop.
+function readerThread(map: u64): u64 {
+  let mut cpu: u32 = 0;
+
+  Sys::getCpu(&mut cpu as *mut u32, null);
+  @atomicStore<u64>(&mut Shared::cpu as *mut u64, cpu as u64, :release);
+  @atomicStore<u64>(&mut Shared::ready as *mut u64, 1, :release);
+
+  while (@atomicLoad<u64>(&mut Shared::stop as *mut u64, :acquire) == 0) {
+    peek(map);
+  }
+
+  return 0;
+}
+
+/// `threads PATH`: the first store to a page of a writable shared mapping
+/// makes the page writable and drops the stale entries of the processors that
+/// run the process (`Sched::Shootdown::flush`): a second thread keeps
+/// reading the page on another processor while the first thread stores to
+/// it. Exits 0 when the two ran on different processors at the time of the
+/// store (the kernel then requires a shootdown), 77 when they did not
+/// (one processor), 3 when the second thread never ran.
+function sharedThreads(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 190);
+
+  let mapped: i64 = Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 191);
+
+  let map: u64 = mapped as u64;
+
+  peek(map);
+
+  let handle: i64 = Thread::spawn(Thread::Asm::ignis_thread_function_address(readerThread), map);
+
+  require(handle > 0, 192);
+
+  let mut tries: u64 = 0;
+  let mut mine: u32 = 0;
+  let mut apart: boolean = false;
+
+  while (tries < 300 && !apart) {
+    Sys::getCpu(&mut mine as *mut u32, null);
+    apart = @atomicLoad<u64>(&mut Shared::ready as *mut u64, :acquire) == 1 && @atomicLoad<u64>(&mut Shared::cpu as *mut u64, :acquire) != mine as u64;
+
+    if (!apart) {
+      Sys::sleep(0, 10000000);
+    }
+
+    tries += 1;
+  }
+
+  let ready: boolean = @atomicLoad<u64>(&mut Shared::ready as *mut u64, :acquire) == 1;
+
+  // The process ends with the thread still reading: no `munmap` of its
+  // region, so the store's shootdown is the only one this process makes.
+  poke(map + 1, 0x99);
+  require(peek(map + 1) == 0x99, 193);
+
+  if (!ready) {
+    return 3;
+  }
+
+  return apart ? 0 : 77;
+}
+
+/// The value the thread of `slot` stores in byte `k` of page `page` of its
+/// 8 bytes in the round `round`.
+function churnValue(slot: u64, page: u64, round: u64, k: u64): u8 {
+  return ((round * 3 + slot * 17 + page + k) & 255) as u8;
+}
+
+/// Where the 8 bytes of `slot` are in a page.
+function churnOffset(slot: u64): u64 {
+  return 64 + slot * 8;
+}
+
+/// The stores of `slot`: every round, its 8 bytes in every page of file A
+/// and in the stable pages of file B.
+function churnStores(slot: u64): u64 {
+  let mut round: u64 = 0;
+
+  while (round < CHURN_ROUNDS) {
+    let mut page: u64 = 0;
+
+    while (page < CHURN_PAGES) {
+      let mut k: u64 = 0;
+
+      while (k < 8) {
+        poke(Shared::mapA + page * PAGE + churnOffset(slot) + k, churnValue(slot, page, round, k));
+
+        if (page < CHURN_STABLE) {
+          poke(Shared::mapB + page * PAGE + churnOffset(slot) + k, churnValue(slot, page, round, k));
+        }
+
+        k += 1;
+      }
+
+      page += 1;
+    }
+
+    round += 1;
+  }
+
+  return 0;
+}
+
+/// The thread function of the second thread of a writer: `slot` plus 1.
+function churnThread(slot: u64): u64 {
+  return churnStores(slot);
+}
+
+/// Opens the two files of the concurrent mode and maps them shared and
+/// writable into `Shared::mapA` and `mapB`; returns the two descriptors
+/// through `a` and `b`.
+function churnOpen(a: *mut u64, b: *mut u64): void {
+  let fdA: i64 = Sys::open("/disk/dir/mapped/churna" as *u8, Sys::O_RDWR, 0);
+  let fdB: i64 = Sys::open("/disk/dir/mapped/churnb" as *u8, Sys::O_RDWR, 0);
+
+  require(fdA >= 0 && fdB >= 0, 200);
+
+  let mapA: i64 = Sys::mmap(CHURN_PAGES * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fdA as u64, 0);
+  let mapB: i64 = Sys::mmap(CHURN_PAGES * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fdB as u64, 0);
+
+  require(mapA > 0 && mapB > 0, 201);
+  Shared::mapA = mapA as u64;
+  Shared::mapB = mapB as u64;
+  *a = fdA as u64;
+  *b = fdB as u64;
+}
+
+/// `churn ROLE`: one process of the concurrent mode, on the files
+/// `/disk/dir/mapped/churna` and `churnb` of `CHURN_PAGES` pages that the kernel
+/// made. `w0`, `w1` and `w2` store to their own bytes, each with a second
+/// thread doing the same for the next slot, through mappings; `copy` writes
+/// its own bytes with `write` and `write`s from the pages past the cut of
+/// file B (which the kernel refuses with `-EFAULT` while they are cut);
+/// `sync` syncs and fsyncs; `trunc` cuts file B to its stable pages and
+/// 10 bytes and grows it back, again and again, ending grown. Checks
+/// 200-209; exits 0 when its work ran.
+function sharedChurn(role: *u8): u64 {
+  let mut fdA: u64 = 0;
+  let mut fdB: u64 = 0;
+
+  churnOpen(&mut fdA as *mut u64, &mut fdB as *mut u64);
+
+  if (modeIs(role, "w0") || modeIs(role, "w1") || modeIs(role, "w2")) {
+    let slot: u64 = modeIs(role, "w0") ? 0 : modeIs(role, "w1") ? 2 : 4;
+    let handle: i64 = Thread::spawn(Thread::Asm::ignis_thread_function_address(churnThread), slot + 1);
+
+    require(handle > 0, 202);
+    churnStores(slot);
+    expect(Thread::join(handle as u64), 0, 203);
+
+    return 0;
+  }
+
+  if (modeIs(role, "copy")) {
+    let sink: i64 = Sys::open("/disk/dir/mapped/sink" as *u8, Sys::O_WRONLY | Sys::O_CREAT, 0x1A4);
+    let mut round: u64 = 0;
+
+    require(sink >= 0, 204);
+
+    while (round < CHURN_ROUNDS) {
+      let mut page: u64 = 0;
+
+      while (page < CHURN_PAGES) {
+        let mut k: u64 = 0;
+
+        while (k < 8) {
+          *(&mut Shared::bytes as *mut u8 + k) = churnValue(6, page, round, k);
+          k += 1;
+        }
+
+        expect(Sys::seek(fdA, (page * PAGE + churnOffset(6)) as i64, Sys::SEEK_SET), (page * PAGE + churnOffset(6)) as i64, 205);
+        expect(Sys::write(fdA, &Shared::bytes as *u8, 8), 8, 205);
+
+        if (page < CHURN_STABLE) {
+          expect(Sys::seek(fdB, (page * PAGE + churnOffset(6)) as i64, Sys::SEEK_SET), (page * PAGE + churnOffset(6)) as i64, 205);
+          expect(Sys::write(fdB, &Shared::bytes as *u8, 8), 8, 205);
+        }
+
+        page += 1;
+      }
+
+      // The kernel copies from the pages file B may be cut under: the bytes
+      // or `-EFAULT`, never a kill.
+      let result: i64 = Sys::write(sink as u64, @pointerFromInteger<*u8>(Shared::mapB + (CHURN_STABLE + round % CHURN_STABLE) * PAGE), 64);
+
+      require(result == 64 || result == 0 - Sys::EFAULT, 206);
+      round += 1;
+    }
+
+    return 0;
+  }
+
+  if (modeIs(role, "sync")) {
+    let mut round: u64 = 0;
+
+    while (round < 60) {
+      expect(Sys::sync(), 0, 207);
+      require(Sys::fsync(fdA) == 0 && Sys::fsync(fdB) == 0, 207);
+      Sys::yield();
+      round += 1;
+    }
+
+    return 0;
+  }
+
+  if (modeIs(role, "trunc")) {
+    let mut round: u64 = 0;
+
+    while (round < 60) {
+      expect(Sys::truncate(fdB, CHURN_STABLE * PAGE + 10), 0, 208);
+      Sys::yield();
+      expect(Sys::truncate(fdB, CHURN_PAGES * PAGE), 0, 208);
+      Sys::yield();
+      round += 1;
+    }
+
+    return 0;
+  }
+
+  Io::print("mmtest: unknown churn role\n");
+
+  return 2;
+}
+
+/// `churn-verify`: after the processes of `churn` ended, every owned byte of
+/// both files holds the last round's value, in a fresh mapping and through
+/// `read`, and file B is `CHURN_PAGES` pages with zeros past the stable
+/// pages. Checks 210-219.
+function sharedChurnVerify(): u64 {
+  let mut fdA: u64 = 0;
+  let mut fdB: u64 = 0;
+
+  churnOpen(&mut fdA as *mut u64, &mut fdB as *mut u64);
+  expect(Sys::seek(fdB, 0, Sys::SEEK_END), (CHURN_PAGES * PAGE) as i64, 210);
+
+  let mut page: u64 = 0;
+
+  while (page < CHURN_PAGES) {
+    let mut slot: u64 = 0;
+
+    while (slot < CHURN_SLOTS) {
+      let mut k: u64 = 0;
+
+      while (k < 8) {
+        let wanted: u8 = churnValue(slot, page, CHURN_ROUNDS - 1, k);
+
+        require(peek(Shared::mapA + page * PAGE + churnOffset(slot) + k) == wanted, 211);
+
+        if (page < CHURN_STABLE) {
+          require(peek(Shared::mapB + page * PAGE + churnOffset(slot) + k) == wanted, 212);
+        }
+
+        k += 1;
+      }
+
+      slot += 1;
+    }
+
+    if (page >= CHURN_STABLE) {
+      require(isZero(Shared::mapB + page * PAGE, PAGE), 213);
+    }
+
+    page += 1;
+  }
+
+  // The same bytes through `read`.
+  page = 0;
+
+  while (page < CHURN_PAGES) {
+    expect(Sys::seek(fdA, (page * PAGE) as i64, Sys::SEEK_SET), (page * PAGE) as i64, 214);
+    expect(Sys::read(fdA, &mut Shared::bytes as *mut u8, PAGE), PAGE as i64, 214);
+
+    let mut slot: u64 = 0;
+
+    while (slot < CHURN_SLOTS) {
+      require(*(&Shared::bytes as *u8 + churnOffset(slot) + 7) == churnValue(slot, page, CHURN_ROUNDS - 1, 7), 214);
+      slot += 1;
+    }
+
+    page += 1;
+  }
+
+  return 0;
+}
+
+/// The `shared` modes: see the module header.
+function sharedMode(count: u64, values: *u64): u64 {
+  let mode: *u8 = Args::get(values, 2);
+
+  if (count == 4 && modeIs(mode, "store")) {
+    return sharedStore(Args::get(values, 3), 3);
+  }
+
+  if (count == 5 && modeIs(mode, "store")) {
+    let how: *u8 = Args::get(values, 4);
+
+    return sharedStore(Args::get(values, 3), modeIs(how, "sync") ? HOW_SYNC : modeIs(how, "fsync") ? HOW_FSYNC : modeIs(how, "munmap") ? HOW_UNMAP : HOW_NONE);
+  }
+
+  if (count == 5 && modeIs(mode, "verify")) {
+    let how: *u8 = Args::get(values, 4);
+
+    return sharedVerify(Args::get(values, 3), modeIs(how, "munmap") ? HOW_UNMAP : HOW_NONE);
+  }
+
+  if (count == 4 && modeIs(mode, "persist")) {
+    return sharedPersist(Args::get(values, 3));
+  }
+
+  if (count == 4 && modeIs(mode, "refuse")) {
+    return sharedRefuse(Args::get(values, 3));
+  }
+
+  if (count == 5 && modeIs(mode, "past-end")) {
+    return sharedPastEnd(Args::get(values, 3), Args::get(values, 4));
+  }
+
+  if (count == 4 && modeIs(mode, "past-truncate")) {
+    return sharedPastTruncate(Args::get(values, 3));
+  }
+
+  if (count == 4 && modeIs(mode, "full")) {
+    return sharedFull(Args::get(values, 3), false);
+  }
+
+  if (count == 4 && modeIs(mode, "full-after")) {
+    return sharedFull(Args::get(values, 3), true);
+  }
+
+  if (count == 5 && modeIs(mode, "peer")) {
+    return sharedPeer(modeIs(Args::get(values, 3), "0") ? 0 : 1, Args::get(values, 4));
+  }
+
+  if (count == 4 && modeIs(mode, "hold-map")) {
+    return sharedHold(Args::get(values, 3));
+  }
+
+  if (count == 4 && modeIs(mode, "threads")) {
+    return sharedThreads(Args::get(values, 3));
+  }
+
+  if (count == 4 && modeIs(mode, "churn")) {
+    return sharedChurn(Args::get(values, 3));
+  }
+
+  if (count == 3 && modeIs(mode, "churn-verify")) {
+    return sharedChurnVerify();
+  }
+
+  Io::print("mmtest: unknown shared mode\n");
+
+  return 2;
+}
+
 /// Does the forbidden thing `mode` names. Returns only when the kernel let
 /// it happen.
 function misbehave(mode: *u8): u64 {
@@ -963,6 +1954,10 @@ function main(count: u64, values: *u64): u64 {
 
   if (count == 2 && modeIs(Args::get(values, 1), "hold")) {
     return hold();
+  }
+
+  if (count >= 3 && modeIs(Args::get(values, 1), "shared")) {
+    return sharedMode(count, values);
   }
 
   if (count > 1) {

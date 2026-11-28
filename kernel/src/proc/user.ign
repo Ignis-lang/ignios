@@ -77,6 +77,11 @@ namespace Proc::User {
   /// page of a disk file: the process is killed with SIGBUS.
   const FAULT_IO: u64 = Proc::Memory::IO_FAILED;
 
+  /// `resolveFault`: the page cannot exist (it is wholly past the end of a
+  /// disk file, or a store found the disk full): the process is killed
+  /// with SIGBUS.
+  const FAULT_BUS: u64 = Proc::Memory::BUS_ERROR;
+
   /// Resolves a page fault the running process took at `address` with the
   /// error code `code`. Returns `FAULT_RESOLVED` when the page is now
   /// mapped and the instruction can run again, `FAULT_REFUSED` when the

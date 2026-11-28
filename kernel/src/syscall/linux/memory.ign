@@ -12,7 +12,7 @@
 //! |----------------------|--------------------------------|-------------------------------------------------------|
 //! | anonymous            | `MAP_PRIVATE \| MAP_ANONYMOUS` | zeros                                                 |
 //! | private file mapping | `MAP_PRIVATE`, an open `fd`    | the file from `offset`, zeros past its end; a write copies the page |
-//! | shared file mapping  | `MAP_SHARED`, an open `fd`     | the file's page cache: writes reach the file          |
+//! | shared file mapping  | `MAP_SHARED`, an open `fd`     | the file's page cache: writes reach the file, and a disk file at the next `sync`, `fsync` or `fdatasync` (there is no `msync`) |
 //!
 //! A file mapping is lazy: each page comes from the page cache on first
 //! access, and nothing is copied at `mmap` time. A private page sees later
@@ -21,7 +21,11 @@
 //! page itself: a write through it is seen by `read`, and a `write` to the
 //! file is seen through it. A shared mapping past the end of the file
 //! reaches zeroed pages that `read` does not show; cutting the file zeroes
-//! the cut bytes, and growing it zeroes the new bytes again. A writable
+//! the cut bytes, and growing it zeroes the new bytes again. For a file on
+//! the disk, a page wholly past the end of the file ends the process with
+//! SIGBUS (status 135), shared or private, and so does a store to a hole of a
+//! full disk; the file never grows through a mapping, and the bytes of the
+//! last page past the end never reach the disk. A writable
 //! shared mapping of a running program's file is `-EBUSY` (Linux says
 //! `ETXTBSY`), and the file of a writable shared mapping cannot be run. `MAP_SHARED | MAP_ANONYMOUS` is refused: without
 //! `fork` it would equal a private mapping.
@@ -41,8 +45,16 @@
 //! `MAP_SHARED` with `PROT_WRITE` of a file that a running program's image
 //! maps, or that is being loaded, is `-EBUSY`: Linux says `ETXTBSY` (26),
 //! which IgniOS does not have, and `write` to such a file is `-EBUSY` too.
-//! `MAP_SHARED` with `PROT_WRITE` of a file of the read-only `/disk` mount
-//! is `-EROFS`, before the descriptor's access is checked.
+//!
+//! A `MAP_SHARED` mapping with `PROT_WRITE` is refused in this order, after
+//! `-EBADF`, `-ENODEV` and `-EACCES` for a descriptor not open for reading or
+//! for writing (Linux checks the access mode first): `-EROFS` for a file of a
+//! read-only mount (which no descriptor open for writing can reach, so it
+//! never shows), `-EROFS` for a disk file with more than one link (as `write`
+//! is), `-EFBIG` for a range that reaches past 64 MiB, the most a write makes
+//! (an offset that overflows is `-EFBIG` too, where Linux says `-EOVERFLOW`),
+//! then `-EBUSY` for a running program's file. A disk file maps like an
+//! in-memory one otherwise; `-ENODEV` is for what is not a regular file only.
 //!
 //! `munmap(addr, length)` removes the pages of `[addr, addr + length)` that
 //! belong to `mmap` regions. `addr` must be page aligned and `length` not 0
