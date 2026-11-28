@@ -38,7 +38,7 @@
 //! | 130-137 | `SPAWN` of `/bin/pwd` and `WAIT` for its status 0; a second `WAIT` is `NOT_FOUND`; waiting for itself is `INVALID`; a missing program `NOT_FOUND`, a directory `IS_DIRECTORY`, a text file `INVALID`; arguments that do not match their count `INVALID`; a bad argument pointer `BAD_ADDRESS`; the child starts in the parent's current directory (`rmdir sub` from `/nt` removes `/nt/sub`) |
 //! | 138    | `SPAWN` of `/bin/pwd` while the parent holds a writable `MAP_SHARED` mapping of it (opened for writing) is `BUSY` and starts nothing (`WAIT_ANY` is `NO_CHILD`); after `UNMAP` it starts and ends with status 0, and the reverse holds too: while the child runs, a writable shared mapping of `/bin/pwd` is `BUSY` |
 //! | 200-206 | `POWER` with an unknown action is `INVALID`; `WAIT` for an id that never existed is `NOT_FOUND`; an argument block with an empty string is accepted; a child's exit status 1 comes back; the 64-slot process table fills up (63 children at boot), the next start is refused, and after waiting starting works again; `CURRENT_DIRECTORY` into 1 byte; removing `.` or `/bin/..` is `INVALID` |
-//! | 176-177 | killing a keyboard reader and then a sleeper ends both; a child killed before it ever runs creates nothing |
+//! | 176-177 | killing a keyboard reader and then a sleeper ends both; a child killed before it ever runs does not take the byte waiting in its standard input pipe, with every processor kept busy until the kill |
 //! | 170-175 | `KILL` of an unknown id is `NOT_FOUND`; a child sleeping 10 000 s (a missing wake-up hangs the boot instead of passing late), a child spinning in ring 3, a child waiting for the keyboard and a child waiting for its own child (which sleeps 10 000 s, and is then killed as an orphan and freed) each end with status 137 right away; a process that kills itself ends with 137 |
 //! | 160-163 | `WAIT_ANY`: no child is `NO_CHILD`; a bad status pointer `BAD_ADDRESS`; with a quick child and a napping one, it returns the quick one first and then blocks until the napping one ends, each with its id and status |
 //! | 140-143 | parents: a grandchild is not the caller's child (`NO_CHILD`); an orphan is freed when it ends (`NOT_FOUND` afterwards); a child that ended before its parent is freed with the parent (`NOT_FOUND`) |
@@ -78,6 +78,9 @@ const PAGE: u64 = 4096;
 record Last {
   /// The id.
   static mut child: u64 = 0;
+
+  /// The ids `checkKillUnstarted` started to keep the processors busy.
+  static mut spinners: u64[8];
 }
 
 /// What the checks share.
@@ -590,14 +593,53 @@ function checkKillTwo(): void {
   expect(Sys::call1(Sys::WAIT, reader), Sys::OK, 137, 176);
 }
 
-/// A child killed before it ever runs does nothing: `touch` must not create
-/// its file.
+/// Spinning children `checkKillUnstarted` starts so that every processor is
+/// busy and the child queued behind them cannot run before the kill: more
+/// than the processors `make` gives a boot (4 by default, `SMP=` changes it).
+const SPINNERS: u64 = 8;
+
+/// A child killed before it ever runs does nothing. The child's first system
+/// call takes the byte already waiting in its standard input pipe. Spinning
+/// children keep every processor busy for at least a time slice, so the
+/// child is still queued when this process kills it; it then must end
+/// without running, and the byte must still be in the pipe.
 function checkKillUnstarted(): void {
-  let child: u64 = succeed(spawn("/bin/touch", 10, "touch\0/nt/killed", 17, 2), 177);
+  let mut writer: u64 = 0;
+  let reader: u64 = makePipe(&mut writer as *mut u64, 177);
+
+  expect(Sys::call3(Sys::WRITE, writer, at("x"), 1), Sys::OK, 1, 177);
+
+  let spinners: *mut u64 = &mut Last::spinners as *mut u64;
+  let mut index: u64 = 0;
+
+  while (index < SPINNERS) {
+    *(spinners + index) = succeed(spawn("/bin/nativetest", 15, "nativetest\0spin", 16, 2), 177);
+    index += 1;
+  }
+
+  let child: u64 = succeed(spawnWith("/bin/nativetest", 15, "nativetest\0gate", 16, 2, reader, Sys::STDOUT, Sys::STDERR), 177);
 
   expect(Sys::call1(Sys::KILL, child), Sys::OK, 0, 177);
+
+  index = 0;
+
+  while (index < SPINNERS) {
+    expect(Sys::call1(Sys::KILL, *(spinners + index)), Sys::OK, 0, 177);
+    index += 1;
+  }
+
   expect(Sys::call1(Sys::WAIT, child), Sys::OK, 137, 177);
-  expect(open("/nt/killed", 10, Sys::OPEN_READ), Sys::NOT_FOUND, 0, 177);
+
+  index = 0;
+
+  while (index < SPINNERS) {
+    expect(Sys::call1(Sys::WAIT, *(spinners + index)), Sys::OK, 137, 177);
+    index += 1;
+  }
+
+  succeed(Sys::call1(Sys::CLOSE, writer), 177);
+  expect(Sys::call3(Sys::READ, reader, buffer(), 100), Sys::OK, 1, 177);
+  succeed(Sys::call1(Sys::CLOSE, reader), 177);
 }
 
 /// `KILL`.
@@ -745,6 +787,11 @@ function helper(mode: *u8): u64 {
 
   if (length == 4 && same(@integerFromPointer(mode), "read", 4)) {
     Sys::call3(Sys::READ, Sys::STDIN, buffer(), 100);
+    return 0;
+  }
+
+  if (length == 4 && same(@integerFromPointer(mode), "gate", 4)) {
+    Sys::call3(Sys::READ, Sys::STDIN, buffer(), 1);
     return 0;
   }
 
