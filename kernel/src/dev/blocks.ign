@@ -72,8 +72,10 @@
 //!
 //! The `Virtio::Block` results (`OK`, `IOERR`, `UNSUPP`, `TIMEOUT`,
 //! `NOT_READY`, `BAD_REQUEST`) keep their values; the cache adds `FULL`
-//! (every entry referenced or dirty), `NO_MEMORY` (no free frame) and
-//! `OUT_OF_RANGE` (a block past the end of the disk).
+//! (every entry has a reference: a dirty entry nobody references is written
+//! back to make room, so dirty entries alone never make a `get` fail with
+//! `FULL`), `NO_MEMORY` (no free frame) and `OUT_OF_RANGE` (a block past the
+//! end of the disk).
 
 import Boot from "@boot";
 import Lib from "@lib";
@@ -133,7 +135,7 @@ namespace Dev::Blocks {
   const NOT_READY: u64 = Virtio::Block::NOT_READY;
   const BAD_REQUEST: u64 = Virtio::Block::BAD_REQUEST;
 
-  /// Results of the cache.
+  /// Results of the cache. `FULL`: every entry is referenced.
   const FULL: u64 = 6;
   const NO_MEMORY: u64 = 7;
   const OUT_OF_RANGE: u64 = 8;

@@ -125,8 +125,10 @@
 //! back: `Fs::Node.dirty` has one byte per cache entry and `dirtyPages` counts
 //! the marks. The block of a dirty page is already allocated, and a page
 //! whose block is a hole is written to no block (a page left behind by a
-//! failed truncation). Write-back happens only in `syncNode`, `syncAll` and
-//! `syncAndMarkValid`; a failure (`IO`) leaves the page dirty. A new page is
+//! failed truncation). Write-back happens in `syncNode`, `syncAll` and
+//! `syncAndMarkValid`, and when the cache is over its limit or out of frames
+//! and `evictDiskPages` writes a dirty page back before it drops it (the
+//! Eviction section); a failure (`IO`) leaves the page dirty. A new page is
 //! written whole: `mapBlock` returns a block that holds whatever the disk had.
 //! `syncAndMarkValid` is the sync of a reboot or shutdown: it also marks the
 //! superblock clean, and `resumeDisk` marks it in use again when the machine

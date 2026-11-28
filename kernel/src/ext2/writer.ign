@@ -112,11 +112,24 @@
 //!
 //! ## Order
 //!
-//! In memory a change follows the proposal's order: on create the data
-//! block, then the bitmap, then the inode; on unlink the reverse. The disk
-//! sees a sync's blocks in ascending block order (`Dev::Blocks::sync`),
-//! so the order matters only for what the cache has not written yet: a
-//! crash in the middle of a sync is not covered without a journal.
+//! In memory a change follows the proposal's order, the damage of an
+//! interrupted change being lost space and not a dangling pointer: create
+//! sets the inode's bit and writes the inode before it adds the directory
+//! record; a block a file needs is allocated (bit, counts, then the inode's
+//! pointer to it) when the bytes are written, and the bytes themselves go
+//! to it at the next sync; unlink removes the record first, then frees the
+//! blocks, writes the inode and clears its bit.
+//!
+//! The disk does not see the writes in that order. `Dev::Blocks::sync` writes
+//! the dirty blocks in ascending block number (after the file data pages that
+//! `Fs::Vfs` writes first), whatever order they were changed in, and a block
+//! cache that is full writes its dirty unreferenced entries back in
+//! ascending order too, outside any sync, to make room for a miss. So the
+//! order holds in memory and at a completed sync, where the image is
+//! consistent, but not at every instant on the disk: a crash in the middle of a
+//! sync, or while a full cache writes back, can leave what the order was meant to
+//! prevent (the verifier's 22 kills left only an `i_blocks` too high and blocks marked
+//! used). That is the limit until the journal (phase S8 of the proposal).
 //!
 //! ## Results
 //!
