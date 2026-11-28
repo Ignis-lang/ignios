@@ -14,6 +14,7 @@
 //! | allocation       | with no free frame, a read of an uncached page evicts and succeeds, the limit being far away |
 //! | dirty            | on a read-write mount, 40 pages written to a new file with room for 8: the count never passes the limit, pages were written back by the eviction (the disk holds page 0 before any sync), a mapped dirty page stays dirty and cached, the pages read back right after eviction, a partial overwrite of an evicted page merges, and again after `syncNode` and on the disk |
 //! | failing disk     | with the cache full of dirty pages and the disk broken (`Virtio::Block::markBroken`) a read of an uncached page, which needs a write-back, is `IO`, tries one, evicts nothing and keeps every dirty page, its mark and its bytes; a write is `IO` too; with the disk back both work |
+//! | failing writes   | the same with a disk that fails writes only (`Virtio::Block::markWritesBroken`), so the write-back reads the inode and fails at the write of the data: the read of an uncached page is `IO`, a write-back was tried and failed, nothing was evicted, and every dirty page, its mark and its bytes are kept, a new page is refused, a sync is `IO` and leaves the marks; with the disk back a sync writes every page to its block and the cache evicts again |
 //! | default          | `vast` (100 MiB, sparse) read whole four times with the default limit: the count never passes it and the free frames stay above `FREE_FLOOR` |
 //!
 //! Everything is given back: the free frames, the block cache entries and
@@ -134,6 +135,7 @@ namespace Tests::Eviction {
     if (readWrite) {
       checkDirty(disk);
       checkFailingDisk(disk);
+      checkFailingWrites(disk);
     }
 
     checkDefault(base, defaultLimit);
@@ -157,7 +159,7 @@ namespace Tests::Eviction {
     Drivers::Console::write("eviction: self-test ok, a lowered limit held while 5 MiB and then 400 MiB were read, mapped pages kept, an allocation failure evicts, ");
 
     if (readWrite) {
-      Drivers::Console::write("dirty pages written back under pressure, a failing disk keeps them, ");
+      Drivers::Console::write("dirty pages written back under pressure, a failing disk and a disk that fails writes keep them, ");
     }
 
     Drivers::Console::writeDecimal(evicted);
@@ -506,6 +508,114 @@ namespace Tests::Eviction {
 
     must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the scratch file could not be removed");
     must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the final sync failed");
+  }
+
+  /// A write-back that fails at the write of the data (the disk reads and
+  /// writes the cache's blocks and the inode, but refuses writes): the cache
+  /// is full of dirty pages, so a fill of an uncached page needs a write-back
+  /// and is `IO`; no page is dropped, none loses its mark or its bytes. After
+  /// the disk works again a sync writes every page to its block.
+  function checkFailingWrites(disk: u64): void {
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
+    let huge: *mut Fs::Node = find("/disk/huge");
+    let mut node: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(root, SCRATCH as *u8, 5, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "create of the scratch file");
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("eviction self-test: no frame");
+    }
+
+    let room: u64 = 4;
+
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "eviction failed before the failing writes check");
+
+    let limit: u64 = Fs::Vfs::cachedDiskPages() + room;
+    let mut frames: u64[4];
+    let mut page: u64 = 0;
+
+    Fs::Vfs::setDiskPageLimit(limit);
+
+    while (page < room) {
+      fillPage(page, 2);
+      must(Fs::Vfs::write(node, page * PAGE, pageBytes() as *u8, PAGE) == Fs::Vfs::OK, "a write below the limit failed");
+      frames[page] = Fs::Vfs::cachedFrame(node, page);
+      page += 1;
+    }
+
+    must(Fs::Vfs::cachedDiskPages() == limit && (*node).dirtyPages == room, "the cache is not full of dirty pages");
+
+    let evictedBefore: u64 = Fs::Vfs::evictedPageCount();
+    let failedBefore: u64 = Fs::Vfs::failedWriteBackCount();
+    let mut copied: u64 = 0;
+
+    Virtio::Block::markWritesBroken(disk, true);
+
+    // The fill needs a page of the cache; the only ones that can go are
+    // dirty and cannot be written. The caller sees the failure.
+    must(Fs::Vfs::read(huge, 900 * PAGE, pageBytes(), PAGE, &mut copied as *mut u64) == Fs::Vfs::IO, "a fill at the limit whose write-back fails is not IO");
+    must(Fs::Vfs::failedWriteBackCount() > failedBefore, "the fill did not try to write a page back");
+    must(Fs::Vfs::evictedPageCount() == evictedBefore, "a page was evicted although its write-back failed");
+    must(Fs::Vfs::cachedFrame(huge, 900) == 0 && Fs::Vfs::cachedDiskPages() == limit, "a failed fill cached a page or evicted one");
+    must((*node).dirtyPages == room && (*node).size == room * PAGE, "a failed write-back changed the dirty file");
+
+    fillPage(room, 2);
+
+    let mut done: u64 = 0;
+
+    must(Fs::Vfs::writeAt(node, room * PAGE, pageBytes() as *u8, PAGE, &mut done as *mut u64) == Fs::Vfs::IO && done == 0, "a write of a new page at the limit is not IO");
+    must(Fs::Vfs::cachedDiskPages() == limit && (*node).dirtyPages == room && (*node).size == room * PAGE, "a failed write changed the cache or the file");
+
+    page = 0;
+
+    while (page < room) {
+      must(Fs::Vfs::cachedFrame(node, page) == frames[page] && Fs::Vfs::isDirty(node, page), "a failed write-back lost a page or its mark");
+      page += 1;
+    }
+
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::IO, "a sync on a disk that fails writes is not IO");
+    must((*node).dirtyPages == room, "a failed sync cleared a dirty mark");
+
+    // The pages still hold their bytes, and the disk does not.
+    page = 0;
+
+    while (page < room) {
+      readPage(node, page);
+      must(pageIs(page, 2), "a page lost its bytes when its write-back failed");
+      must(!rawPageIs(disk, fs, node, page, frame, 2), "a page is on the disk although every write failed");
+      page += 1;
+    }
+
+    Virtio::Block::markWritesBroken(disk, false);
+
+    must(Fs::Vfs::syncNode(node) == Fs::Vfs::OK && (*node).dirtyPages == 0, "the sync after the disk came back failed");
+
+    page = 0;
+
+    while (page < room) {
+      must(rawPageIs(disk, fs, node, page, frame, 2), "a page is not on the disk after the sync");
+      page += 1;
+    }
+
+    // Clean pages go again, and the file is still whole.
+    readPage(huge, 900);
+    must(patternPageIs(900), "the fill after the disk came back read wrong");
+    must(Fs::Vfs::evictedPageCount() > evictedBefore && Fs::Vfs::cachedDiskPages() <= limit, "the fill after the disk came back evicted nothing");
+
+    page = 0;
+
+    while (page < room) {
+      readPage(node, page);
+      must(pageIs(page, 2), "a page of the file is wrong after the failure");
+      page += 1;
+    }
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the scratch file could not be removed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the final sync failed");
+    Mm::Pmm::freeFrame(frame);
   }
 
   /// `vast` read whole four times with the default limit.

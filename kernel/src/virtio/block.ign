@@ -104,9 +104,11 @@
 //! ## Test Hooks
 //!
 //! `markBroken` makes the disk unusable, as a timeout does (every request is
-//! `NOT_READY`). `writeCount` and `lastWriteSector` count the completed writes
-//! and name the last one, so a test can tell in which order the disk saw
-//! blocks written by different paths (file data pages and the block cache).
+//! `NOT_READY`); `markWritesBroken` makes only the writes fail (`IOERR`), so
+//! reads, FLUSH and the block cache's hits keep working. `writeCount` and
+//! `lastWriteSector` count the completed writes and name the last one, so a
+//! test can tell in which order the disk saw blocks written by different
+//! paths (file data pages and the block cache).
 //!
 //! ## Results
 //!
@@ -190,6 +192,9 @@ record VirtioBlockState {
 
   /// 1 while a routed disk is forced to poll (`setPolling`).
   static mut polling: u8[4];
+
+  /// 1 while writes to the disk fail (`markWritesBroken`), reads working.
+  static mut writesBroken: u8[4];
 
   /// Per disk, for the self-tests: the write requests that completed and
   /// the first sector of the last one.
@@ -327,6 +332,10 @@ namespace Virtio::Block {
   function write(disk: u64, sector: u64, count: u64, buffer: u64): u64 {
     if (count == 0 || count > MAX_SECTORS) {
       return BAD_REQUEST;
+    }
+
+    if (isReady(disk) && VirtioBlockState::writesBroken[disk] != 0) {
+      return IOERR;
     }
 
     return request(disk, T_OUT, sector, buffer, count * SECTOR_SIZE);
@@ -585,6 +594,14 @@ namespace Virtio::Block {
   /// again. Call it with no request in flight.
   function markBroken(disk: u64, on: boolean): void {
     VirtioBlockState::broken[disk] = on ? 1 : 0;
+  }
+
+  /// Test hook: makes every write to `disk` fail with `IOERR` (`on`) while
+  /// reads, FLUSH and the rest work, or lets writes through again, as a disk
+  /// with bad sectors or a host whose backing file turned read-only would.
+  /// `markBroken` fails every request. Call it with no request in flight.
+  function markWritesBroken(disk: u64, on: boolean): void {
+    VirtioBlockState::writesBroken[disk] = on ? 1 : 0;
   }
 
   /// Test observation: the write requests of `disk` that completed since
