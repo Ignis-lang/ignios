@@ -436,8 +436,8 @@ namespace Tests::Mount {
   /// bytes by `truncate` and to 6005 by a `write` at 6000, with its page cached
   /// before and not cached. Reads through the VFS see zeros, the cached page
   /// of the old last block is dirty, and after a sync the block on the disk
-  /// holds zeros. Each case ends with the file cut back to 21 bytes and the
-  /// 0xAA bytes in place.
+  /// holds zeros. Each case starts and ends with the 0xAA bytes in place (an
+  /// image an earlier boot wrote has lost them) and the file at 21 bytes.
   function checkGrowth(disk: u64, fs: *Ext2::FileSystem, hello: *mut Fs::Node, frame: u64): void {
     let mut which: u64 = 0;
 
@@ -456,10 +456,11 @@ namespace Tests::Mount {
     let end: u64 = byWrite ? 6005 : 2 * PAGE;
     let mut copied: u64 = 0;
 
+    // The image's stale bytes are gone when an earlier boot ran `disktest`
+    // on this disk (`make powertest`, `make twobootest`): put them back.
+    putBackTail(disk, hello, frame);
     readRaw(disk, block, frame);
     must(sameBytes(rawBytes() as *u8, HELLO as *u8, 21) && staleTail(), "the block of hello.txt has no stale tail to start from");
-
-    dropPage(hello);
 
     if (warm) {
       expectText(hello, HELLO, 21);
