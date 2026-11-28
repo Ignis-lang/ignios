@@ -477,6 +477,7 @@ keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
+	$(DISK_CHECK)
 	$(DISK_CHECK_COPY)
 
 # Boots without a display and without -no-reboot, types `reboot`, waits for

@@ -43,12 +43,13 @@
 //! | `store PATH [sync\|fsync\|munmap\|none]` | makes a file of 1099 pages and 100 bytes with holes but for four pages `write` fills, maps it shared and writable and stores through the mapping: whole pages in the direct (0, 11), single indirect (1035) and double indirect (1036) ranges and the last, partial page, 8 bytes over pages of written data, a `read` into a hole of the mapping (12) and a `write` the mapping sees at once; then does what the second word says (a sync, an fsync, an unmap or nothing), stores byte 17 of those pages again if the mapping is still there, and exits without unmapping or syncing (checks 110-116) |
 //! | `verify PATH [munmap\|none]` | the file has the size and bytes `store` left, in a fresh read-only mapping (the kernel emptied the page cache first, so they come from the disk), with zeros past the end of the last page, and through `read` (120-126) |
 //! | `persist PATH` | the two-boot check: without PATH it does `store ... none` and prints that the stores are made, not synced; with it, it does `verify ... none` and removes it (110-129) |
-//! | `refuse LINKED` | every refusal of a writable `MAP_SHARED` mapping, in the order of `Syscall::Core::mapFrom`: `-EACCES` for a read-only descriptor, `-EBADF`, `-ENODEV` for a directory, `-EFBIG` for a range that reaches past 64 MiB (an offset of 64 MiB, a length of 64 MiB and a byte, an offset just below the overflow) while a range up to 64 MiB maps, `-EROFS` for LINKED, a file with two links, while a read-only shared and a private mapping of it map; the range past 64 MiB maps in an in-memory file; an offset plus length that overflows 64 bits is `-EOVERFLOW` for every file mapping (shared, private, read-only, in memory, a directory), after `-EINVAL` and `-EBADF` and before `-EACCES`, `-ENODEV` and the refusals above, as on Linux (130-139) |
-//! | `past-end KIND PATH` | PATH holds a page and 100 bytes; KIND is `shared-read`, `shared-write`, `private-read` or `private-write`: maps three pages, touches the first two and then the third, which lies wholly past the end: the kernel ends the process with SIGBUS (status 135); an in-memory file gives zeros and exit 1. `shared-copy` has `read` fill the third page: `-EFAULT`, exit 0 (140-145) |
+//! | `refuse LINKED` | every refusal of a writable `MAP_SHARED` mapping, in the order of `Syscall::Core::mapFrom`: `-EACCES` for a read-only descriptor, `-EBADF`, `-ENODEV` for a directory, `-EFBIG` for a range that reaches past 64 MiB (an offset of 64 MiB, a length of 64 MiB and a byte, an offset just below the overflow) while a range up to 64 MiB maps, `-EROFS` for LINKED, a file with two links, while a read-only shared and a private mapping of it map; the range past 64 MiB maps in an in-memory file; an offset plus length that overflows 64 bits is `-EOVERFLOW` for every file mapping (shared, private, read-only, in memory, a directory), after `-EINVAL` and `-EBADF` and before `-EACCES`, `-ENODEV` and the refusals above, as on Linux, except that a length no address space holds is `-ENOMEM` before that check, also for a range that wraps, and still `-EINVAL` without a wrap (130-139, 249) |
+//! | `past-end KIND PATH` | PATH holds a page and 100 bytes; KIND is `shared-read`, `shared-write`, `private-read` or `private-write`: maps three pages, touches the first two and then the third, which lies wholly past the end: the kernel ends the process with SIGBUS (status 135); an in-memory file gives zeros and exit 1. `shared-copy` has `read` fill the third page: `-EFAULT`, exit 0; `boundary-shared` and `boundary-private` (PATH holds two whole pages) map them read-only and read the third, the page that starts exactly at the end of the file: SIGBUS too (140-149) |
 //! | `past-truncate PATH` | PATH holds four pages; the file is mapped shared and writable, page 0 is stored to and page 3 only read, another descriptor cuts the file to a page and 10 bytes (it cuts no page open for writing, so it works): the store to page 0 stays, page 1 keeps its 10 bytes and reads zeros after, page 3, present before the cut, reads zeros, and a store to page 2 ends the process with SIGBUS (135) (150-156) |
 //! | `cut-store PATH` | PATH holds four pages; the file is mapped shared and writable and page 2 is stored to, another descriptor cuts the file to a page and 10 bytes, the page is stored to again, the file grows back if the cut worked, and `fsync`: no store may be lost, whatever the cut did: the second byte is in the mapping, through `read` and (the kernel checks) on the disk; a cut that works is the other outcome the check allows, `cut` pins the refusal (220-226) |
 //! | `cut PATH` | PATH holds five pages; shared writable mapping, pages 1 and 3 stored to (open for writing), pages 0, 2 and 4 only read: `ftruncate` to 0, 1, a page, a page and 10 bytes, 3 pages, 3 pages and a byte is `-EBUSY`, and so is `open` with `O_TRUNC` (no descriptor is left), and the size, the bytes and the stores that follow are as before; a cut in the tail of the last page, which is not open, and a cut to 4 pages work, and a growth back reads zeros; with page 3 the last one, a cut of its tail is `-EBUSY`; after `munmap` the cut to a page and 10 bytes works, and so does `O_TRUNC`; while pages are open `ftruncate` keeps its other errors (`-EINVAL` for a read-only descriptor or a negative length, `-EBADF`, `-EFBIG`) and a growth works (230-248) |
 //! | `full PATH`, `full-after PATH` | on a disk with no free block: a store to a page that has its block works, reading a hole maps zeros, and a store to a hole ends the process with SIGBUS (135); `full-after` (space freed) stores to the hole and exits 0 (160-164) |
+//! | `loop PATH`, `leave PATH` | two writers of one file of four pages: `loop` stores a counter to byte 5 of page 1 every 10 ms until the kernel writes 0xFF to byte 0 of the file, then stores 0xEE and exits; `leave` stores to page 2 and exits at once, the end of the other writer; the kernel checks that the pages `loop` has open stay open, that a cut through them is refused and that 0xEE reaches the disk (250-254) |
 //! | `peer ROLE PATH` | two processes (ROLE 0 and 1) map one file of two pages: each stores to its page and sees the other's store at once, `read` sees both, and each `write`s a byte the other sees in its mapping (170-175) |
 //! | `hold-map PATH` | maps two pages, stores to both, and sleeps for the kernel to kill it (180-181) |
 //! | `threads PATH` | a second thread reads a page of a shared mapping on another processor while the first stores to it: the store's shootdown. Exits 0 when they ran on two processors, 77 when they did not, 3 when the second never ran (190-193) |
@@ -1386,6 +1387,17 @@ function sharedRefuse(linked: *u8): u64 {
   require(anonymous > 0, 138);
   expect(Sys::munmap(anonymous as u64, PAGE), 0, 138);
 
+  // A length no address space holds is `-ENOMEM` before the range is looked
+  // at, as on Linux, also when the range would wrap. Without a wrap it is
+  // `-EINVAL` here (Linux says `-ENOMEM`, a difference older than the
+  // overflow check); that stays.
+  expect(Sys::mmap(wrap, both, Sys::MAP_SHARED, rw as u64, PAGE), 0 - Sys::ENOMEM, 249);
+  expect(Sys::mmap(wrap, Sys::PROT_READ, Sys::MAP_PRIVATE, ro as u64, PAGE), 0 - Sys::ENOMEM, 249);
+  expect(Sys::mmap(wrap, Sys::PROT_READ, Sys::MAP_PRIVATE, memory as u64, 2 * PAGE), 0 - Sys::ENOMEM, 249);
+  expect(Sys::mmap(wrap, Sys::PROT_READ, Sys::MAP_PRIVATE, 99, PAGE), 0 - Sys::EBADF, 249);
+  expect(Sys::mmap(wrap + 1, Sys::PROT_READ, Sys::MAP_PRIVATE, rw as u64, PAGE), 0 - Sys::EINVAL, 249);
+  expect(Sys::mmap(wrap, Sys::PROT_READ, Sys::MAP_PRIVATE, rw as u64, 0), 0 - Sys::EINVAL, 249);
+
   // Just below the wrap it is not an overflow: a writable shared range past
   // 64 MiB is `-EFBIG`, and a private one or a read-only shared one maps.
   expect(Sys::mmap(PAGE, both, Sys::MAP_SHARED, rw as u64, wrap - PAGE), 0 - Sys::EFBIG, 139);
@@ -1537,6 +1549,31 @@ function sizeThrough(descriptor: u64): i64 {
 
 /// Exits with `status` unless cutting the file open as `descriptor` to
 /// `length` is `-EBUSY`; says which length when it is not.
+/// `past-end boundary-shared PATH` and `boundary-private PATH`: PATH holds
+/// two whole pages (0x41 and 0x42). Maps three pages, read-only, shared or
+/// private, reads the first two to their last byte and then the third, the
+/// page that starts exactly at the end of the file: the kernel ends the
+/// process with SIGBUS (135). Exits 1 when the read worked. Checks 146-149.
+function sharedPastEndBoundary(kind: *u8, path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDONLY, 0);
+
+  require(fd >= 0, 146);
+
+  let mapped: i64 = Sys::mmap(3 * PAGE, Sys::PROT_READ, modeIs(kind, "boundary-shared") ? Sys::MAP_SHARED : Sys::MAP_PRIVATE, fd as u64, 0);
+
+  require(mapped > 0, 147);
+
+  let map: u64 = mapped as u64;
+
+  require(peek(map) == 0x41 && peek(map + PAGE - 1) == 0x41, 148);
+  require(peek(map + PAGE) == 0x42 && peek(map + 2 * PAGE - 1) == 0x42, 149);
+
+  peek(map + 2 * PAGE);
+  Io::print("mmtest: the kernel allowed a read of the page at the end of the file\n");
+
+  return 1;
+}
+
 function expectBusy(descriptor: u64, length: u64, status: u64): void {
   let result: i64 = Sys::truncate(descriptor, length);
 
@@ -1686,6 +1723,51 @@ function sharedFull(path: *u8, after: boolean): u64 {
   Io::print("mmtest: the kernel allowed a store to a hole of a full disk\n");
 
   return 1;
+}
+
+/// `loop PATH`: PATH holds four pages. Maps them shared and writable and
+/// stores a counter to byte 5 of page 1 every 10 ms until byte 0 of page 0
+/// reads 0xFF (the kernel writes it with `write`), then stores 0xEE there and
+/// exits: the last store of a process whose file another writer maps and
+/// leaves meanwhile (`leave`). Checks 250-254.
+function sharedLoop(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 250);
+
+  let mapped: i64 = Sys::mmap(4 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 251);
+
+  let map: u64 = mapped as u64;
+  let mut tries: u64 = 0;
+
+  while (peek(map) != 0xFF && tries < 1000) {
+    poke(map + PAGE + 5, (1 + tries % 100) as u8);
+    Sys::sleep(0, 10000000);
+    tries += 1;
+  }
+
+  require(peek(map) == 0xFF, 254);
+  poke(map + PAGE + 5, 0xEE);
+
+  return 0;
+}
+
+/// `leave PATH`: PATH holds four pages. Maps them shared and writable, stores
+/// to page 2 and exits, the end of a second writer of the file. Checks
+/// 252-253.
+function sharedLeave(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  require(fd >= 0, 252);
+
+  let mapped: i64 = Sys::mmap(4 * PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0);
+
+  require(mapped > 0, 253);
+  poke(mapped as u64 + 2 * PAGE + 3, 0x77);
+
+  return 0;
 }
 
 /// `peer ROLE PATH`: two processes (ROLE 0 and 1) map the same two-page
@@ -2080,7 +2162,13 @@ function sharedMode(count: u64, values: *u64): u64 {
   }
 
   if (count == 5 && modeIs(mode, "past-end")) {
-    return sharedPastEnd(Args::get(values, 3), Args::get(values, 4));
+    let kind: *u8 = Args::get(values, 3);
+
+    if (modeIs(kind, "boundary-shared") || modeIs(kind, "boundary-private")) {
+      return sharedPastEndBoundary(kind, Args::get(values, 4));
+    }
+
+    return sharedPastEnd(kind, Args::get(values, 4));
   }
 
   if (count == 4 && modeIs(mode, "past-truncate")) {
@@ -2101,6 +2189,14 @@ function sharedMode(count: u64, values: *u64): u64 {
 
   if (count == 4 && modeIs(mode, "full-after")) {
     return sharedFull(Args::get(values, 3), true);
+  }
+
+  if (count == 4 && modeIs(mode, "loop")) {
+    return sharedLoop(Args::get(values, 3));
+  }
+
+  if (count == 4 && modeIs(mode, "leave")) {
+    return sharedLeave(Args::get(values, 3));
   }
 
   if (count == 5 && modeIs(mode, "peer")) {
