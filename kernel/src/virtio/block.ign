@@ -116,7 +116,8 @@
 //!
 //! `setTimeoutTicks` sets the request deadline and returns the old one, to be
 //! put back. `holdNotify` makes `submit` leave the notify write out, so the
-//! device does not see the request until `kick` writes it: a test can delay a
+//! device does not see the request until `kick` writes it, and `publishedCount`
+//! says when the request is in the available ring: a test can delay a
 //! completion by a chosen time. `markBroken` makes the disk unusable, as a
 //! timeout does (every request is `NOT_READY`); `markWritesBroken` makes only
 //! the writes fail (`IOERR`), so reads, FLUSH and the block cache's hits keep
@@ -212,6 +213,10 @@ record VirtioBlockState {
 
   /// 1 while `submit` leaves the notify write out (`holdNotify`).
   static mut notifyHeld: u8[4];
+
+  /// Per disk: requests `submit` made available to the device, counted after
+  /// the ring index is written (`publishedCount`).
+  static mut published: u64[4];
 
   /// The request deadline in ticks: `TIMEOUT_TICKS` from `start`, lowered by
   /// the self-tests for their own requests (`setTimeoutTicks`).
@@ -472,6 +477,7 @@ namespace Virtio::Block {
     }
 
     Virtio::Device::enqueue(disk, 0);
+    @writeVolatile<u64>(&mut VirtioBlockState::published[disk] as *mut u64, VirtioBlockState::published[disk] + 1);
 
     if (VirtioBlockState::notifyHeld[disk] == 0) {
       Virtio::Device::notify(disk);
@@ -673,6 +679,13 @@ namespace Virtio::Block {
   /// request in flight.
   function holdNotify(disk: u64, on: boolean): void {
     VirtioBlockState::notifyHeld[disk] = on ? 1 : 0;
+  }
+
+  /// Test observation: the requests `submit` has made available to the device
+  /// on `disk`, counted once the ring entry and index are written. A test that
+  /// holds the notify waits for it to grow before `kick`.
+  function publishedCount(disk: u64): u64 {
+    return @readVolatile<u64>(&mut VirtioBlockState::published[disk] as *mut u64);
   }
 
   /// Test hook: writes the notify register of `disk`, so the device takes

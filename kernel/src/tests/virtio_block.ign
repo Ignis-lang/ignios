@@ -131,6 +131,9 @@ record VirtioBlockTestState {
   static mut buffer: u64 = 0;
   static mut result: u64 = 0;
 
+  /// `checkDelayedCompletion`: `publishedCount` before the request.
+  static mut published: u64 = 0;
+
   /// The frame `scratchFrame` keeps; never freed.
   static mut frame: u64 = 0;
 
@@ -157,6 +160,12 @@ namespace Tests::VirtioBlock {
 
   /// The deadline the two timeout waits of `checkTimeout` run with: 1 s.
   const TIMEOUT_TEST_TICKS: u64 = 100;
+
+  /// The 16 requests of `run`: the deadline each runs with, and the time all
+  /// of them must take less than. A wake-up that does not come ends a wait
+  /// only at its deadline, so one lost wake-up alone reaches the bound.
+  const REQUEST_DEADLINE_TICKS: u64 = 100;
+  const REQUESTS_BOUND_TICKS: u64 = 100;
 
   /// `checkDelayedCompletion`: the deadline of its read, and the time the
   /// device is made to take.
@@ -195,11 +204,16 @@ namespace Tests::VirtioBlock {
     let entriesBefore: u64 = Virtio::Block::vectorEntryCount();
     let interruptsBefore: u64 = Virtio::Block::interruptCount(disk);
     let parkedBefore: u64 = Virtio::Block::parkedWakeCount(disk);
+    let saved: u64 = Virtio::Block::setTimeoutTicks(REQUEST_DEADLINE_TICKS);
     let ticksBefore: u64 = Time::Timer::ticks();
 
     checkWriteRead(disk);
 
-    if (Time::Timer::ticks() - ticksBefore >= Virtio::Block::TIMEOUT_TICKS) {
+    let took: u64 = Time::Timer::ticks() - ticksBefore;
+
+    Virtio::Block::setTimeoutTicks(saved);
+
+    if (took >= REQUESTS_BOUND_TICKS) {
       @panic("virtio self-test: the requests took a timeout's time, the interrupt did not wake the waiter");
     }
 
@@ -527,6 +541,7 @@ namespace Tests::VirtioBlock {
     }
 
     VirtioBlockTestState::disk = disk;
+    VirtioBlockTestState::published = Virtio::Block::publishedCount(disk);
 
     let saved: u64 = Virtio::Block::setTimeoutTicks(DELAY_DEADLINE_TICKS);
 
@@ -565,9 +580,21 @@ namespace Tests::VirtioBlock {
     Drivers::Console::writeLine("virtio: block delayed completion self-test ok");
   }
 
-  /// Sleeps `DELAY_TICKS` ticks, then tells the device about the request
-  /// `checkDelayedCompletion` published.
+  /// Waits until the request `checkDelayedCompletion` submits is in the
+  /// available ring, sleeps `DELAY_TICKS` ticks, then tells the device about
+  /// it. A notify before the request is published would be lost.
   function delayedKicker(argument: u64): void {
+    let mut waited: u64 = 0;
+
+    while (Virtio::Block::publishedCount(VirtioBlockTestState::disk) == VirtioBlockTestState::published) {
+      if (waited == DELAY_DEADLINE_TICKS) {
+        @panic("virtio self-test: the delayed completion request was never submitted");
+      }
+
+      Sched::Scheduler::sleep(1);
+      waited += 1;
+    }
+
     Sched::Scheduler::sleep(DELAY_TICKS);
     Virtio::Block::kick(VirtioBlockTestState::disk);
   }

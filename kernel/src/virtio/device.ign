@@ -229,13 +229,6 @@ namespace Virtio::Device {
     @writeVolatile<u16>(@pointerFromInteger<*mut u16>(base + 14), next);
   }
 
-  /// Makes the chain at descriptor `head` available and notifies the device:
-  /// `enqueue`, then `notify`.
-  function publish(device: u64, head: u16): void {
-    enqueue(device, head);
-    notify(device);
-  }
-
   /// Makes the chain at descriptor `head` available without notifying the
   /// device: the ring entry, a fence, the new index, a fence. The device
   /// does not look at the queue until `notify`.
