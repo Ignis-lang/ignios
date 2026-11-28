@@ -38,13 +38,15 @@
 //! | 12    | `big`        | file, 61440 bytes                      |
 //! | 13    | `dir`        | directory, holds `sub/note.txt`        |
 //! | 16    | `empty`      | file, 0 bytes                          |
-//! | 17    | `hello.txt`  | file, 21 bytes                         |
-//! | 18    | `huge`       | file, 5242880 bytes                    |
-//! | 19    | `vast`       | sparse file, 104857600 bytes: 100 bytes at 67108864 and 300 at the end, holes elsewhere |
+//! | 17    | `fstest`     | file, the program `/bin/fstest` byte for byte |
+//! | 18    | `hello`      | file, the program `/bin/hello` byte for byte |
+//! | 19    | `hello.txt`  | file, 21 bytes                         |
+//! | 20    | `huge`       | file, 5242880 bytes                    |
+//! | 21    | `vast`       | sparse file, 104857600 bytes: 100 bytes at 67108864 and 300 at the end, holes elsewhere |
 //!
 //! Byte i of `big` and `huge` is (i * 7 + 3) & 255. The tests of the kernel
 //! leave `/disk/dir/kept` (the writer) and this program `/disk/dir/left`; the
-//! root of the disk has exactly the 9 names above before and after every run.
+//! root of the disk has exactly the 11 names above before and after every run.
 //!
 //! ## Checks on both mounts
 //!
@@ -52,7 +54,8 @@
 //! |--------|-----------------------------------------------------------------------|
 //! | 10-12  | `/disk/hello.txt` opens read-only, reads "Hello from the disk.\n", then 0 bytes |
 //! | 13     | `/disk/dir/sub/note.txt` reads "A note two directories down.\n"       |
-//! | 20-23  | `getdents64` of `/disk` lists exactly `.`, `..`, `lost+found`, `big`, `dir`, `empty`, `hello.txt`, `huge` and `vast`, each once, `d_ino` of `hello.txt` is 17, `d_type` of `dir` is `DT_DIR` |
+//! | 14-15  | `/disk/hello` and `/disk/fstest` are `/bin/hello` and `/bin/fstest` byte for byte |
+//! | 20-23  | `getdents64` of `/disk` lists exactly `.`, `..`, `lost+found`, `big`, `dir`, `empty`, `fstest`, `hello`, `hello.txt`, `huge` and `vast`, each once, `d_ino` of `hello.txt` is 19, `d_type` of `dir` is `DT_DIR` |
 //! | 30-33  | `big` and `huge` read in chunks of 1000 and 3000 bytes follow the pattern and end at their size |
 //! | 40-46  | `fstat`: `st_ino`, `st_size` and `st_mode` (type and permission bits) of `/disk`, `hello.txt`, `big`, `huge`, `dir` and `empty` |
 //! | 47-49  | `st_blocks` is `i_blocks` of the inode, 512-byte units, in `fstat` and `newfstatat`: `hello.txt` 8, `big` 128 (an indirect block), `huge` 10264 (three), `dir` 8, `empty` 0 (47); the sparse `vast` 40, where the size would give 204800 (48); a file written with holes: 16 for the `sparse` of the tree (49). `scripts/diskgate.sh` requires the same numbers from `debugfs stat` |
@@ -62,7 +65,7 @@
 //! | 69-71  | `MAP_SHARED` with `PROT_WRITE` on a read-only descriptor is `-EACCES` (69, Linux checks the access mode first); `write` to a read-only descriptor is `-EBADF` (70); `rmdir /disk` is `-EBUSY` (71) |
 //! | 76-78  | an existing name is answered before anything else, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
 //! | 90-97  | `vast` (a sparse file larger than the 64 MiB the kernel writes, readable to its end): `fstat` (90) and its `st_blocks` (48); the 100 bytes at 64 MiB (91) and the last 300 bytes (92) read back, with zeros around them (93); a `read` at the size, 4 KiB past it and at 1 TiB is 0, also on `hello.txt` (94); the pages at 64 MiB and at the end read through `PROT_READ` `MAP_PRIVATE` mappings (95, 96); the whole file in 64 KiB reads is zeros but for those bytes (97) |
-//! | 72-75  | after all of that `/disk` lists the same 9 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
+//! | 72-75  | after all of that `/disk` lists the same 11 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
 //!
 //! `lseek` rewinds `hello.txt` in check 54.
 //!
@@ -77,7 +80,7 @@
 //!
 //! Every check that expects a refusal also checks that the refused call left
 //! sizes and contents as they were. The work is in `/disk/work`, which is
-//! removed at the end, so the root lists its 9 names again.
+//! removed at the end, so the root lists its 11 names again.
 //!
 //! | Status  | Check                                                                |
 //! |---------|----------------------------------------------------------------------|
@@ -156,9 +159,9 @@ const ROOT_INODE: u64 = 2;
 const BIG_INODE: u64 = 12;
 const DIR_INODE: u64 = 13;
 const EMPTY_INODE: u64 = 16;
-const HELLO_INODE: u64 = 17;
-const HUGE_INODE: u64 = 18;
-const VAST_INODE: u64 = 19;
+const HELLO_INODE: u64 = 19;
+const HUGE_INODE: u64 = 20;
+const VAST_INODE: u64 = 21;
 
 /// `st_mode` of the seeded files and directories.
 const FILE_MODE: u64 = 0x81A4;
@@ -171,7 +174,7 @@ const EROFS: i64 = 30;
 const DT_DIR: u8 = 4;
 
 /// The names `/disk` must list, `.` and `..` included.
-const NAME_COUNT: u64 = 9;
+const NAME_COUNT: u64 = 11;
 
 /// Bytes of each of the two work areas, the most one `read` or `write` moves.
 const AREA: u64 = 65536;
@@ -202,7 +205,7 @@ record State {
   static mut stat: u8[144];
 
   /// How many times each expected name was listed.
-  static mut seen: u64[9];
+  static mut seen: u64[11];
 
   /// A path built by `longName` and `fillPath`.
   static mut path: u8[300];
@@ -314,7 +317,45 @@ function checkSmallFiles(): void {
   checkText("/disk/dir/sub/note.txt", NOTE, NOTE_LENGTH, 13);
 }
 
-/// Lists `/disk` with `getdents64`: exactly the 9 expected names, each once.
+/// True when `path` and `reference` have the same bytes, read 2048 at a
+/// time. Exits with `status` when one of them does not open or read.
+function sameFile(path: str, reference: str, status: u64): boolean {
+  let left: u64 = openRead(path, status);
+  let right: u64 = openRead(reference, status);
+  let first: *mut u8 = buffer();
+  let second: *mut u8 = buffer() + 2048;
+  let mut equal: boolean = true;
+
+  while (true) {
+    let got: i64 = Sys::read(left, first, 2048);
+    let wanted: i64 = Sys::read(right, second, 2048);
+
+    require(got >= 0 && wanted >= 0, status);
+
+    if (got != wanted || !same(first as *u8, second as *u8, got as u64)) {
+      equal = false;
+      break;
+    }
+
+    if (got == 0) {
+      break;
+    }
+  }
+
+  Sys::close(left);
+  Sys::close(right);
+
+  return equal;
+}
+
+/// Checks 14-15: the programs the image carries, `hello` and `fstest`, are
+/// the files of `/bin` byte for byte.
+function checkPrograms(): void {
+  require(sameFile("/disk/hello", "/bin/hello", 14), 14);
+  require(sameFile("/disk/fstest", "/bin/fstest", 15), 15);
+}
+
+/// Lists `/disk` with `getdents64`: exactly the 11 expected names, each once.
 /// Fails with `status`.
 function checkListing(status: u64): void {
   let directory: u64 = openRead("/disk", status);
@@ -368,6 +409,10 @@ function checkListing(status: u64): void {
         State::seen[7] += 1;
       } else if (named(name, "vast")) {
         State::seen[8] += 1;
+      } else if (named(name, "fstest")) {
+        State::seen[9] += 1;
+      } else if (named(name, "hello")) {
+        State::seen[10] += 1;
       } else {
         Io::print("disktest: unexpected name ");
         Io::printString(name);
@@ -2076,6 +2121,7 @@ function checkAbsent(): u64 {
 /// The checks 10-58 and 72-75's listing, which both mounts pass.
 function checkReads(): void {
   checkSmallFiles();
+  checkPrograms();
   checkListing(20);
   checkPatterns();
   checkStats();

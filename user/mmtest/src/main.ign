@@ -30,6 +30,35 @@
 //! bytes are the file's, status 0) or refuse with `-EFAULT` (status 5, the
 //! process is not killed) when the disk failed, as for any bad buffer.
 //!
+//! `hold` sleeps for 100 seconds, for a kernel test that needs a process that
+//! stays alive and kills it (`Tests::DiskProgram`).
+//!
+//! `rules busy|free FILE` checks what may be done to the file FILE of a
+//! program, which `Tests::DiskProgram` makes a copy of `/bin/mmtest` on
+//! `/disk` for. It runs as that copy, so the file is the running program's
+//! (`busy`, with a `hold` of the same copy alive besides: a second spawn of
+//! the same file), or it runs from `/bin` after every process of the copy has
+//! ended (`free`). Exits with 0, or with the status of the first check that
+//! failed:
+//!
+//! | Status | `rules busy`: the file of a running program                          |
+//! |--------|----------------------------------------------------------------------|
+//! | 20     | `open` with `O_RDWR` works                                           |
+//! | 21     | `write` is `-EBUSY` (Linux says `ETXTBSY`)                           |
+//! | 22     | `open` with `O_WRONLY \| O_TRUNC` is `-EBUSY`                         |
+//! | 23     | `ftruncate` to 0, to the size and past it is `-EBUSY`                |
+//! | 24     | `unlink` is `-EBUSY`, before the program opens or maps the file itself (so no descriptor or mapping of its own is the reason) and again after it closed and unmapped it |
+//! | 25     | a writable `MAP_SHARED` mapping is refused (a negative result: the errno depends on the file system, `-ENODEV` for a disk file) |
+//! | 26     | after all of that the size and the bytes are the same (a digest of the whole file), and a `PROT_READ` private mapping still shows the ELF header |
+//!
+//! | Status | `rules free`: the same file once nothing runs it                     |
+//! |--------|----------------------------------------------------------------------|
+//! | 30     | `write` of the last byte over itself is 1 and changes nothing        |
+//! | 31     | `ftruncate` to the size works and changes nothing                    |
+//! | 32     | `ftruncate` to one byte less cuts the file, `write` of that byte puts it back: the size and the digest are the original's |
+//! | 33     | `open` with `O_TRUNC` empties the file                               |
+//! | 34     | `unlink` works and the name is `-ENOENT` after                       |
+//!
 //! ## Checks
 //!
 //! | Status | Check                                                                |
@@ -649,6 +678,176 @@ function modeIs(text: *u8, word: str): boolean {
   return *(word as *u8 + length) == 0;
 }
 
+/// What `digest` reads with and counts.
+record Rules {
+  /// Bytes read from a descriptor by `digest`.
+  static mut chunk: u8[4096];
+
+  /// The size `digest` counted.
+  static mut size: u64;
+}
+
+/// Seconds `hold` sleeps.
+const HOLD_SECONDS: i64 = 100;
+
+/// Sleeps `HOLD_SECONDS`: the kernel kills the process first.
+function hold(): u64 {
+  Sys::sleep(HOLD_SECONDS, 0);
+
+  return 1;
+}
+
+/// Reads the open `descriptor` from its start to its end: stores the bytes
+/// counted in `Rules::size` and returns a digest of them (FNV-1a over the
+/// bytes, then the size mixed in), or 0 when a read failed.
+function digest(descriptor: u64): u64 {
+  let mut hash: u64 = 0xCBF29CE484222325;
+  let mut total: u64 = 0;
+
+  if (Sys::seek(descriptor, 0, Sys::SEEK_SET) != 0) {
+    return 0;
+  }
+
+  while (true) {
+    let got: i64 = Sys::read(descriptor, &mut Rules::chunk as *mut u8, 4096);
+
+    if (got < 0) {
+      return 0;
+    }
+
+    if (got == 0) {
+      break;
+    }
+
+    let mut index: u64 = 0;
+
+    while (index < got as u64) {
+      hash = (hash ^ (Rules::chunk[index] as u64)) * 0x100000001B3;
+      index += 1;
+    }
+
+    total += got as u64;
+  }
+
+  Rules::size = total;
+
+  return (hash ^ (total * 0x9E3779B97F4A7C15)) | 1;
+}
+
+/// `rules busy`: see the module header.
+function rulesBusy(path: *u8): u64 {
+  if (Sys::unlink(path) != 0 - Sys::EBUSY) {
+    return 24;
+  }
+
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  if (fd < 0) {
+    return 20;
+  }
+
+  let before: u64 = digest(fd as u64);
+  let size: u64 = Rules::size;
+
+  if (before == 0 || size < PAGE) {
+    return 26;
+  }
+
+  Sys::seek(fd as u64, 0, Sys::SEEK_SET);
+
+  if (Sys::write(fd as u64, "X" as *u8, 1) != 0 - Sys::EBUSY) {
+    return 21;
+  }
+
+  if (Sys::open(path, Sys::O_WRONLY | Sys::O_TRUNC, 0) != 0 - Sys::EBUSY) {
+    return 22;
+  }
+
+  if (Sys::truncate(fd as u64, 0) != 0 - Sys::EBUSY || Sys::truncate(fd as u64, size) != 0 - Sys::EBUSY || Sys::truncate(fd as u64, size + PAGE) != 0 - Sys::EBUSY) {
+    return 23;
+  }
+
+  if (Sys::mmap(PAGE, Sys::PROT_READ | Sys::PROT_WRITE, Sys::MAP_SHARED, fd as u64, 0) >= 0) {
+    return 25;
+  }
+
+  let viewed: i64 = Sys::mmap(PAGE, Sys::PROT_READ, Sys::MAP_PRIVATE, fd as u64, 0);
+
+  if (digest(fd as u64) != before || Rules::size != size || viewed <= 0 || peek(viewed as u64) != 0x7F || peek(viewed as u64 + 1) != 0x45) {
+    return 26;
+  }
+
+  Sys::munmap(viewed as u64, PAGE);
+  Sys::close(fd as u64);
+
+  if (Sys::unlink(path) != 0 - Sys::EBUSY) {
+    return 24;
+  }
+
+  return 0;
+}
+
+/// `rules free`: see the module header. Ends with the file removed.
+function rulesFree(path: *u8): u64 {
+  let fd: i64 = Sys::open(path, Sys::O_RDWR, 0);
+
+  if (fd < 0) {
+    return 30;
+  }
+
+  let before: u64 = digest(fd as u64);
+  let size: u64 = Rules::size;
+
+  if (before == 0 || size < PAGE) {
+    return 30;
+  }
+
+  // The last byte, written over itself.
+  Sys::seek(fd as u64, (size - 1) as i64, Sys::SEEK_SET);
+
+  let mut last: u8 = 0;
+
+  if (Sys::read(fd as u64, &mut last as *mut u8, 1) != 1 || Sys::seek(fd as u64, (size - 1) as i64, Sys::SEEK_SET) != (size - 1) as i64
+    || Sys::write(fd as u64, &last as *u8, 1) != 1 || digest(fd as u64) != before) {
+    return 30;
+  }
+
+  if (Sys::truncate(fd as u64, size) != 0 || digest(fd as u64) != before) {
+    return 31;
+  }
+
+  if (Sys::truncate(fd as u64, size - 1) != 0 || digest(fd as u64) == before || Rules::size != size - 1) {
+    return 32;
+  }
+
+  if (Sys::seek(fd as u64, (size - 1) as i64, Sys::SEEK_SET) != (size - 1) as i64 || Sys::write(fd as u64, &last as *u8, 1) != 1
+    || digest(fd as u64) != before || Rules::size != size) {
+    return 32;
+  }
+
+  let cut: i64 = Sys::open(path, Sys::O_WRONLY | Sys::O_TRUNC, 0);
+
+  if (cut < 0) {
+    return 33;
+  }
+
+  let emptied: i64 = Sys::open(path, Sys::O_RDONLY, 0);
+
+  if (emptied < 0 || digest(emptied as u64) == 0 || Rules::size != 0) {
+    return 33;
+  }
+
+  Sys::close(emptied as u64);
+  Sys::close(cut as u64);
+  Sys::close(fd as u64);
+
+  if (Sys::unlink(path) != 0 || Sys::open(path, Sys::O_RDONLY, 0) != 0 - Sys::ENOENT) {
+    return 34;
+  }
+
+  return 0;
+}
+
 /// The page of `/disk/vast` that `diskTouch` maps: the first one past 64 MiB.
 const DISK_PAGE: u64 = 16384;
 
@@ -756,6 +955,14 @@ function main(count: u64, values: *u64): u64 {
     let access: *u8 = Args::get(values, 2);
 
     return diskTouch(Args::get(values, 3), !modeIs(access, "read"), modeIs(access, "copy"));
+  }
+
+  if (count == 4 && modeIs(Args::get(values, 1), "rules")) {
+    return modeIs(Args::get(values, 2), "busy") ? rulesBusy(Args::get(values, 3)) : rulesFree(Args::get(values, 3));
+  }
+
+  if (count == 2 && modeIs(Args::get(values, 1), "hold")) {
+    return hold();
   }
 
   if (count > 1) {

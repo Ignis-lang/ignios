@@ -3,6 +3,7 @@
 #
 # Usage: diskgate.sh check IMAGE
 #        diskgate.sh check-persist IMAGE
+#        diskgate.sh check-copy IMAGE
 #        diskgate.sh clean IMAGE
 #        diskgate.sh record IMAGE SUMFILE
 #        diskgate.sh check IMAGE SUMFILE
@@ -33,8 +34,17 @@
 #     sub/deep  "deep\n"
 #
 # The seeded files (`hello.txt`, `dir/sub/note.txt`, `big`, `huge`, `vast`) must be as
-# `scripts/mkdiskroot.py` wrote them. Directory records whose inode number is 0
-# (removed names) are not listed.
+# `scripts/mkdiskroot.py` wrote them, and the seeded programs `hello` and
+# `fstest` the built ELF files (storage S6). Directory records whose inode
+# number is 0 (removed names) are not listed.
+#
+# The built ELF files are in the directory of the environment variable
+# ELF_DIR, `build/user` by default (`NAME.elf` for the program NAME).
+# `check-persist` also requires `/dir/copied`, the copy of `hello.elf` that
+# `scripts/twoboottest.sh` has the first boot's shell write, byte for byte.
+# `check-copy` is `check` for the boot of `scripts/shelltest.sh`, which leaves
+# `/copy`, a copy of `hello.elf` the typed session wrote with a redirection:
+# it must be there and equal to the ELF file.
 #
 # `clean IMAGE` checks the superblock state with `dumpe2fs -h`: "clean", as
 # after the sync of `reboot` or `shutdown` (a boot that QEMU's timeout ended
@@ -48,7 +58,7 @@
 set -u
 
 usage() {
-	echo "usage: diskgate.sh check IMAGE | check-persist IMAGE | clean IMAGE | record IMAGE SUMFILE | check IMAGE SUMFILE" >&2
+	echo "usage: diskgate.sh check IMAGE | check-persist IMAGE | check-copy IMAGE | clean IMAGE | record IMAGE SUMFILE | check IMAGE SUMFILE" >&2
 	exit 2
 }
 
@@ -57,6 +67,16 @@ usage() {
 
 action=$1
 image=$2
+elfs=${ELF_DIR:-$(dirname "$0")/../build/user}
+
+# Exits 1 unless the file PATH of the image is the file LOCAL byte for byte.
+same_bytes() {
+	debugfs -R "cat $1" "$image" > "$work/same.bytes" 2> /dev/null
+	if ! cmp -s "$work/same.bytes" "$2"; then
+		echo "disk gate: $1 in $image is not $2 byte for byte" >&2
+		exit 1
+	fi
+}
 
 # Prints the directory records of PATH in the image as "MODE NAME SIZE",
 # sorted, without `.`, `..` and records of removed names.
@@ -147,6 +167,9 @@ seeded() {
 		fi
 	done
 
+	same_bytes /hello "$elfs/hello.elf"
+	same_bytes /fstest "$elfs/fstest.elf"
+
 	# The `i_blocks` that `disktest` expects of `fstat` (D22).
 	for file in hello.txt:8 empty:0 big:128 huge:10264 vast:40; do
 		expect "the Blockcount of /${file%%:*}" "$(sectors "/${file%%:*}")" "${file##*:}"
@@ -186,7 +209,9 @@ content() {
 	filler=$(printf '%196s' '' | tr ' ' x)
 
 	if [ "$persist" = present ]; then
-		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 persist\n040755 sub')"
+		expect "the listing of /dir" "$(listing /dir)" \
+			"$(printf '040755 kept\n040755 left\n040755 persist\n040755 sub\n100644 copied %s' "$(wc -c < "$elfs/hello.elf")")"
+		same_bytes /dir/copied "$elfs/hello.elf"
 		expect "the links of /dir" "$(links /dir)" 6
 	else
 		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 sub')"
@@ -248,6 +273,17 @@ check-persist)
 	fi
 	content present
 	echo "disk gate: $image passed e2fsck -fn and holds the trees the tests left, /dir/persist too"
+	;;
+check-copy)
+	[ $# -eq 2 ] || usage
+	if ! e2fsck -fn "$image" > /dev/null 2>&1; then
+		echo "disk gate: e2fsck -fn $image failed, the file system is not clean" >&2
+		e2fsck -fn "$image" >&2
+		exit 1
+	fi
+	content absent
+	same_bytes /copy "$elfs/hello.elf"
+	echo "disk gate: $image passed e2fsck -fn and /copy is hello.elf byte for byte"
 	;;
 check)
 	[ $# -le 3 ] || usage

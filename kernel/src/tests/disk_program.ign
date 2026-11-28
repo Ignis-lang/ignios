@@ -1,0 +1,876 @@
+//!
+//! # Programs on the Data Disk Self-Test
+//!
+//! Checks that a program file on the ext2 disk mounted at `/disk` runs as one
+//! in the initramfs does (storage S6): loaded through the page cache, its
+//! pages read from the disk on first touch, with the rules of a running
+//! program's file and the failures of a program that cannot start.
+//!
+//! ## Overview
+//!
+//! The data disk's seeded image carries the programs `hello` and `fstest`,
+//! byte for byte the ELF files of `/bin` (`scripts/mkdiskroot.py`).
+//! `Tests::User::runDisk` calls `run` after `disktest` and its disk fault
+//! checks, and `main.ign` calls `runImages` right after `Tests::Eviction`.
+//! Both skip when the data disk is not the seeded image; what needs to create
+//! a file skips on a read-only mount (`make journaltest`).
+//!
+//! | Check          | What it proves                                                         |
+//! |----------------|------------------------------------------------------------------------|
+//! | seeded         | `/disk/hello one two`, `/disk/fstest` (7 pages and a bss of 6) and `/disk/fstest selfkill` end with the statuses of the programs of `/bin` (0, 0, 137), and nothing leaks: frames, block cache entries and disk pages counted together, reservations, process slots, open files, pipes |
+//! | refused        | `/disk/hello.txt` (not ELF), `/disk/dir` (a directory) and `/disk/nope` start nothing, as `/etc/motd`, `/etc` and `/nope` do; a copy of `hello` cut to 10, 100, 4096 and 12292 bytes, on the disk and in memory, is refused by the loader with the same error each (`TOO_SMALL`, `PROGRAM_HEADERS`, `NOTE`, `SEGMENT_FILE`), and `nativetest spawn-status` sees `INVALID`, `IS_DIRECTORY` and `NOT_FOUND` through `SPAWN` for them |
+//! | copied         | a copy of `hello` written to `/disk/copy` runs while its pages are dirty in the cache, then after `sync` and an eviction of every page (read back from the disk), with the same status, and the disk holds the bytes of `/bin/hello` |
+//! | demand         | `/disk/lazy`, 6 file pages, exits with 42 having read the header page and the text page only; `/disk/touch` reads one more page (a data page of the file) and has exactly 3 pages cached; the pages nothing touched are not in the cache; after the end every page goes (`evictDiskPages`) and the count of cached pages is back |
+//! | limit          | with the page cache limit lowered to 3 pages, `/disk/fstest` (7 pages) runs right, twice, the second time from the disk again; its pages stay cached over the limit while it runs and after, and go when evicted down to the limit; the limit is put back |
+//! | rules          | a copy of `mmtest` at `/disk/rules` runs while a second process of the same file is alive (`hold`), so the second spawn is allowed: `write`, `open` with `O_TRUNC`, `ftruncate` (three lengths) and `unlink` each give `-EBUSY`, a writable shared mapping is refused, and the file is the same after, also on the disk; once both ended every one works (`mmtest rules`) and the file is gone |
+//! | broken disk    | with the disk marked broken (`Virtio::Block::markBroken`) and nothing of `/disk/hello` cached, the program does not start: `startElfStatus` says `IO`, `Proc::Programs::run` starts nothing and `SPAWN` of it is the native status `IO`; with its header page cached and the disk broken after, it starts and ends with SIGBUS (135) at the first fault; with the disk back it runs with status 0 |
+//!
+//! `runImages`, with the VFS lock held as `Tests::Eviction` has it, works on
+//! the address spaces of the two free slots, as `Tests::ProgramImage` does,
+//! with the files on the disk: two spaces of `/disk/fstest` share the cache
+//! frame of their text, a private data write copies one page (the program
+//! image checks of `/bin/sh` and `/pit`, run on files of the disk), a program
+//! of the disk whose entry is in its data fails to load and gives everything
+//! back, and a load maps no page: only the header page is cached before the
+//! first touch.
+//!
+//! ```text
+//!   user: programs on /disk ran ... (run)
+//!   disk program: self-test ok ... (runImages)
+//!   disk program: self-test skipped, ...
+//! ```
+
+import Arch from "@arch";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Fs from "@fs";
+import Lib from "@lib";
+import Mm from "@mm";
+import Proc from "@proc";
+import Virtio from "@virtio";
+import _ from "./ext2";
+import _ from "./program_image";
+import _ from "./seeded";
+
+/// The counts a check compares before and after.
+@cLayout
+record DiskProgramCounters {
+  /// Free frames, block cache entries and cached disk pages together.
+  public frames: u64;
+
+  /// Reserved frames.
+  public reserved: u64;
+
+  /// Process slots in use.
+  public slots: u64;
+
+  /// Open files and pipes.
+  public files: u64;
+  public pipes: u64;
+
+  /// Heap bytes in use.
+  public heap: u64;
+}
+
+/// The checks.
+namespace Tests::DiskProgram {
+  /// 4 KiB.
+  const PAGE: u64 = 4096;
+
+  /// How far the heap's byte count may move over a check: less than any
+  /// structure it could leak.
+  const HEAP_SLACK: u64 = 64;
+
+  /// Pages of the cache `checkLimit` allows.
+  const LOW_LIMIT: u64 = 3;
+
+  /// The size of the hand-made programs `/disk/lazy` and `/disk/touch`: 6
+  /// pages. Page 0 holds the headers, page 1 the code, pages 2 to 4 a
+  /// read-only segment (every byte of page `p` is `0x30 + p`) and page 5 the
+  /// file bytes of a data segment with two bss pages after them.
+  const LAZY_SIZE: u64 = 0x6000;
+
+  /// Where the segments of the hand-made programs lie in the file and in
+  /// memory.
+  const LAZY_TEXT_OFFSET: u64 = 0x1000;
+  const LAZY_TEXT_ADDRESS: u64 = 0x400000;
+  const LAZY_RODATA_OFFSET: u64 = 0x2000;
+  const LAZY_RODATA_ADDRESS: u64 = 0x401000;
+  const LAZY_DATA_OFFSET: u64 = 0x5000;
+  const LAZY_DATA_ADDRESS: u64 = 0x404000;
+
+  /// The exit status of `/disk/lazy`, and of `/disk/touch`: the low byte of
+  /// the bytes of file page 3. 128 plus 7 (SIGBUS) is `KILLED_BY_BUS`.
+  const LAZY_STATUS: u64 = 42;
+  const TOUCH_STATUS: u64 = 0x33;
+  const KILLED_BY_BUS: u64 = 135;
+
+  /// The machine code of `/disk/lazy`: `mov eax, 60; mov edi, 42; syscall`,
+  /// `exit(42)`.
+  const LAZY_CODE: u64 = 0;
+
+  /// The machine code of `/disk/touch`: `mov edi, [0x402000]; mov eax, 60;
+  /// syscall`: `exit` with the first four bytes of file page 3
+  /// (`0x33333333`, kept to 8 bits).
+  const TOUCH_CODE: u64 = 1;
+
+  /// Takes the counts now into `into`.
+  function take(into: *mut DiskProgramCounters): void {
+    (*into).frames = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    (*into).reserved = Mm::Pmm::reservedFrameCount();
+    (*into).slots = Proc::Process::usedSlots();
+    (*into).files = Fs::Files::liveCount();
+    (*into).pipes = Fs::Pipes::liveCount();
+    (*into).heap = Mm::Heap::allocatedBytes();
+  }
+
+  /// Panics with `what` unless the counts are as in `before`, the heap's
+  /// within `HEAP_SLACK`.
+  function expectCounters(before: *DiskProgramCounters, what: str): void {
+    let mut now: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+
+    take(&mut now as *mut DiskProgramCounters);
+
+    let moved: u64 = now.heap > (*before).heap ? now.heap - (*before).heap : (*before).heap - now.heap;
+
+    if (now.frames != (*before).frames || now.reserved != (*before).reserved || now.slots != (*before).slots
+      || now.files != (*before).files || now.pipes != (*before).pipes || moved > HEAP_SLACK) {
+      Drivers::Console::write("disk program self-test: ");
+      Drivers::Console::write(what);
+      Drivers::Console::write(": frames ");
+      Drivers::Console::writeDecimal((*before).frames);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.frames);
+      Drivers::Console::write(", reserved ");
+      Drivers::Console::writeDecimal((*before).reserved);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.reserved);
+      Drivers::Console::write(", slots ");
+      Drivers::Console::writeDecimal((*before).slots);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.slots);
+      Drivers::Console::write(", open files ");
+      Drivers::Console::writeDecimal((*before).files);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.files);
+      Drivers::Console::write(", pipes ");
+      Drivers::Console::writeDecimal((*before).pipes);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.pipes);
+      Drivers::Console::write(", heap ");
+      Drivers::Console::writeDecimal((*before).heap);
+      Drivers::Console::write(" -> ");
+      Drivers::Console::writeDecimal(now.heap);
+      Drivers::Console::writeLine("");
+      @panic("disk program self-test: a check leaked frames, reservations, process slots, open files, pipes or heap memory");
+    }
+  }
+
+  /// Panics with `what` unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("disk program self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("disk program self-test: a check failed");
+    }
+  }
+
+  /// Panics with `what` unless `got` is `wanted`, after printing both.
+  function expectNumber(got: u64, wanted: u64, what: str): void {
+    if (got != wanted) {
+      Drivers::Console::write("disk program self-test: ");
+      Drivers::Console::write(what);
+      Drivers::Console::write(": got ");
+      Drivers::Console::writeDecimal(got);
+      Drivers::Console::write(", expected ");
+      Drivers::Console::writeDecimal(wanted);
+      Drivers::Console::writeLine("");
+      @panic("disk program self-test: a number was not the expected one");
+    }
+  }
+
+  /// Runs `line` and panics unless it ends with `status`.
+  function expectStatus(line: str, status: u64): void {
+    let result: u64 = Proc::Programs::runNamed(line);
+
+    if (result != status) {
+      Drivers::Console::write("disk program self-test: ");
+      Drivers::Console::write(line);
+      Drivers::Console::write(" ended with ");
+      Drivers::Console::writeDecimal(result);
+      Drivers::Console::write(", expected ");
+      Drivers::Console::writeDecimal(status);
+      Drivers::Console::writeLine("");
+      @panic("disk program self-test: a program ended with another status");
+    }
+  }
+
+  /// The length of the NUL-terminated `text`.
+  function lengthOf(text: str): u64 {
+    let mut length: u64 = 0;
+
+    while (*(text as *u8 + length) != 0) {
+      length += 1;
+    }
+
+    return length;
+  }
+
+  /// The node at the absolute `path`, or null.
+  function find(path: str): *mut Fs::Node {
+    let mut node: *mut Fs::Node = null;
+
+    Fs::Vfs::lock();
+
+    if (Fs::Vfs::lookup(Fs::Vfs::root(), path as *u8, lengthOf(path), &mut node as *mut *mut Fs::Node) != Fs::Vfs::OK) {
+      node = null;
+    }
+
+    Fs::Vfs::unlock();
+
+    return node;
+  }
+
+  /// The node at `path`; panics when it is missing.
+  function findOrPanic(path: str): *mut Fs::Node {
+    let node: *mut Fs::Node = find(path);
+
+    must(node != null, "a file of the check is missing");
+
+    return node;
+  }
+
+  /// Removes the file at `path` when it is there.
+  function removeIfThere(path: str): void {
+    let node: *mut Fs::Node = find(path);
+
+    if (node != null) {
+      Fs::Vfs::lock();
+      must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "a file of the check could not be removed");
+      Fs::Vfs::unlock();
+    }
+  }
+
+  /// Makes the file `name` (no slash) in directory `directory` hold the
+  /// `size` bytes at `bytes` and returns its node. `path` is its absolute
+  /// path: a file of that name is removed first. The data of a disk file
+  /// stays dirty in the cache until a sync.
+  function writeFile(directory: *mut Fs::Node, path: str, name: str, bytes: *u8, size: u64): *mut Fs::Node {
+    let mut node: *mut Fs::Node = null;
+
+    removeIfThere(path);
+    Fs::Vfs::lock();
+    must(Fs::Vfs::create(directory, name as *u8, lengthOf(name), Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "a file could not be created");
+    must(Fs::Vfs::write(node, 0, bytes, size) == Fs::Vfs::OK, "a file could not be written");
+    Fs::Vfs::unlock();
+
+    return node;
+  }
+
+  /// Copies the whole file at `path` to a new heap block and returns it;
+  /// the size goes to `size`.
+  function readFile(path: str, size: *mut u64): *mut u8 {
+    let node: *mut Fs::Node = findOrPanic(path);
+    let mut copied: u64 = 0;
+
+    Fs::Vfs::lock();
+
+    let length: u64 = (*node).size;
+    let bytes: *mut u8 = Mm::Heap::allocate(length, 16);
+
+    must(bytes != null, "no heap for a program file");
+    must(Fs::Vfs::read(node, 0, bytes, length, &mut copied as *mut u64) == Fs::Vfs::OK && copied == length, "a program file could not be read");
+    Fs::Vfs::unlock();
+
+    *size = length;
+
+    return bytes;
+  }
+
+  /// Syncs the disk and drops every page of a disk file that no mapping
+  /// holds from the page cache, so the next touch reads the disk.
+  function settle(): void {
+    Fs::Vfs::lock();
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the disk could not be synced");
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the page cache could not be emptied");
+    Fs::Vfs::unlock();
+  }
+
+  /// The cache frames the file `node` holds.
+  function cachedPages(node: *mut Fs::Node): u64 {
+    let mut count: u64 = 0;
+    let mut page: u64 = 0;
+
+    Fs::Vfs::lock();
+
+    while (page < (*node).cachePages) {
+      if (Fs::Vfs::cachedFrame(node, page) != 0) {
+        count += 1;
+      }
+
+      page += 1;
+    }
+
+    Fs::Vfs::unlock();
+
+    return count;
+  }
+
+  /// True when file page `page` of `node` is in the cache.
+  function isCached(node: *mut Fs::Node, page: u64): boolean {
+    Fs::Vfs::lock();
+
+    let cached: boolean = Fs::Vfs::cachedFrame(node, page) != 0;
+
+    Fs::Vfs::unlock();
+
+    return cached;
+  }
+
+  /// True when the file at `path` is the `size` bytes at `bytes`, read
+  /// through the page cache.
+  function fileIs(path: str, bytes: *u8, size: u64): boolean {
+    let mut found: u64 = 0;
+    let read: *mut u8 = readFile(path, &mut found as *mut u64);
+    let mut same: boolean = found == size;
+    let mut index: u64 = 0;
+
+    while (same && index < size) {
+      same = *(read + index) == *(bytes + index);
+      index += 1;
+    }
+
+    Mm::Heap::free(read);
+
+    return same;
+  }
+
+  /// Removes the directory at `path` that a test program left, with the
+  /// files in it.
+  function removeTree(path: str): void {
+    let node: *mut Fs::Node = findOrPanic(path);
+
+    Fs::Vfs::lock();
+
+    while ((*node).firstChild != null) {
+      Fs::Vfs::remove((*node).firstChild);
+    }
+
+    Fs::Vfs::remove(node);
+    Fs::Vfs::unlock();
+  }
+
+  /// Runs the checks that need processes. `disk` is the index of the data
+  /// disk. Panics on the first violation.
+  function run(disk: u64): void {
+    let readWrite: boolean = !Fs::Vfs::isReadOnly(Fs::Mount::node());
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+    checkSeeded();
+    checkRefused(readWrite);
+    checkBrokenDisk(disk);
+    checkLimit();
+
+    if (readWrite) {
+      checkCopied();
+      checkDemand();
+      checkRules();
+    }
+
+    settle();
+
+    Fs::Vfs::lock();
+
+    let dirty: u64 = Fs::Vfs::dirtyPageCount();
+
+    Fs::Vfs::unlock();
+
+    must(dirty == 0, "a dirty page is left");
+    expectCounters(&before as *DiskProgramCounters, "the whole run");
+
+    if (readWrite) {
+      Drivers::Console::writeLine("user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before and after its pages were written, programs of 6 pages that read 2 and 3 of them, fstest over a page cache limit of 3 pages, the rules of a running program's file (-EBUSY for write, O_TRUNC, ftruncate and unlink, a second spawn allowed), a disk that failed at the start (EIO) and at a later fault (SIGBUS), and every failure of a file that is not a program");
+    } else {
+      Drivers::Console::writeLine("user: programs on /disk ran as those of /bin do on a read-only mount: hello and fstest from the image, fstest over a page cache limit of 3 pages, a disk that failed at the start (EIO) and at a later fault (SIGBUS), and every failure of a file that is not a program");
+    }
+  }
+
+  /// `hello` and `fstest` of the image end as the ones of `/bin` do.
+  function checkSeeded(): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+
+    take(&mut before as *mut DiskProgramCounters);
+    expectStatus("hello one two", 0);
+    expectStatus("/disk/hello one two", 0);
+    expectStatus("fstest selfkill", Proc::Process::KILLED);
+    expectStatus("/disk/fstest selfkill", Proc::Process::KILLED);
+    expectStatus("/disk/fstest", 0);
+    removeTree("/fstest");
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "the seeded programs");
+  }
+
+  /// What `Proc::Elf::load` says about `node`, in a throw-away address
+  /// space.
+  function loadError(node: *mut Fs::Node): u64 {
+    let root: u64 = Mm::AddressSpace::create();
+
+    must(root != Mm::Pmm::NO_FRAME, "no address space for a load");
+
+    let mut loaded: Proc::LoadedImage = Proc::LoadedImage { entry: 0, segments: 0, pages: 0, abi: 0 };
+    let mut staged: Proc::StagedImage = Proc::StagedImage { table: 0, count: 0 };
+    let error: u64 = Proc::Elf::load(node, root, &mut staged as *mut Proc::StagedImage, &mut loaded as *mut Proc::LoadedImage);
+
+    Proc::Memory::dropStaged(&mut staged as *mut Proc::StagedImage);
+    Mm::AddressSpace::destroy(root);
+
+    return error;
+  }
+
+  /// The `size` bytes at `bytes` (`/bin/hello` cut short) written as `/cut`
+  /// in memory and, on a read-write mount, as `/disk/cut`: the loader gives
+  /// `wanted` for both, and `SPAWN` the native status `INVALID` (8).
+  function expectCutRefused(bytes: *u8, size: u64, wanted: u64, readWrite: boolean): void {
+    let memory: *mut Fs::Node = writeFile(Fs::Vfs::root(), "/cut", "cut", bytes, size);
+
+    expectNumber(loadError(memory), wanted, "the loader error for a cut program in memory");
+    expectStatus("nativetest spawn-status /cut 8", 0);
+
+    if (readWrite) {
+      let onDisk: *mut Fs::Node = writeFile(Fs::Mount::node(), "/disk/cut", "cut", bytes, size);
+
+      settle();
+      expectNumber(loadError(onDisk), wanted, "the loader error for a cut program on the disk");
+      must((*onDisk).images == 0 && (*onDisk).mappings == 0, "a refused program kept its file busy");
+      expectStatus("nativetest spawn-status /disk/cut 8", 0);
+      removeIfThere("/disk/cut");
+    }
+
+    removeIfThere("/cut");
+  }
+
+  /// What is not a program starts nothing from `/disk`, as from `/bin` or
+  /// `/`, with the same statuses, and keeps nothing.
+  function checkRefused(readWrite: boolean): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+
+    take(&mut before as *mut DiskProgramCounters);
+
+    // The kernel's own refusal: no process, a reason on the console.
+    must(Proc::Programs::runNamed("/disk/hello.txt") == Proc::Process::NO_PROCESS, "a text file started from /disk");
+    must(Proc::Programs::runNamed("/disk/dir") == Proc::Process::NO_PROCESS, "a directory started from /disk");
+    must(Proc::Programs::runNamed("/disk/nope") == Proc::Process::NO_PROCESS, "a missing file started from /disk");
+
+    // The same through `SPAWN`: INVALID (8), IS_DIRECTORY (3), NOT_FOUND (1).
+    expectStatus("nativetest spawn-status /disk/hello.txt 8", 0);
+    expectStatus("nativetest spawn-status /disk/dir 3", 0);
+    expectStatus("nativetest spawn-status /disk/nope 1", 0);
+
+    let mut size: u64 = 0;
+    let hello: *mut u8 = readFile("/bin/hello", &mut size as *mut u64);
+
+    expectCutRefused(hello as *u8, 10, Proc::Elf::ERR_TOO_SMALL, readWrite);
+    expectCutRefused(hello as *u8, 100, Proc::Elf::ERR_PROGRAM_HEADERS, readWrite);
+    expectCutRefused(hello as *u8, 4096, Proc::Elf::ERR_NOTE, readWrite);
+
+    // The data segment of hello starts at 12288 with 8 file bytes: 4 are left.
+    expectCutRefused(hello as *u8, 12292, Proc::Elf::ERR_SEGMENT_FILE, readWrite);
+    Mm::Heap::free(hello);
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "the refused files");
+  }
+
+  /// A program of the image whose pages cannot be read does not start with
+  /// the errno of a failed read, or ends with SIGBUS at a later fault.
+  function checkBrokenDisk(disk: u64): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+    let node: *mut Fs::Node = findOrPanic("/disk/hello");
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+    must(cachedPages(node) == 0, "a page of hello is cached after settle");
+
+    // Nothing of hello is cached: the loader cannot read its header.
+    Virtio::Block::markBroken(disk, true);
+
+    let started: u64 = Proc::Programs::runNamed("/disk/hello one two");
+    let mut failure: u64 = Fs::Vfs::OK;
+
+    Fs::Vfs::lock();
+    Fs::Vfs::pin(node);
+    Fs::Vfs::unlock();
+
+    let direct: u64 = Proc::Process::startElfStatus(node, "hello\0" as *u8, 6, 1, Fs::Vfs::root(), null, &mut failure as *mut u64);
+
+    Fs::Vfs::lock();
+    Fs::Vfs::unpin(node);
+    Fs::Vfs::unlock();
+    expectStatus("nativetest spawn-status /disk/hello 21", 0);
+    Virtio::Block::markBroken(disk, false);
+    must(started == Proc::Process::NO_PROCESS && direct == Proc::Process::NO_PROCESS, "a program whose header could not be read started");
+    expectNumber(failure, Fs::Vfs::IO, "the status of a program whose header could not be read");
+    expectCounters(&before as *DiskProgramCounters, "a program that could not be read at the start");
+
+    // The header page and the page of the note of `hello` (file page 2) are
+    // cached: it starts, and its first fetch fails.
+    Fs::Vfs::lock();
+    must(Fs::Vfs::pageFrame(node, 0) != Mm::Pmm::NO_FRAME && Fs::Vfs::pageFrame(node, 2) != Mm::Pmm::NO_FRAME, "the header page or the note page of hello could not be read");
+    Fs::Vfs::unlock();
+    Virtio::Block::markBroken(disk, true);
+
+    let ended: u64 = Proc::Programs::runNamed("/disk/hello one two");
+
+    Virtio::Block::markBroken(disk, false);
+    expectNumber(ended, KILLED_BY_BUS, "hello with a disk that failed at its first fetch");
+    must((*node).images == 0 && (*node).mappings == 0, "a program killed by a failed read kept its file busy");
+
+    // The same for a Linux program, which has no note: only its header page.
+    let linux: *mut Fs::Node = findOrPanic("/disk/fstest");
+
+    settle();
+    Fs::Vfs::lock();
+    must(Fs::Vfs::pageFrame(linux, 0) != Mm::Pmm::NO_FRAME, "the header page of fstest could not be read");
+    Fs::Vfs::unlock();
+    Virtio::Block::markBroken(disk, true);
+
+    let linuxEnded: u64 = Proc::Programs::runNamed("/disk/fstest");
+
+    Virtio::Block::markBroken(disk, false);
+    expectNumber(linuxEnded, KILLED_BY_BUS, "fstest with a disk that failed at its first fetch");
+    must((*linux).images == 0 && (*linux).mappings == 0, "a program killed by a failed read kept its file busy");
+
+    // With the disk back the same files run.
+    expectStatus("/disk/hello one two", 0);
+    expectStatus("/disk/fstest selfkill", Proc::Process::KILLED);
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "a program that could not be read at a fault");
+  }
+
+  /// `fstest`, 7 pages of file, under a page cache limit of `LOW_LIMIT`.
+  function checkLimit(): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+    let node: *mut Fs::Node = findOrPanic("/disk/fstest");
+    let normal: u64 = Fs::Vfs::diskPageLimit();
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+    must((*node).size / PAGE >= 2 * LOW_LIMIT, "fstest is not much larger than the lowered limit");
+    Fs::Vfs::setDiskPageLimit(LOW_LIMIT);
+    expectStatus("/disk/fstest", 0);
+    removeTree("/fstest");
+
+    let held: u64 = Fs::Vfs::cachedDiskPages();
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::evictDiskPages(LOW_LIMIT) == Fs::Vfs::OK, "the pages of fstest could not be evicted down to the limit");
+    must(Fs::Vfs::cachedDiskPages() <= LOW_LIMIT, "the pages of an ended program stayed over the limit");
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the pages of fstest could not be evicted");
+    Fs::Vfs::unlock();
+    must(cachedPages(node) == 0, "a page of fstest stayed cached");
+
+    // The second run reads everything from the disk again.
+    expectStatus("/disk/fstest", 0);
+    removeTree("/fstest");
+    Fs::Vfs::setDiskPageLimit(normal);
+    must(held > LOW_LIMIT, "fstest did not hold more pages than the limit while it ran");
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "fstest over a lowered page cache limit");
+  }
+
+  /// A copy of `hello` runs while its pages are dirty in the cache and after
+  /// they were written and evicted.
+  function checkCopied(): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+    let mut size: u64 = 0;
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+
+    let hello: *mut u8 = readFile("/bin/hello", &mut size as *mut u64);
+    let copy: *mut Fs::Node = writeFile(Fs::Mount::node(), "/disk/copy", "copy", hello as *u8, size);
+
+    Fs::Vfs::lock();
+
+    let dirty: u64 = Fs::Vfs::dirtyPageCount();
+
+    Fs::Vfs::unlock();
+
+    must(dirty > 0 && (*copy).size == size, "the copy of hello is not dirty in the cache");
+    expectStatus("/disk/copy one two", 0);
+    settle();
+    must(cachedPages(copy) == 0, "a page of the copy stayed cached");
+    expectStatus("/disk/copy one two", 0);
+    settle();
+    must(fileIs("/disk/copy", hello as *u8, size), "the copy of hello is not what was written");
+    Mm::Heap::free(hello);
+    removeIfThere("/disk/copy");
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "a copied program");
+  }
+
+  /// The image of a program of `LAZY_SIZE` bytes whose code is `LAZY_CODE` or
+  /// `TOUCH_CODE`.
+  function lazyImage(code: u64): *mut u8 {
+    let image: *mut u8 = Mm::Heap::allocate(LAZY_SIZE, 16);
+
+    must(image != null, "no heap for a program");
+    Lib::Mem::fill(image, 0, LAZY_SIZE);
+
+    let mut codeBytes: u64 = 12;
+
+    if (code == LAZY_CODE) {
+      Tests::ProgramImage::put(image, LAZY_TEXT_OFFSET, 0x2abf0000003cb8, 8);
+      Tests::ProgramImage::put(image, LAZY_TEXT_OFFSET + 8, 0x50f0000, 4);
+    } else {
+      codeBytes = 14;
+      Tests::ProgramImage::put(image, LAZY_TEXT_OFFSET, 0xb800402000253c8b, 8);
+      Tests::ProgramImage::put(image, LAZY_TEXT_OFFSET + 8, 0x50f0000003c, 6);
+    }
+
+    let mut page: u64 = 2;
+
+    while (page < 6) {
+      Lib::Mem::fill(image + page * PAGE, (0x30 + page) as i32, PAGE);
+      page += 1;
+    }
+
+    Tests::ProgramImage::put(image, 0, 0x464C457F, 4);
+    Tests::ProgramImage::put(image, 4, 0x010102, 3);
+    Tests::ProgramImage::put(image, 16, 2, 2);
+    Tests::ProgramImage::put(image, 18, 62, 2);
+    Tests::ProgramImage::put(image, 20, 1, 4);
+    Tests::ProgramImage::put(image, 24, LAZY_TEXT_ADDRESS, 8);
+    Tests::ProgramImage::put(image, 32, 64, 8);
+    Tests::ProgramImage::put(image, 52, 64, 2);
+    Tests::ProgramImage::put(image, 54, 56, 2);
+    Tests::ProgramImage::put(image, 56, 3, 2);
+    Tests::ProgramImage::putSegment(image, 64, 5, LAZY_TEXT_OFFSET, LAZY_TEXT_ADDRESS, codeBytes, codeBytes);
+    Tests::ProgramImage::putSegment(image, 120, 4, LAZY_RODATA_OFFSET, LAZY_RODATA_ADDRESS, 3 * PAGE, 3 * PAGE);
+    Tests::ProgramImage::putSegment(image, 176, 6, LAZY_DATA_OFFSET, LAZY_DATA_ADDRESS, PAGE, 3 * PAGE);
+
+    return image;
+  }
+
+  /// Writes the hand-made program `name` on the disk, synced and out of the
+  /// cache, and returns its node.
+  function lazyProgram(path: str, name: str, code: u64): *mut Fs::Node {
+    let image: *mut u8 = lazyImage(code);
+    let node: *mut Fs::Node = writeFile(Fs::Mount::node(), path, name, image as *u8, LAZY_SIZE);
+
+    Mm::Heap::free(image);
+    settle();
+    must(cachedPages(node) == 0, "a page of a new program is cached after settle");
+
+    return node;
+  }
+
+  /// A page of a program is read from the disk when it is touched, and only
+  /// then.
+  function checkDemand(): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+
+    let lazy: *mut Fs::Node = lazyProgram("/disk/lazy", "lazy", LAZY_CODE);
+    let touch: *mut Fs::Node = lazyProgram("/disk/touch", "touch", TOUCH_CODE);
+    let base: u64 = Fs::Vfs::cachedDiskPages();
+
+    // The header page (read by the loader) and the page of the code (the
+    // first fetch): nothing else.
+    expectStatus("/disk/lazy", LAZY_STATUS);
+    must(isCached(lazy, 0) && isCached(lazy, 1), "the header page or the code page of lazy was not read");
+    must(!isCached(lazy, 2) && !isCached(lazy, 3) && !isCached(lazy, 4) && !isCached(lazy, 5), "a page of lazy nothing touched was read");
+    must(cachedPages(lazy) == 2 && Fs::Vfs::cachedDiskPages() == base + 2, "lazy holds other pages than its header and its code");
+
+    // One data page of the file more: file page 3, read by the program.
+    expectStatus("/disk/touch", TOUCH_STATUS);
+    must(isCached(touch, 0) && isCached(touch, 1) && isCached(touch, 3), "touch did not read the pages it used");
+    must(!isCached(touch, 2) && !isCached(touch, 4) && !isCached(touch, 5), "a page of touch nothing touched was read");
+    must(cachedPages(touch) == 3 && Fs::Vfs::cachedDiskPages() == base + 5, "touch holds other pages than the three it used");
+
+    // The ended programs hold no page: they go, and the count falls.
+    Fs::Vfs::lock();
+    must(Fs::Vfs::evictDiskPages(base) == Fs::Vfs::OK && Fs::Vfs::cachedDiskPages() == base, "the pages of the ended programs were not evictable");
+    Fs::Vfs::unlock();
+    must(cachedPages(lazy) == 0 && cachedPages(touch) == 0, "a page of an ended program stayed in the cache");
+
+    removeIfThere("/disk/lazy");
+    removeIfThere("/disk/touch");
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "the hand-made programs");
+  }
+
+  /// A copy of `mmtest` at `/disk/rules` is the file of a running program:
+  /// `mmtest rules busy` runs as that copy while another process of it is
+  /// alive (`hold`) and finds every change refused with `-EBUSY`; once both
+  /// ended `mmtest rules free` finds every one allowed.
+  function checkRules(): void {
+    let mut before: DiskProgramCounters = DiskProgramCounters { frames: 0, reserved: 0, slots: 0, files: 0, pipes: 0, heap: 0 };
+    let mut size: u64 = 0;
+
+    settle();
+    take(&mut before as *mut DiskProgramCounters);
+
+    let original: *mut u8 = readFile("/bin/mmtest", &mut size as *mut u64);
+    let node: *mut Fs::Node = writeFile(Fs::Mount::node(), "/disk/rules", "rules", original as *u8, size);
+
+    settle();
+
+    // The first process of the file stays alive; the second is `rules busy`.
+    let holder: u64 = Proc::Programs::start("/disk/rules\0hold\0" as *u8, 17, 2);
+
+    must(holder != Proc::Process::NO_PROCESS, "a program could not be started from /disk");
+    must(Proc::Process::stateOf(holder) == Proc::Process::RUNNING && (*node).images > 0, "the first process of the copy is not running");
+    expectStatus("/disk/rules rules busy /disk/rules", 0);
+    must(Proc::Process::stateOf(holder) == Proc::Process::RUNNING, "the first process of the copy ended early");
+    must(Proc::Process::kill(holder) == Proc::Process::KILL_OK && Proc::Process::wait(holder) == Proc::Process::KILLED, "the first process of the copy was not killed");
+    must((*node).images == 0 && (*node).mappings == 0, "the ended processes kept their file busy");
+
+    // The disk holds the file as it was.
+    settle();
+    must(fileIs("/disk/rules", original as *u8, size), "a refused change reached the file on the disk");
+
+    expectStatus("mmtest rules free /disk/rules", 0);
+    must(find("/disk/rules") == null, "the file of an ended program was not removed");
+    Mm::Heap::free(original);
+    settle();
+    expectCounters(&before as *DiskProgramCounters, "the rules of a running program's file");
+  }
+
+  /// Runs the checks on address spaces, right after `Tests::Eviction`, with
+  /// interrupts on (the driver sleeps on its interrupt) and the VFS lock held
+  /// but for the one start of a process. Panics on the first violation.
+  function runImages(): void {
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("disk program: self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    if (!Tests::Seeded::isSeeded(Fs::Mount::findDisk())) {
+      Drivers::Console::writeLine("disk program: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
+
+    if (Fs::Vfs::isReadOnly(Fs::Mount::node())) {
+      Drivers::Console::writeLine("disk program: self-test skipped, the data disk mounts read-only");
+      return;
+    }
+
+    Arch::Cpu::enableInterrupts();
+
+    // The region tables, the staging and the cache tables come from the heap:
+    // make it big enough first so it does not grow inside a count.
+    Mm::Heap::free(Mm::Heap::allocate(65536, 16));
+    Proc::Memory::reset(Tests::ProgramImage::SLOT_A);
+    Proc::Memory::reset(Tests::ProgramImage::SLOT_B);
+
+    Fs::Vfs::lock();
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
+    let mut fstest: *mut Fs::Node = null;
+
+    must(Fs::Vfs::lookup(Fs::Vfs::root(), "/disk/fstest" as *u8, 12, &mut fstest as *mut *mut Fs::Node) == Fs::Vfs::OK, "/disk/fstest is missing");
+
+    // Two spaces of a program of the disk: the text is the cache frame of
+    // both, the bss reads zero, the file is busy, and free again after.
+    Tests::ProgramImage::checkSharedText(fstest);
+    must(cachedPagesLocked(fstest) > 0 && (*fstest).images == 0, "fstest has no page cached or kept an image after its spaces ended");
+
+    let program: *mut Fs::Node = Tests::ProgramImage::createProgramIn(Fs::Mount::node(), "pit", 3, Tests::ProgramImage::TEXT_ADDRESS);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK && cachedPagesLocked(program) == 0, "the test program is cached after a sync and an eviction");
+    checkLoadIsLazy(program);
+
+    Tests::ProgramImage::checkPrivateData(program);
+
+    // A program with its entry in its data starts nothing and gives
+    // everything back; the starting takes the process table lock, which
+    // ranks below the VFS lock.
+    let broken: *mut Fs::Node = Tests::ProgramImage::createProgramIn(Fs::Mount::node(), "pitbad", 6, Tests::ProgramImage::DATA_ADDRESS);
+
+    Fs::Vfs::unlock();
+    checkFailedDiskLoad(broken);
+    Fs::Vfs::lock();
+
+    must(Fs::Vfs::remove(program) == Fs::Vfs::OK, "the test program could not be removed from the disk after teardown");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK, "the cache could not be emptied");
+    must(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages() == freeBefore && Mm::Pmm::reservedFrameCount() == reservedBefore, "frames or reservations leaked");
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    Drivers::Console::writeLine("disk program: self-test ok, two spaces of /disk/fstest share their text frames, a load reads the header page only and a touch one page, a private write copies one page, the program's file is busy while it runs and free after, a failed load gives everything back");
+  }
+
+  /// The pages of a program of the disk are read when touched: the load
+  /// reads the header page and nothing else, the first fetch the text page,
+  /// a read of a data page that one, and the other pages stay on the disk.
+  /// Once the space ends every page is evictable. The lock is held and
+  /// nothing of `program` is cached.
+  function checkLoadIsLazy(program: *mut Fs::Node): void {
+    let base: u64 = Fs::Vfs::cachedDiskPages();
+    let root: u64 = Tests::ProgramImage::createSpace();
+    let entry: u64 = Tests::ProgramImage::loadInto(program, root, Tests::ProgramImage::SLOT_A);
+
+    must(Fs::Vfs::cachedFrame(program, 0) != 0 && cachedPagesLocked(program) == 1 && Fs::Vfs::cachedDiskPages() == base + 1, "the load of a program of the disk read more than its header page");
+
+    Tests::ProgramImage::resolveOrPanic(Tests::ProgramImage::SLOT_A, root, entry, Proc::Memory::EXECUTE);
+    must(Fs::Vfs::cachedFrame(program, 1) != 0 && cachedPagesLocked(program) == 2, "the first fetch did not read the text page alone");
+
+    Tests::ProgramImage::resolveOrPanic(Tests::ProgramImage::SLOT_A, root, Tests::ProgramImage::DATA_ADDRESS, Proc::Memory::READ);
+    must(Fs::Vfs::cachedFrame(program, 3) != 0 && Fs::Vfs::cachedFrame(program, 2) == 0 && Fs::Vfs::cachedFrame(program, 4) == 0 && Fs::Vfs::cachedFrame(program, 5) == 0
+      && cachedPagesLocked(program) == 3 && Fs::Vfs::cachedDiskPages() == base + 3, "a page of the program nothing touched was read");
+
+    // Mapped pages cannot go while the space lives; the others can.
+    must(Fs::Vfs::evictDiskPages(0) == Fs::Vfs::OK && cachedPagesLocked(program) == 2, "the page cache dropped a page a program maps, or kept one it does not");
+    Tests::ProgramImage::endSpace(Tests::ProgramImage::SLOT_A, root);
+    must(Fs::Vfs::evictDiskPages(base) == Fs::Vfs::OK && cachedPagesLocked(program) == 0 && Fs::Vfs::cachedDiskPages() == base, "the pages of the ended program were not evictable");
+  }
+
+  /// The cache frames of `node`, with the lock held.
+  function cachedPagesLocked(node: *mut Fs::Node): u64 {
+    let mut count: u64 = 0;
+    let mut page: u64 = 0;
+
+    while (page < (*node).cachePages) {
+      if (Fs::Vfs::cachedFrame(node, page) != 0) {
+        count += 1;
+      }
+
+      page += 1;
+    }
+
+    return count;
+  }
+
+  /// A program of the disk whose entry lies in its data fails to load after
+  /// its segments were staged and gives everything back, and its file can
+  /// be removed. The lock is not held.
+  function checkFailedDiskLoad(broken: *mut Fs::Node): void {
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages();
+    let reservedBefore: u64 = Mm::Pmm::reservedFrameCount();
+    let mut failure: u64 = Fs::Vfs::OK;
+
+    Fs::Vfs::lock();
+    Fs::Vfs::pin(broken);
+    Fs::Vfs::unlock();
+
+    let started: u64 = Proc::Process::startElfStatus(broken, "pitbad" as *u8, 7, 1, Fs::Vfs::root(), null, &mut failure as *mut u64);
+
+    Fs::Vfs::lock();
+    Fs::Vfs::unpin(broken);
+    Fs::Vfs::unlock();
+    must(started == Proc::Process::NO_PROCESS, "a program of the disk whose entry is in its data started");
+    expectNumber(failure, Fs::Vfs::INVALID, "the status of a program of the disk whose entry is in its data");
+    must(Mm::Pmm::reservedFrameCount() == reservedBefore, "a failed load of a program of the disk kept reservations");
+
+    Fs::Vfs::lock();
+    must(Mm::Pmm::freeFrameCount() + Dev::Blocks::cachedCount() + Fs::Vfs::cachedDiskPages() == freeBefore, "a failed load of a program of the disk kept frames");
+    must((*broken).mappings == 0 && (*broken).images == 0 && Fs::Vfs::remove(broken) == Fs::Vfs::OK, "a failed load of a program of the disk kept its node counts");
+    Fs::Vfs::unlock();
+  }
+}

@@ -319,6 +319,12 @@ namespace Tests::ProgramImage {
   /// entry `entry`, two program headers, a text page of `ret` at file page
   /// 1, the data `D`, `E` pages and 16 bytes of `F` from file page 3.
   function createProgram(name: str, length: u64, entry: u64): *mut Fs::Node {
+    return createProgramIn(Fs::Vfs::root(), name, length, entry);
+  }
+
+  /// `createProgram` in the directory `directory` (`/disk` for
+  /// `Tests::DiskProgram`).
+  function createProgramIn(directory: *mut Fs::Node, name: str, length: u64, entry: u64): *mut Fs::Node {
     let image: *mut u8 = Mm::Heap::allocate(FILE_SIZE, 16);
 
     if (image == null) {
@@ -348,7 +354,7 @@ namespace Tests::ProgramImage {
 
     let mut node: *mut Fs::Node = null;
 
-    if (Fs::Vfs::create(Fs::Vfs::root(), name as *u8, length, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) != Fs::Vfs::OK || Fs::Vfs::write(node, 0, image as *u8, FILE_SIZE) != Fs::Vfs::OK) {
+    if (Fs::Vfs::create(directory, name as *u8, length, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) != Fs::Vfs::OK || Fs::Vfs::write(node, 0, image as *u8, FILE_SIZE) != Fs::Vfs::OK) {
       @panic("program image self-test: cannot write the test program");
     }
 

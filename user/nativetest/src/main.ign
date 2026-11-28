@@ -47,6 +47,12 @@
 //! | 216-219 | `SPAWN_WITH`: a child sees pipes as its descriptors 0 and 1 (`INFO` kind 4); `/bin/cat` reads `hello\n` from a pipe and writes it to another, then exits 0 at the end of file; a pipe the parent did not pass reaches the end of file when the parent closes its write end while the child runs; a bad descriptor is `BAD_DESCRIPTOR` and starts nothing (`WAIT_ANY` is `NO_CHILD`) |
 //! | 110-115 | `UNLINK` and `REMOVE_DIRECTORY`: a file, then `NOT_FOUND`; a directory as a file `IS_DIRECTORY`; a non-empty directory `NOT_EMPTY`; an open one `BUSY`; a file as a directory `NOT_DIRECTORY`; relative to a directory descriptor |
 //!
+//! `nativetest spawn-status PATH STATUS` is the helper of `Tests::DiskProgram`:
+//! `SPAWN` of PATH, with its name as the only argument, must fail with the
+//! native status STATUS (a decimal number) and start nothing. It exits with
+//! 0 when it does, 1 when the program started (it is waited for), 2 for
+//! another status, after printing it.
+//!
 //! The exit status is the number of the first check that failed, 0 when all
 //! passed. `Tests::User::runNative` runs it at boot and removes `/nt`.
 
@@ -801,9 +807,48 @@ function checkRemove(): void {
   succeed(Sys::call1(Sys::CLOSE, directory), 115);
 }
 
+/// The decimal number in the NUL-terminated `text`.
+function number(text: *u8): u64 {
+  let mut value: u64 = 0;
+  let mut index: u64 = 0;
+
+  while (*(text + index) != 0) {
+    value = value * 10 + (*(text + index) - 0x30) as u64;
+    index += 1;
+  }
+
+  return value;
+}
+
+/// `spawn-status PATH STATUS`: see the module header.
+function spawnStatus(path: *u8, wanted: u64): u64 {
+  let length: u64 = Args::length(path);
+  let result: Sys::Result = Sys::call5(Sys::SPAWN, @integerFromPointer(path), length, @integerFromPointer(path), length + 1, 1);
+
+  if (result.status == Sys::OK) {
+    Sys::call1(Sys::WAIT, result.value);
+    return 1;
+  }
+
+  if (result.status != wanted) {
+    Io::print("nativetest: SPAWN gave status ");
+    Io::printNumber(result.status as i64);
+    Io::print(", expected ");
+    Io::printNumber(wanted as i64);
+    Io::print("\n");
+    return 2;
+  }
+
+  return 0;
+}
+
 /// Called by `_start` with argc and argv.
 @externName("ignis_main")
 function main(count: u64, values: *u64): u64 {
+  if (count == 4 && same(@integerFromPointer(Args::get(values, 1)), "spawn-status", 12) && Args::length(Args::get(values, 1)) == 12) {
+    return spawnStatus(Args::get(values, 2), number(Args::get(values, 3)));
+  }
+
   if (count > 1) {
     return helper(Args::get(values, 1));
   }

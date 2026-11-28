@@ -4,7 +4,12 @@
 # what `cat`, `ls`, `touch`, `mkdir` and the shell's pipes and redirections
 # must print, their errors included, and that the ext2 disk mounted at
 # `/disk` lists and reads its seeded files and takes a file created with a
-# redirection, a directory and a `sync`.
+# redirection, a directory and a `sync`, and that the programs `/disk/hello`
+# and `/disk/fstest` and a copy of `/bin/hello` made with `cat` and a
+# redirection run as `/bin/hello` does (arguments, a pipeline, a redirection)
+# and fail as a program in `/bin` or `/` does when the file is not a program.
+# The copy `/disk/copy` stays on the disk for the gate (`diskgate.sh
+# check-copy`).
 #
 # Usage: scripts/shelltest.sh <serial-log> <timeout-seconds> -- <qemu command...>
 #
@@ -92,6 +97,26 @@ commands=(
   "sync"
   "rm /disk/note"
   "ls /disk"
+  "hello one two"
+  "/disk/hello one two"
+  "/disk/hello one two | cat"
+  "/disk/hello one two > /out"
+  "cat /out"
+  "rm /out"
+  "/disk/hello one two > /disk/out"
+  "cat /disk/out"
+  "rm /disk/out"
+  "/disk/fstest selfkill"
+  "cat /bin/hello > /disk/copy"
+  "/disk/copy one two"
+  "ls /disk"
+  "sync"
+  "/disk/hello.txt"
+  "/etc/motd"
+  "/disk/dir"
+  "/bin"
+  "/disk/nope"
+  "/nope"
   "threadtest"
   "cat;hello from the keyboard;^D"
   "cat;^D"
@@ -284,6 +309,8 @@ lost\+found
 big
 dir
 empty
+fstest
+hello
 hello\.txt
 huge
 vast
@@ -301,6 +328,8 @@ lost\+found
 big
 dir
 empty
+fstest
+hello
 hello\.txt
 huge
 vast
@@ -338,10 +367,123 @@ lost\+found
 big
 dir
 empty
+fstest
+hello
 hello\.txt
 huge
 vast
 S0
+> hello one two
+argv: hello one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+> /disk/hello one two
+argv: /disk/hello one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+> /disk/hello one two | cat
+argv: /disk/hello one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+S0
+> /disk/hello one two > /out
+S0
+> cat /out
+argv: /disk/hello one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+> rm /out
+S0
+> /disk/hello one two > /disk/out
+S0
+> cat /disk/out
+argv: /disk/hello one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+> rm /disk/out
+S0
+> /disk/fstest selfkill
+process [0-9]+ killed, status 137
+> cat /bin/hello > /disk/copy
+S0
+> /disk/copy one two
+argv: /disk/copy one two
+hello from user mode, pid [0-9]+
+data 42, bss 0 then 1
+i64 minimum = -9223372036854775808
+write\(1, 0x1, 5\) = -13
+write\(7, \.\.\.\) = -10
+syscall 9999 = -14
+sleep\(0\.05 s\) = 0
+yield\(\) = 0
+goodbye from user mode
+S0
+> ls /disk
+lost\+found
+big
+dir
+empty
+fstest
+hello
+hello\.txt
+huge
+vast
+copy
+S0
+> sync
+S0
+> /disk/hello.txt
+sh: /disk/hello\.txt: Invalid argument
+> /etc/motd
+sh: /etc/motd: Invalid argument
+> /disk/dir
+sh: /disk/dir: Is a directory
+> /bin
+sh: /bin: Is a directory
+> /disk/nope
+sh: /disk/nope: No such file or directory
+> /nope
+sh: /nope: No such file or directory
 > threadtest
 threadtest: futex mutex, join, TLS, processors at once and munmap between threads behave as expected
 S0
@@ -551,14 +693,18 @@ for index, block in enumerate(wanted):
         sys.exit(f"shelltest: expected the command {block[0]!r}, got {got[0]!r}")
 
     # The stages of a pipeline end in any order, and the kernel's exit
-    # lines may come before or after what the last stage printed: those
-    # lines are compared apart from the rest, which keeps its order.
+    # lines may come before or after what the last stage printed, or in the
+    # middle of one of its lines (a producer writes a line in pieces, and
+    # `cat` copies the pieces): those lines are taken out, with their
+    # newline, and compared apart from the rest, which keeps its order.
     if "|" in block[0][2:]:
-        end = r"process \d+ exited with status (\d+)"
+        end = r"process \d+ exited with status (\d+)\n?"
         want_ends = sorted(entry[1:] for entry in block if entry.startswith("S") and entry[1:].isdigit())
         want_rest = [entry for entry in block if not (entry.startswith("S") and entry[1:].isdigit())]
-        got_ends = sorted(re.fullmatch(end, line).group(1) for line in got if re.fullmatch(end, line))
-        got_rest = [line for line in got if not re.fullmatch(end, line)]
+        body = "\n".join(got[1:])
+        got_ends = sorted(re.findall(end, body))
+        body = re.sub(end, "", body).rstrip("\n")
+        got_rest = [got[0]] + (body.split("\n") if body != "" else [])
         same = got_ends == want_ends
         same = same and len(got_rest) == len(want_rest) and all(re.fullmatch(pattern(want), line) for want, line in zip(want_rest, got_rest))
     else:

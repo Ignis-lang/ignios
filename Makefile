@@ -14,9 +14,12 @@
 #
 # Common targets: `make run` (window), `make run-headless` (serial log check),
 # `make keytest` (types keys and checks the echo), `make shelltest` (types a
-# session of cat, ls, touch and mkdir and checks the output), `make powertest`
+# session of cat, ls, touch and mkdir and checks the output; it also runs the
+# programs of the data disk and a program it copied there, which the disk gate
+# finds byte for byte equal to the built ELF file), `make powertest`
 # (reboots, then shuts down; the second boot finds the tree the first wrote on
-# the data disk), `make twobootest` (boots twice on one data disk image),
+# the data disk), `make twobootest` (boots twice on one data disk image; the
+# second boot runs the program the first boot copied with the shell),
 # `make journaltest` (a data disk with a journal mounts read-only and stays
 # unchanged), `make compattest` (an image with an htree directory and files
 # that carry extended attributes, which the kernel changes and `e2fsck -fn`
@@ -131,7 +134,9 @@ OTHER_DISK := -drive if=none,id=other,file=$(OTHER_IMAGE),format=raw \
 # (storage S5): the self-tests write it, so `diskgate.sh check` requires
 # `e2fsck -fn` to return 0 after every boot that attached it and `debugfs` to
 # show the subtree `/dir/kept` that Tests::Writer leaves (names, sizes, links
-# and bytes), and no longer an unchanged sha256 (S5 decision D9).
+# and bytes), and no longer an unchanged sha256 (S5 decision D9). The image
+# also carries the programs `hello` and `fstest` (storage S6), copies of the
+# ELF files of the initramfs that the kernel runs from /disk.
 DATA_IMAGE := $(BUILD)/disk.img
 DISKROOT := $(BUILD)/diskroot
 DISKROOT_STAMP := $(BUILD)/diskroot.stamp
@@ -143,8 +148,12 @@ DATA_DISK := -drive if=none,id=data,file=$(DATA_IMAGE),format=raw \
 # The disk gate, a no-op with DISK=0 (no data disk attached). DISK_CLEAN is
 # the check that the superblock is marked clean, which only the sync of
 # `reboot` and `shutdown` does.
-DISK_CHECK := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh check $(DATA_IMAGE))
+DISK_CHECK := $(if $(filter 0,$(DISK)),true,ELF_DIR=$(BUILD)/user scripts/diskgate.sh check $(DATA_IMAGE))
 DISK_CLEAN := $(if $(filter 0,$(DISK)),true,scripts/diskgate.sh clean $(DATA_IMAGE))
+
+# The shelltest session copies a program to /disk, which the gate compares
+# with the built ELF file.
+DISK_CHECK_COPY := $(if $(filter 0,$(DISK)),true,ELF_DIR=$(BUILD)/user scripts/diskgate.sh check-copy $(DATA_IMAGE))
 
 SCRATCH_DISK := $(if $(filter 0,$(DISK)),,-drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=scratch,disable-legacy=on,serial=scratch $(DATA_DISK)) $(if $(filter 2,$(DISK)),$(OTHER_DISK))
@@ -293,10 +302,15 @@ scratch:
 	truncate -s 1M $(SCRATCH_IMAGE)
 	$(if $(filter 2,$(DISK)),head -c 1048576 /dev/urandom > $(OTHER_IMAGE) && sha256sum $(OTHER_IMAGE) > $(OTHER_SUM))
 
-# The seeded tree of the data disk, rewritten when its generator changes.
-$(DISKROOT_STAMP): scripts/mkdiskroot.py
+# The seeded tree of the data disk, rewritten when its generator or one of
+# its programs changes: `hello` and `fstest`, byte for byte the ELF files
+# the initramfs carries (storage S6).
+DISKROOT_PROGRAMS := hello fstest
+DISKROOT_ELFS := $(patsubst %,$(BUILD)/user/%.elf,$(DISKROOT_PROGRAMS))
+
+$(DISKROOT_STAMP): scripts/mkdiskroot.py $(DISKROOT_ELFS)
 	@mkdir -p $(BUILD)
-	python3 scripts/mkdiskroot.py $(DISKROOT)
+	python3 scripts/mkdiskroot.py $(DISKROOT) $(DISKROOT_ELFS)
 	touch $@
 
 # Writes the data disk from the seeded tree. Phony, so every boot starts
@@ -377,6 +391,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^vfs: no data disk, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^virtio: remote wake self-test skipped, no scratch disk' $(SERIAL_LOG) \
+			&& grep -q '^disk program: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
+			&& ! grep -q '^user: programs on /disk' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed, no /disk without a data disk' $(SERIAL_LOG); \
 	else \
 		grep -q '^pci: [0-9a-f:.]* 1af4:1042 class 01\.00\.' $(SERIAL_LOG) && grep -q '^pci: self-test ok, virtio-blk checked' $(SERIAL_LOG) \
@@ -388,13 +404,15 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^virtio: remote wake self-test \(ok, [0-9]* waiters parked on another processor woke\|skipped, one processor\)' $(SERIAL_LOG) \
 			&& grep -q '^virtio: blk [0-9a-f:.]* capacity 131072 sectors, serial "data", features version_1 flush, ' $(SERIAL_LOG) \
 			&& grep -q '^blocks: self-test ok, 16 blocks read back, 300 data blocks through 256 entries, ext2 magic on the data disk' $(SERIAL_LOG) \
-			&& grep -q '^ext2: self-test ok, 9 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
+			&& grep -q '^ext2: self-test ok, 11 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
 			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left' $(SERIAL_LOG) \
 			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG) \
+			&& grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG) \
 			&& grep -q '^user: disktest passed' $(SERIAL_LOG) \
-			&& grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG); \
+			&& grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG) \
+			&& grep -q '^user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before' $(SERIAL_LOG); \
 	fi
 	grep -q '^user: [1-9][0-9]* interrupts from ring 3 with RFLAGS.AC set ran their handlers with AC clear' $(SERIAL_LOG)
 
@@ -453,7 +471,7 @@ keytest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 shelltest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	scripts/shelltest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
 		$(QEMU) $(QEMU_FLAGS) -display none -serial file:$(SERIAL_LOG)
-	$(DISK_CHECK)
+	$(DISK_CHECK_COPY)
 
 # Boots without a display and without -no-reboot, types `reboot`, waits for
 # the second boot, types `shutdown` and checks that QEMU exits by itself. With
@@ -474,7 +492,7 @@ powertest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 # DISK=0 form.
 twobootest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	@test "$(DISK)" != 0 || { echo "twobootest needs the data disk" >&2; exit 1; }
-	scripts/twoboottest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) $(DATA_IMAGE) -- \
+	ELF_DIR=$(BUILD)/user scripts/twoboottest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) $(DATA_IMAGE) -- \
 		$(QEMU) $(QEMU_MACHINE) -display none -serial file:$(SERIAL_LOG)
 	cat $(SERIAL_LOG).first $(SERIAL_LOG) | grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write'
 	grep -q '^writer: self-test ok' $(SERIAL_LOG).first
@@ -507,7 +525,9 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^writer: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
 	grep -q '^mount: self-test ok, .*create, remove, write, truncate and writable opens refused' $(SERIAL_LOG)
+	grep -q '^disk program: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
 	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
+	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
 	! grep -q 'read-write' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
 
