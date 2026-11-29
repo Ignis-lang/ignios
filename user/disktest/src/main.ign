@@ -25,6 +25,14 @@
 //! on a writable mount, then 24 and 100-253. A suite that finds the other mount's
 //! behaviour fails.
 //!
+//! The image `make extenttest` boots holds the same tree built with the `extent`
+//! feature, which the kernel mounts read-only: it has `/disk/dir/read-only`
+//! too, so it gets the read-only suite, and a directory `/disk/dir/extents`,
+//! which makes the reads expect what an extent image has: the `st_blocks` of
+//! `big`, `huge` and `vast` (checks 47 and 48, which differ because an
+//! extent tree has no indirect blocks) and the checks 16-19 and 86-89 on the
+//! files of that directory (below).
+//!
 //! ## The seeded image
 //!
 //! `scripts/mkdiskroot.py` writes the tree and `mke2fs -d` copies it, so the
@@ -44,6 +52,9 @@
 //! | 20    | `huge`       | file, 5242880 bytes                    |
 //! | 21    | `vast`       | sparse file, 104857600 bytes: 100 bytes at 67108864 and 300 at the end, holes elsewhere |
 //!
+//! The extent image also has `/disk/dir/read-only`, `/disk/dir/extents/frag`,
+//! `deep` and `unwritten` (`scripts/extentgate.sh` lists their layout).
+//!
 //! Byte i of `big` and `huge` is (i * 7 + 3) & 255. The tests of the kernel
 //! leave `/disk/dir/kept` (the writer) and this program `/disk/dir/left`; the
 //! root of the disk has exactly the 11 names above before and after every run.
@@ -58,13 +69,15 @@
 //! | 20-23  | `getdents64` of `/disk` lists exactly `.`, `..`, `lost+found`, `big`, `dir`, `empty`, `fstest`, `hello`, `hello.txt`, `huge` and `vast`, each once, `d_ino` of `hello.txt` is 19, `d_type` of `dir` is `DT_DIR` |
 //! | 30-33  | `big` and `huge` read in chunks of 1000 and 3000 bytes follow the pattern and end at their size |
 //! | 40-46  | `fstat`: `st_ino`, `st_size` and `st_mode` (type and permission bits) of `/disk`, `hello.txt`, `big`, `huge`, `dir` and `empty` |
-//! | 47-49  | `st_blocks` is `i_blocks` of the inode, 512-byte units, in `fstat` and `newfstatat`: `hello.txt` 8, `big` 128 (an indirect block), `huge` 10264 (three), `dir` 8, `empty` 0 (47); the sparse `vast` 40, where the size would give 204800 (48); a file written with holes: 16 for the `sparse` of the tree (49). `scripts/diskgate.sh` requires the same numbers from `debugfs stat` |
+//! | 47-49  | `st_blocks` is `i_blocks` of the inode, 512-byte units, in `fstat` and `newfstatat`: `hello.txt` 8, `big` 128 (an indirect block), `huge` 10264 (three), `dir` 8, `empty` 0 (47); the sparse `vast` 40, where the size would give 204800 (48); on the extent image `big` is 120, `huge` 10240 and `vast` 16, which have no indirect blocks; a file written with holes: 16 for the `sparse` of the tree (49). `scripts/diskgate.sh` requires the same numbers from `debugfs stat` |
 //! | 50-52  | a `PROT_READ` `MAP_PRIVATE` mapping of all of `huge` reads the pattern, and one at file page 1036 (the first double indirect block) too |
 //! | 53-55  | a store into a `PROT_READ \| PROT_WRITE` `MAP_PRIVATE` mapping of `hello.txt` changes the mapping, not what `read` returns; a read-only `MAP_SHARED` mapping maps |
 //! | 56-58  | the tail of `hello.txt`'s block past byte 21, which the Makefile fills with 0xAA on the disk, reads as zeros in a `PROT_READ` `MAP_PRIVATE` mapping (56) and in a `PROT_READ` `MAP_SHARED` one (58), and `read` returns exactly 21 bytes (57). Only 58 sees the page cache frame itself (a private mapping copies a partial last page and zeroes past the file), so only 58 catches a reader that does not zero the tail |
 //! | 69-71  | `MAP_SHARED` with `PROT_WRITE` on a read-only descriptor is `-EACCES` (69, Linux checks the access mode first); `write` to a read-only descriptor is `-EBADF` (70); `rmdir /disk` is `-EBUSY` (71) |
 //! | 76-78  | an existing name is answered before anything else, as Linux's `filename_create`: `mkdir /disk/dir` is `-EEXIST` (76), `O_CREAT \| O_EXCL` of `hello.txt` is `-EEXIST` (77), `O_CREAT \| O_RDONLY` of `hello.txt` opens it (78) |
 //! | 90-97  | `vast` (a sparse file larger than the 64 MiB the kernel writes, readable to its end): `fstat` (90) and its `st_blocks` (48); the 100 bytes at 64 MiB (91) and the last 300 bytes (92) read back, with zeros around them (93); a `read` at the size, 4 KiB past it and at 1 TiB is 0, also on `hello.txt` (94); the pages at 64 MiB and at the end read through `PROT_READ` `MAP_PRIVATE` mappings (95, 96); the whole file in 64 KiB reads is zeros but for those bytes (97) |
+//! | 16-19  | extent image only: `fstat` of `frag`, `deep` and `unwritten` gives their sizes (47 blocks less 100 bytes, 3999 blocks, 18 blocks) (16) and `st_blocks` 200, 16056 and 88 (17); `read` at chosen offsets, across the boundaries of data, hole and unwritten blocks and of the end of the file (18); `PROT_READ` `MAP_PRIVATE` mappings of all of `frag` and `unwritten`, whose holes and unwritten extents read as zeros (19) |
+//! | 86-89  | extent image only: all of `frag` (86, 12 islands of data: a tree of depth 1), of `unwritten` (88, unwritten extents over disk blocks that hold 0xEE) and of `deep` (87, 2000 extents, depth 2: every block's first and last 8 bytes and one in the middle, and the zeros of its holes) read in chunks follow the layout the image was built with; mappings of `deep` across a leaf (pages 600-799) and of its last 20 pages (89) |
 //! | 72-75  | after all of that `/disk` lists the same 11 entries (the statuses of 20-23 plus 52) and `hello.txt` reads the same |
 //!
 //! `lseek` rewinds `hello.txt` in check 54.
@@ -193,6 +206,24 @@ const PERSIST: str = "/disk/dir/persist";
 /// The file whose presence marks the image of the read-only suite.
 const READ_ONLY_MARK: str = "/disk/dir/read-only";
 
+/// The directory whose presence marks the image built with extents, and
+/// its files: `frag` (47 blocks less 100 bytes, islands of 1, 2 and 3 blocks
+/// of data from file block 4 * i, i in 0..12), `deep` (3999 blocks, data in
+/// every even file block) and `unwritten` (18 blocks: data in 2-5 and 10,
+/// unwritten extents in 6-9 and 14-15, holes elsewhere).
+const EXTENTS_MARK: str = "/disk/dir/extents";
+const FRAG: u64 = 0;
+const DEEP: u64 = 1;
+const UNWRITTEN: u64 = 2;
+const FRAG_SIZE: u64 = 47 * PAGE - 100;
+const DEEP_SIZE: u64 = 3999 * PAGE;
+const UNWRITTEN_SIZE: u64 = 18 * PAGE;
+
+/// What a file block of those files holds.
+const HOLE: u64 = 0;
+const DATA: u64 = 1;
+const UNWRITTEN_BLOCK: u64 = 2;
+
 /// What the checks share.
 record State {
   /// Read buffer.
@@ -218,6 +249,9 @@ record State {
   /// The last file `fillDisk` wrote and its size.
   static mut lastFile: u64;
   static mut lastBytes: u64;
+
+  /// True on the image built with extents (`EXTENTS_MARK` exists).
+  static mut extents: boolean = false;
 }
 
 /// Exits with `status` unless `got` equals `wanted`, after printing both.
@@ -513,8 +547,8 @@ function checkStats(): void {
   checkStat("/disk/dir", DIR_INODE, DIRECTORY_MODE, PAGE, 44);
   checkStat("/disk/empty", EMPTY_INODE, FILE_MODE, 0, 45);
   checkSectors("/disk/hello.txt", 8, 47);
-  checkSectors("/disk/big", 128, 47);
-  checkSectors("/disk/huge", 10264, 47);
+  checkSectors("/disk/big", State::extents ? 120 : 128, 47);
+  checkSectors("/disk/huge", State::extents ? 10240 : 10264, 47);
   checkSectors("/disk/dir", 8, 47);
   checkSectors("/disk/empty", 0, 47);
 
@@ -548,7 +582,7 @@ function allZero(bytes: *u8, count: u64): boolean {
 /// `MAX_FILE` (which only caps writes), through `read` and through mappings.
 function checkVast(): void {
   checkStat("/disk/vast", VAST_INODE, FILE_MODE, VAST_SIZE, 90);
-  checkSectors("/disk/vast", 40, 48);
+  checkSectors("/disk/vast", State::extents ? 16 : 40, 48);
 
   let vast: u64 = openRead("/disk/vast", 91);
   let bytes: *mut u8 = buffer();
@@ -2126,6 +2160,215 @@ function checkAbsent(): u64 {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// The files of the extent image.
+// ---------------------------------------------------------------------------
+
+/// The path of extent file `file`.
+function extentPath(file: u64): str {
+  return file == FRAG ? "/disk/dir/extents/frag" : (file == DEEP ? "/disk/dir/extents/deep" : "/disk/dir/extents/unwritten");
+}
+
+/// The size of extent file `file`.
+function extentSize(file: u64): u64 {
+  return file == FRAG ? FRAG_SIZE : (file == DEEP ? DEEP_SIZE : UNWRITTEN_SIZE);
+}
+
+/// What file block `block` of extent file `file` holds: `HOLE`, `DATA` or
+/// `UNWRITTEN_BLOCK` (the layout in the comment of `EXTENTS_MARK`).
+function extentKind(file: u64, block: u64): u64 {
+  if (file == FRAG) {
+    if (block >= 48 || block % 4 >= 1 + (block / 4) % 3) {
+      return HOLE;
+    }
+
+    return DATA;
+  }
+
+  if (file == DEEP) {
+    return (block % 2 == 0 && block <= 3998) ? DATA : HOLE;
+  }
+
+  if ((block >= 2 && block <= 5) || block == 10) {
+    return DATA;
+  }
+
+  if ((block >= 6 && block <= 9) || block == 14 || block == 15) {
+    return UNWRITTEN_BLOCK;
+  }
+
+  return HOLE;
+}
+
+/// Byte `index` of data block `block`: its number in 4 bytes little endian,
+/// then (block * 131 + index * 7 + 3) & 255.
+function taggedAt(block: u64, index: u64): u8 {
+  if (index < 4) {
+    return ((block >> (index * 8)) & 255) as u8;
+  }
+
+  return ((block * 131 + index * 7 + 3) & 255) as u8;
+}
+
+/// Byte `offset` of extent file `file`: the pattern in a data block, zeros in
+/// a hole, an unwritten extent and past the end.
+function extentByte(file: u64, offset: u64): u8 {
+  let block: u64 = offset / PAGE;
+
+  if (offset >= extentSize(file) || extentKind(file, block) != DATA) {
+    return 0;
+  }
+
+  return taggedAt(block, offset % PAGE);
+}
+
+/// True for the bytes of a block that `deep`'s reads compare: the first 8,
+/// one in the middle and the last 8.
+function sampled(offset: u64): boolean {
+  let index: u64 = offset % PAGE;
+
+  return index < 8 || index == 2048 || index >= PAGE - 8;
+}
+
+/// Exits with `status` unless the `count` bytes at `bytes` are bytes
+/// `offset` on of extent file `file`.
+function expectExtentBytes(file: u64, bytes: *u8, offset: u64, count: u64, status: u64): void {
+  let mut index: u64 = 0;
+
+  while (index < count) {
+    if (byteAt(bytes, index) != extentByte(file, offset + index)) {
+      Io::print("disktest: extent file ");
+      Io::printNumber(file as i64);
+      Io::print(" differs at byte ");
+      Io::printNumber((offset + index) as i64);
+      Io::print("\n");
+      Sys::exit(status);
+    }
+
+    index += 1;
+  }
+}
+
+/// Reads all of extent file `file` in chunks of `chunk` bytes into `bytes`
+/// and compares every byte (`full`) or the `sampled` ones with the layout; the
+/// total is the size.
+function readExtentFile(file: u64, bytes: *mut u8, chunk: u64, full: boolean, status: u64): void {
+  let descriptor: u64 = openRead(extentPath(file), status);
+  let mut total: u64 = 0;
+
+  while (true) {
+    let got: i64 = Sys::read(descriptor, bytes, chunk);
+
+    require(got >= 0, status);
+
+    if (got == 0) {
+      break;
+    }
+
+    if (full) {
+      expectExtentBytes(file, bytes as *u8, total, got as u64, status);
+    } else {
+      let mut index: u64 = 0;
+
+      while (index < got as u64) {
+        if (sampled(total + index) && byteAt(bytes as *u8, index) != extentByte(file, total + index)) {
+          Io::print("disktest: extent file ");
+          Io::printNumber(file as i64);
+          Io::print(" differs at byte ");
+          Io::printNumber((total + index) as i64);
+          Io::print("\n");
+          Sys::exit(status);
+        }
+
+        index += 1;
+      }
+    }
+
+    total += got as u64;
+  }
+
+  expect(total as i64, extentSize(file) as i64, status);
+  Sys::close(descriptor);
+}
+
+/// Reads `count` bytes of extent file `file` at `offset` (`want` of them
+/// come back when the end is closer) and compares them.
+function readExtentAt(file: u64, offset: u64, count: u64, want: u64, status: u64): void {
+  let descriptor: u64 = openRead(extentPath(file), status);
+
+  seekTo(descriptor, offset, status);
+  expect(Sys::read(descriptor, buffer(), count), want as i64, status);
+  expectExtentBytes(file, buffer() as *u8, offset, want, status);
+  Sys::close(descriptor);
+}
+
+/// Maps `pages` pages of extent file `file` from page `first` read-only and
+/// private and compares the bytes of every page (all of them, or the
+/// `sampled` ones with `full` false) with the layout.
+function mapExtentFile(file: u64, first: u64, pages: u64, full: boolean, status: u64): void {
+  let descriptor: u64 = openRead(extentPath(file), status);
+  let mapped: i64 = Sys::mmap(pages * PAGE, Sys::PROT_READ, Sys::MAP_PRIVATE, descriptor, first * PAGE);
+
+  require(mapped > 0, status);
+
+  let mut offset: u64 = 0;
+
+  while (offset < pages * PAGE) {
+    let at: u64 = first * PAGE + offset;
+
+    if ((full || sampled(at)) && @readVolatile<u8>(@pointerFromInteger<*mut u8>(mapped as u64 + offset)) != extentByte(file, at)) {
+      Io::print("disktest: mapped extent file ");
+      Io::printNumber(file as i64);
+      Io::print(" differs at byte ");
+      Io::printNumber(at as i64);
+      Io::print("\n");
+      Sys::exit(status);
+    }
+
+    offset += 1;
+  }
+
+  expect(Sys::munmap(mapped as u64, pages * PAGE), 0, status);
+  Sys::close(descriptor);
+}
+
+/// Checks 16-19 and 86-89 on the files of `/disk/dir/extents`.
+function checkExtentFiles(): void {
+  let mut file: u64 = 0;
+
+  while (file < 3) {
+    let descriptor: u64 = openRead(extentPath(file), 16);
+
+    expect(sizeOf(descriptor, 16) as i64, extentSize(file) as i64, 16);
+    Sys::close(descriptor);
+    file += 1;
+  }
+
+  checkSectors("/disk/dir/extents/frag", 200, 17);
+  checkSectors("/disk/dir/extents/deep", 16056, 17);
+  checkSectors("/disk/dir/extents/unwritten", 88, 17);
+
+  readExtentFile(FRAG, buffer(), 3000, true, 86);
+  readExtentFile(UNWRITTEN, buffer(), 3000, true, 88);
+  readExtentFile(DEEP, areaA(), AREA, false, 87);
+
+  // Across data and holes, a leaf and the end of the file.
+  readExtentAt(DEEP, 1998 * PAGE + 4088, 16, 16, 18);
+  readExtentAt(DEEP, 1999 * PAGE + 4088, 16, 16, 18);
+  readExtentAt(DEEP, 677 * PAGE + 4088, 16, 16, 18);
+  readExtentAt(DEEP, 3998 * PAGE + 4080, 16, 16, 18);
+  readExtentAt(FRAG, 46 * PAGE + 3988, 16, 8, 18);
+  readExtentAt(UNWRITTEN, 5 * PAGE + 4090, 12, 12, 18);
+  readExtentAt(UNWRITTEN, 9 * PAGE + 4090, 12, 12, 18);
+  readExtentAt(UNWRITTEN, 13 * PAGE + 4090, 12, 12, 18);
+  readExtentAt(UNWRITTEN, 17 * PAGE + 4000, 16, 16, 18);
+
+  mapExtentFile(FRAG, 0, 47, true, 19);
+  mapExtentFile(UNWRITTEN, 0, 18, true, 19);
+  mapExtentFile(DEEP, 600, 200, false, 89);
+  mapExtentFile(DEEP, 3979, 20, false, 89);
+}
+
 /// The checks 10-58 and 72-75's listing, which both mounts pass.
 function checkReads(): void {
   checkSmallFiles();
@@ -2135,6 +2378,10 @@ function checkReads(): void {
   checkStats();
   checkMappings();
   checkVast();
+
+  if (State::extents) {
+    checkExtentFiles();
+  }
 }
 
 /// Called by `_start` with argc and argv.
@@ -2160,6 +2407,8 @@ function main(count: u64, values: *u64): u64 {
   }
 
   let readOnly: boolean = exists(READ_ONLY_MARK, 9);
+
+  State::extents = exists(EXTENTS_MARK, 9);
 
   if (count > 1 && named(Args::get(values, 1), "persist")) {
     if (readOnly) {

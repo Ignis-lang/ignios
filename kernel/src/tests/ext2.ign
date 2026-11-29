@@ -8,7 +8,8 @@
 //! The data disk is found by its serial `data` and only read. The test:
 //!
 //! - mounts it: read-write (no read-only reason; read-only for a journal on
-//!   the image of `make journaltest`), 4 KiB blocks;
+//!   the image of `make journaltest`, and for extents on the image of
+//!   `make extenttest`, which holds the same files), 4 KiB blocks;
 //! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
 //!   `dir`, `big`, `huge`, `empty`, `vast` and the programs `hello` and
 //!   `fstest`, each once, with its file type;
@@ -18,11 +19,13 @@
 //!   indirect) at the first and last byte of every block, and of `huge`
 //!   (5242880 bytes, double indirect) on a spread of blocks that includes
 //!   11, 12, 1035, 1036 (the first double indirect block) and the last;
-//! - checks that `empty` has size 0 and no block, that a missing name is
+//! - checks that `empty` has size 0 and no block (`blockOf` gives a hole), that a missing name is
 //!   `NOT_FOUND`, that inode 0 and one past the count are `BAD_INODE`, and
 //!   that a file block past the double indirect range is `TOO_LARGE`;
 //! - runs `checkSuperblock` on in-memory copies of the superblock with a bad
-//!   magic, an extents feature, a journal and an unknown read-only feature;
+//!   magic, an extents feature (mounted read-only, with its reason, and
+//!   still refused with a 64-bit, flexible-group or meta-group feature), a
+//!   journal and an unknown read-only feature;
 //! - checks that the free frame count is back to its start and that no
 //!   block cache entry of the data disk is still referenced.
 //!
@@ -100,11 +103,14 @@ namespace Tests::Ext2 {
 
     // The seeded image mounts read-write; the image with a journal that
     // `make journaltest` boots has the same files and mounts read-only, for
-    // that reason alone.
+    // that reason alone, and so does the one `make extenttest` boots, made
+    // with extents.
     let journaled: boolean = (*fs).readOnlyReason == Ext2::Reader::REASON_JOURNAL;
+    let extended: boolean = Tests::Seeded::isExtent(disk);
 
-    if ((*fs).readOnly != journaled || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
-      || ((*fs).readOnlyReason != Ext2::Reader::REASON_NONE && !journaled)) {
+    if ((*fs).readOnly != (journaled || extended) || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
+      || ((*fs).readOnlyReason != Ext2::Reader::REASON_NONE && !journaled && !extended)
+      || (extended && (*fs).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY)) {
       @panic("ext2 self-test: the mounted record is wrong");
     }
 
@@ -335,7 +341,9 @@ namespace Tests::Ext2 {
 
     openPath(fs, Ext2::Reader::ROOT_INODE, "empty", inode);
 
-    if ((*inode).size != 0 || (*inode).blocks[0] != 0) {
+    let mut first: u64 = 0xDEAD;
+
+    if ((*inode).size != 0 || Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, 0, &mut first as *mut u64) != Ext2::Reader::OK || first != 0) {
       @panic("ext2 self-test: empty has a size or a block");
     }
 
@@ -375,8 +383,10 @@ namespace Tests::Ext2 {
   }
 
   /// Copies the superblock to `frame` and checks altered copies: a bad magic
-  /// and the extents feature are refused with their reason, a journal and an
-  /// unknown read-only-compatible feature mount read-only with a reason.
+  /// is refused with its reason, the extents feature mounts read-only with
+  /// its reason (and the 64-bit, flexible-group and meta-group features are
+  /// still refused with theirs, extents or not), a journal and an unknown
+  /// read-only-compatible feature mount read-only with a reason.
   function checkSuperblocks(disk: u64, frame: u64): void {
     let mut entry: u64 = 0;
 
@@ -403,14 +413,33 @@ namespace Tests::Ext2 {
       @panic("ext2 self-test: a bad magic was not refused with its reason");
     }
 
+    // The copy of the image with a journal has the journal bit, which is
+    // named before extents: leave it out here and back in below.
     *(superblock + 56) = 0x53;
+    *(superblock + 92) = *(superblock + 92) & 0xFB;
     *(superblock + 96) = *(superblock + 96) | 0x40;
 
-    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::UNSUPPORTED
-      || (*checked).reason != Ext2::Reader::REASON_EXTENTS
-      || !textEquals(Ext2::Reader::describe((*checked).reason), "uses extents (incompat EXTENTS)")) {
-      @panic("ext2 self-test: the extents feature was not refused with its reason");
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly
+      || (*checked).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY || (*checked).featureIncompat != (*(superblock + 96) as u64)
+      || !textEquals(Ext2::Reader::describe((*checked).readOnlyReason), "has extents, which the kernel reads and does not write (incompat EXTENTS)")) {
+      @panic("ext2 self-test: the extents feature did not leave the mount read-only with its reason");
     }
+
+    // A journal is named before extents.
+    *(superblock + 92) = *(superblock + 92) | 0x4;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly
+      || (*checked).readOnlyReason != Ext2::Reader::REASON_JOURNAL) {
+      @panic("ext2 self-test: a journal on an image with extents was not the reason for the read-only mount");
+    }
+
+    *(superblock + 92) = *(superblock + 92) & 0xFB;
+
+    // What else an image with extents may have is as without them.
+    expectRefused(superblock, diskBlocks, checked, 0x80, Ext2::Reader::REASON_BITS_64, "64-bit block numbers");
+    expectRefused(superblock, diskBlocks, checked, 0x200, Ext2::Reader::REASON_FLEX_BG, "flexible block groups");
+    expectRefused(superblock, diskBlocks, checked, 0x10, Ext2::Reader::REASON_META_BG, "meta block groups");
+    expectRefused(superblock, diskBlocks, checked, 0x1000, Ext2::Reader::REASON_INCOMPAT_OTHER, "an unknown incompatible feature");
 
     *(superblock + 96) = *(superblock + 96) & 0xBF;
     *(superblock + 92) = *(superblock + 92) | 0x4;
@@ -427,6 +456,26 @@ namespace Tests::Ext2 {
       || (*checked).readOnlyReason != Ext2::Reader::REASON_RO_COMPAT_OTHER) {
       @panic("ext2 self-test: an unknown read-only feature did not leave the mount read-only");
     }
+  }
+
+  /// Sets the incompatible feature bits `bits` (in byte 96 and 97 of the
+  /// superblock copy, which has the extents feature) and checks that
+  /// `checkSuperblock` refuses it with `reason`, then clears them.
+  function expectRefused(superblock: *mut u8, diskBlocks: u64, checked: *mut Ext2::FileSystem, bits: u64, reason: u64, what: str): void {
+    let low: u8 = (bits & 255) as u8;
+    let high: u8 = (bits >> 8) as u8;
+
+    *(superblock + 96) = *(superblock + 96) | low;
+    *(superblock + 97) = *(superblock + 97) | high;
+
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::UNSUPPORTED || (*checked).reason != reason) {
+      Drivers::Console::write("ext2 self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("ext2 self-test: a feature that is not supported was not refused with extents present");
+    }
+
+    *(superblock + 96) = *(superblock + 96) & ~low;
+    *(superblock + 97) = *(superblock + 97) & ~high;
   }
 
   /// Looks `name` up in directory inode `directory` and reads its inode into

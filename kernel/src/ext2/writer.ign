@@ -19,8 +19,8 @@
 //! ## Read-Write Mount
 //!
 //! `Ext2::Reader::mount` leaves `readOnly` false when `readOnlyReason` is
-//! `REASON_NONE`; `has_journal` or an unknown read-only-compatible feature
-//! keeps the mount read-only. Every function here that changes the disk but
+//! `REASON_NONE`; `has_journal`, `extent` or an unknown read-only-compatible
+//! feature keeps the mount read-only. Every function here that changes the disk but
 //! `begin`'s checks trusts the caller to have mounted read-write; `begin`
 //! refuses a read-only mount with `READ_ONLY`.
 //!
@@ -113,6 +113,10 @@
 //! `i_blocks` counts 512-byte sectors of data and indirect blocks: 8 per
 //! 4 KiB block.
 //!
+//! Both functions work on the indirect map only. An inode with the extents
+//! flag (`Ext2::Extents::usesExtents`) is refused with `READ_ONLY` before
+//! anything changes: its `i_block` is not an array of block numbers.
+//!
 //! ## Order
 //!
 //! In memory a change follows the proposal's order, the damage of an
@@ -168,7 +172,8 @@ namespace Ext2::Writer {
   /// No free block or inode.
   const NO_SPACE: u64 = 10;
 
-  /// `begin` of a mount that must not be written.
+  /// `begin` of a mount that must not be written, and `mapBlock` or
+  /// `truncate` of an inode with the extents flag.
   const READ_ONLY: u64 = 11;
 
   /// No frame for the tail of a truncated block.
@@ -678,8 +683,13 @@ namespace Ext2::Writer {
   /// allocating it (and the indirect blocks it needs) when it is a hole.
   /// Changes `*inode` and writes it when it allocated anything; on failure
   /// nothing stays allocated. `TOO_LARGE` past the double indirect range,
-  /// `NO_SPACE`, `CORRUPT`, `IO`.
+  /// `NO_SPACE`, `CORRUPT`, `IO`; `READ_ONLY` for an inode with the extents
+  /// flag, which changes nothing.
   function mapBlock(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, block: *mut u64): u64 {
+    if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
+      return READ_ONLY;
+    }
+
     if (fileBlock >= Ext2::Reader::TRIPLE_START) {
       return TOO_LARGE;
     }
@@ -732,10 +742,15 @@ namespace Ext2::Writer {
   /// a size of 0 meets a block map left over) and the indirect blocks that
   /// become empty, and when it lowers the size zeroes the bytes of the new
   /// last block past `size` on the disk. Raising it adds holes. `TOO_LARGE`
-  /// past the block map.
+  /// past the block map; `READ_ONLY` for an inode with the extents flag,
+  /// which changes nothing.
   /// The inode is written also after a failure, with the blocks freed so
   /// far.
   function truncate(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): u64 {
+    if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
+      return READ_ONLY;
+    }
+
     if (size > Ext2::Reader::MAX_FILE_SIZE) {
       return TOO_LARGE;
     }

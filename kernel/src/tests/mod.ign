@@ -24,6 +24,7 @@
 //! | `Tests::VirtioBlock`  | `virtio_block.ign`  | the scratch disk: capacity, 64 sectors written and read back, flush, IOERR past the end; the capacity the driver kept is the device's, for every disk |
 //! | `Tests::Blocks`       | `blocks.ign`        | the block cache: scratch blocks read back, hits, FULL, errors cache nothing, LRU eviction, ext2 magic on the data disk |
 //! | `Tests::Ext2`         | `ext2.ign`          | the ext2 reader on the data disk: mount, root listing, lookups, direct/single/double indirect blocks, refused superblocks |
+//! | `Tests::Extents`      | `extents.ign`       | the extent tree reader: roots in memory, trees of depth 1 to 5 on the scratch disk, every corruption answered with a status, and on the extent image the files with a depth-1 and a depth-2 tree, holes and unwritten extents |
 //! | `Tests::Writer`       | `writer.ign`        | the ext2 writer: allocators, inode fields, a file grown through the double indirect range and truncated to 0, `NO_SPACE`, a 4-group layout, directory records, create, mkdir, unlink, rmdir, the subtree `/dir/kept` the host gate checks |
 //! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
 //! | `Tests::Eviction`     | `eviction.ign`      | disk pages evicted from the page cache: a lowered limit holds, mapped pages stay, an allocation failure evicts, dirty pages are written back, a failing disk keeps them, 400 MiB read with the default limit |
@@ -60,6 +61,7 @@ import _ from "./disk_mapping";
 import _ from "./disk_program";
 import _ from "./eviction";
 import _ from "./ext2";
+import _ from "./extents";
 import _ from "./file_mapping";
 import _ from "./heap";
 import _ from "./initramfs";

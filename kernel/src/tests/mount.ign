@@ -15,7 +15,8 @@
 //!   frame `read` filled;
 //! - checks that a missing name is `NOT_FOUND`.
 //!
-//! On a read-only mount (the image with a journal, `make journaltest`) it then
+//! On a read-only mount (the image with a journal, `make journaltest`, or the
+//! one with extents, `make extenttest`) it then
 //! checks `READ_ONLY` for `create` in `/disk` and in `/disk/dir/sub`, `remove`,
 //! `write` and `truncate` of `hello.txt`, and an open of it for writing, with
 //! `TRUNCATE`, and with `CREATE` of a new name; `BUSY` for removing `/disk`

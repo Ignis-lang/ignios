@@ -1,0 +1,1079 @@
+//!
+//! # Extents Self-Test
+//!
+//! Checks `Ext2::Extents`, the reader of the extent tree of an inode
+//! (storage S7), and `Ext2::Reader::blockOf`'s dispatch to it.
+//!
+//! ## Overview
+//!
+//! Three parts, each answering the same way through `Ext2::Extents::find`
+//! and `Ext2::Reader::blockOf`:
+//!
+//! - roots built in memory (an inode record with the extents flag and a
+//!   file system record, no disk): four extents with holes between them,
+//!   the first and last block of each, the block before and after, an
+//!   extent of 32768 blocks, an unwritten one (length above 32768), a block
+//!   number above 32 bits, the empty root; then every corruption of a
+//!   root, one at a time: a bad magic, more entries than `max`, `max`
+//!   past the room of the node, a depth above 5, an index node without
+//!   entries, entries out of order or overlapping, a length of 0, a
+//!   start of 0, an extent past the end of the file system (and one that
+//!   ends exactly on it), a block number with its high 16 bits set, a file
+//!   block range past 32 bits, an inode with the flag on a file system
+//!   without the feature, and a bad entry the lookup does not reach. An
+//!   inode without the flag is read as an indirect one, and `mapBlock` and
+//!   `truncate` refuse the inode with the flag and change nothing;
+//! - trees on the scratch disk (skipped without it): a depth-1 tree of three
+//!   leaves checked at and around the boundaries of every extent and leaf,
+//!   chains of depth 1 to 5 (the walk reads exactly `depth` blocks), depth
+//!   6 refused before any read, a child of the wrong depth, a node that
+//!   points at itself and cycles (answered, with at most 5 blocks read), a
+//!   child past the file system, at block 0, with its high bits set or
+//!   unreadable (`IO`), a bad magic, entries or `max` in a child, a full
+//!   leaf of 340 entries and one of 341, and no block reference left;
+//! - the image of `make extenttest` (the same tree built with the `extent`
+//!   feature): `/dir/extents/frag` (more than 4 extents: a root that points
+//!   at a leaf block, depth 1), `deep` (2000 extents of one block: depth 2)
+//!   and `unwritten` (data, unwritten extents, holes before, between and
+//!   after, and bytes 0xEE on the disk under the unwritten ones) are looked
+//!   up at every file block and a few past their end against the layout the
+//!   files were built with, and every data block is compared with the
+//!   pattern it holds (block number in its first 4 bytes); `big`, `huge`,
+//!   `hello.txt` and `empty` have their extents in the root.
+//!
+//! It panics on the first violation.
+//!
+//! ```text
+//!   extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status
+//!   extents: self-test ok, roots, holes, unwritten extents and every corruption of a root answered with a status, no trees on the scratch disk
+//!   extents: image self-test ok, depth 1 and depth 2 trees, holes and unwritten extents read back from the extent image
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+import _ from "./ext2";
+import _ from "./seeded";
+
+/// The file system and inode records the checks build, and the path `find`
+/// fills.
+record ExtentsTestState {
+  static mut fs: Ext2::FileSystem;
+  static mut inode: Ext2::Inode;
+  static mut path: Ext2::ExtentPath;
+}
+
+namespace Tests::Extents {
+  /// The serial of the scratch disk.
+  const SCRATCH_SERIAL: str = "scratch";
+
+  /// Blocks of the file system record of the corruption checks, and of the
+  /// one that lets a block number use its high 16 bits.
+  const SMALL: u64 = 20000;
+  const WIDE: u64 = 0x200000000;
+
+  /// The lowest of the 16 high bits of a block number.
+  const BIT_32: u64 = 0x100000000;
+
+  /// `i_flags` bit of an inode that uses extents, and the feature bits of
+  /// a file system with and without the feature.
+  const FLAG: u64 = 0x80000;
+  const WITH_FEATURE: u64 = 0x42;
+  const WITHOUT_FEATURE: u64 = 0x2;
+
+  /// Bytes of a block, and the longest written extent. The length word of
+  /// an unwritten extent of `n` blocks is `LONGEST` + `n`.
+  const BLOCK: u64 = 4096;
+  const LONGEST: u64 = 32768;
+  const UNWRITTEN: u64 = LONGEST;
+
+  /// The first scratch block the trees use, and the last one.
+  const FIRST_NODE: u64 = 8;
+  const LAST_NODE: u64 = 40;
+
+  /// What a file block of the image holds.
+  const HOLE: u64 = 0;
+  const DATA: u64 = 1;
+  const MAPPED_UNWRITTEN: u64 = 2;
+
+  /// The files of `/dir/extents`.
+  const FRAG: u64 = 0;
+  const DEEP: u64 = 1;
+  const UNWRITTEN_FILE: u64 = 2;
+
+  /// Blocks of each file up to its last extent, and the sizes in bytes.
+  const FRAG_SIZE: u64 = 47 * BLOCK - 100;
+  const DEEP_SIZE: u64 = 3999 * BLOCK;
+  const UNWRITTEN_SIZE: u64 = 18 * BLOCK;
+
+  /// Runs the checks. Interrupts are turned on for the scratch disk and
+  /// the image (the driver sleeps on its interrupt) and left as found.
+  /// Panics on the first violation.
+  function run(): void {
+    let fs: *mut Ext2::FileSystem = &mut ExtentsTestState::fs as *mut Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut ExtentsTestState::inode as *mut Ext2::Inode;
+
+    checkRoot(fs, inode);
+    checkRootCorruption(fs, inode);
+    checkDispatch(fs, inode);
+    checkWriterRefusals(fs, inode);
+
+    let wasEnabled: boolean = Arch::Cpu::interruptsEnabled();
+    let scratch: u64 = Tests::Ext2::findDisk(SCRATCH_SERIAL);
+
+    Arch::Cpu::enableInterrupts();
+
+    if (scratch == Virtio::Block::count()) {
+      Drivers::Console::writeLine("extents: self-test ok, roots, holes, unwritten extents and every corruption of a root answered with a status, no trees on the scratch disk");
+    } else {
+      checkScratch(scratch, fs, inode);
+      Drivers::Console::writeLine("extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status");
+    }
+
+    let data: u64 = Tests::Ext2::findDisk("data");
+
+    if (data != Virtio::Block::count() && Tests::Seeded::isExtent(data)) {
+      checkImage(data, fs, inode);
+      Drivers::Console::writeLine("extents: image self-test ok, depth 1 and depth 2 trees, holes and unwritten extents read back from the extent image");
+    }
+
+    if (!wasEnabled) {
+      Arch::Cpu::disableInterrupts();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Builders.
+  // -------------------------------------------------------------------------
+
+  /// Prints `what` and panics unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("extents self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("extents self-test: a lookup did not give the expected answer");
+    }
+  }
+
+  /// A file system record of `blocks` blocks on `disk` that has the feature.
+  function useFileSystem(fs: *mut Ext2::FileSystem, disk: u64, blocks: u64): void {
+    Ext2::Reader::clear(fs);
+    (*fs).disk = disk;
+    (*fs).blockSize = 4096;
+    (*fs).blocksCount = blocks;
+    (*fs).featureIncompat = WITH_FEATURE;
+  }
+
+  /// The 60 bytes of `i_block` of `inode`, with the flag set and the other
+  /// fields as of a file of 100 blocks.
+  function rootOf(inode: *mut Ext2::Inode): *mut u8 {
+    let mut word: u64 = 0;
+
+    while (word < 15) {
+      (*inode).blocks[word] = 0;
+      word += 1;
+    }
+
+    (*inode).number = 12;
+    (*inode).flags = FLAG;
+    (*inode).size = 100 * BLOCK;
+    (*inode).sectors = 800;
+
+    return &mut (*inode).blocks[0] as *mut u8;
+  }
+
+  /// The header of the node at `node`.
+  function header(node: *mut u8, entries: u64, max: u64, depth: u64): void {
+    Ext2::Writer::write16(node, 0, 0xF30A);
+    Ext2::Writer::write16(node, 2, entries);
+    Ext2::Writer::write16(node, 4, max);
+    Ext2::Writer::write16(node, 6, depth);
+    Ext2::Writer::write32(node, 8, 0);
+  }
+
+  /// Leaf entry `slot` of the node at `node`: file blocks from `first`, the
+  /// length word `length` and the disk block `start` (48 bits).
+  function leaf(node: *mut u8, slot: u64, first: u64, length: u64, start: u64): void {
+    let entry: *mut u8 = node + 12 + slot * 12;
+
+    Ext2::Writer::write32(entry, 0, first);
+    Ext2::Writer::write16(entry, 4, length);
+    Ext2::Writer::write16(entry, 6, start >> 32);
+    Ext2::Writer::write32(entry, 8, start & 0xFFFFFFFF);
+  }
+
+  /// Index entry `slot` of the node at `node`: file blocks from `first`,
+  /// the node block `child` (48 bits).
+  function index(node: *mut u8, slot: u64, first: u64, child: u64): void {
+    let entry: *mut u8 = node + 12 + slot * 12;
+
+    Ext2::Writer::write32(entry, 0, first);
+    Ext2::Writer::write32(entry, 4, child & 0xFFFFFFFF);
+    Ext2::Writer::write16(entry, 8, child >> 32);
+    Ext2::Writer::write16(entry, 10, 0);
+  }
+
+  /// Two extents in the root: 0-3 at 100 and 10-13 at 200.
+  function twoExtents(inode: *mut Ext2::Inode): *mut u8 {
+    let root: *mut u8 = rootOf(inode);
+
+    header(root, 2, 4, 0);
+    leaf(root, 0, 0, 4, 100);
+    leaf(root, 1, 10, 4, 200);
+
+    return root;
+  }
+
+  // -------------------------------------------------------------------------
+  // Answers.
+  // -------------------------------------------------------------------------
+
+  /// `find` and `blockOf` of `fileBlock` answer `status`, and `blockOf`
+  /// leaves `*block` as it was.
+  function expectStatus(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, status: u64, what: str): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let mut block: u64 = 0xDEAD;
+
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, path) == status, what);
+    must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == status
+      && block == 0xDEAD, what);
+  }
+
+  /// An extent covers `fileBlock`: it starts at `start` for the block `first`
+  /// of the extent `first`, `blockOf` says the disk block (or 0 when it is
+  /// unwritten) and `unwritten` is as given.
+  function expectFound(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, start: u64, unwritten: boolean, what: str): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let mut block: u64 = 0xDEAD;
+
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, path) == Ext2::Reader::OK, what);
+    must((*path).found && (*path).unwritten == unwritten && (*path).first <= fileBlock && fileBlock < (*path).first + (*path).length
+      && (*path).start + (fileBlock - (*path).first) == start, what);
+    must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == Ext2::Reader::OK
+      && block == (unwritten ? 0 : start), what);
+  }
+
+  /// No extent covers `fileBlock`: a hole, which `blockOf` reports as block 0.
+  function expectHole(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, what: str): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let mut block: u64 = 0xDEAD;
+
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, path) == Ext2::Reader::OK, what);
+    must(!(*path).found, what);
+    must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == Ext2::Reader::OK
+      && block == 0, what);
+  }
+
+  // -------------------------------------------------------------------------
+  // Roots in memory.
+  // -------------------------------------------------------------------------
+
+  /// Four extents in the root: 0-2 at 100, 10 at 2^32 + 5 (the high bits of
+  /// a block number), 20-32787 at 300 (the longest written extent) and
+  /// 60000-60004 unwritten at 40000.
+  function checkRoot(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 0, WIDE);
+
+    let root: *mut u8 = rootOf(inode);
+
+    header(root, 4, 4, 0);
+    leaf(root, 0, 0, 3, 100);
+    leaf(root, 1, 10, 1, 0x100000005);
+    leaf(root, 2, 20, LONGEST, 300);
+    leaf(root, 3, 60000, UNWRITTEN + 5, 40000);
+
+    expectFound(fs, inode, 0, 100, false, "the first block of the first extent");
+    expectFound(fs, inode, 1, 101, false, "the middle of an extent");
+    expectFound(fs, inode, 2, 102, false, "the last block of the first extent");
+    expectHole(fs, inode, 3, "the block after the first extent");
+    expectHole(fs, inode, 9, "the block before the second extent");
+    expectFound(fs, inode, 10, 0x100000005, false, "a block number with its high bits set");
+    expectHole(fs, inode, 11, "the block after the second extent");
+    expectHole(fs, inode, 19, "the block before an extent of 32768 blocks");
+    expectFound(fs, inode, 20, 300, false, "the first block of an extent of 32768 blocks");
+    expectFound(fs, inode, 20 + LONGEST - 1, 300 + LONGEST - 1, false, "the last block of an extent of 32768 blocks");
+    expectHole(fs, inode, 20 + LONGEST, "the block after an extent of 32768 blocks");
+    expectHole(fs, inode, 59999, "the block before an unwritten extent");
+    expectFound(fs, inode, 60000, 40000, true, "the first block of an unwritten extent");
+    expectFound(fs, inode, 60004, 40004, true, "the last block of an unwritten extent");
+    expectHole(fs, inode, 60005, "the block after the last extent");
+    expectHole(fs, inode, 1000000, "a block far past the last extent");
+    expectHole(fs, inode, Ext2::Reader::FILE_BLOCK_LIMIT - 1, "the last block the reader reaches");
+    expectStatus(fs, inode, Ext2::Reader::FILE_BLOCK_LIMIT, Ext2::Reader::TOO_LARGE, "the first block past the reader's range");
+
+    // A hole before the first extent, and the empty root.
+    let single: *mut u8 = rootOf(inode);
+
+    header(single, 1, 4, 0);
+    leaf(single, 0, 5, 2, 700);
+    expectHole(fs, inode, 4, "the block before the only extent");
+    expectFound(fs, inode, 5, 700, false, "the first block of the only extent");
+    expectFound(fs, inode, 6, 701, false, "the last block of the only extent");
+    expectHole(fs, inode, 7, "the block after the only extent");
+
+    let empty: *mut u8 = rootOf(inode);
+
+    header(empty, 0, 4, 0);
+    expectHole(fs, inode, 0, "block 0 of an empty root");
+    expectHole(fs, inode, 12345, "a block of an empty root");
+
+    // An extent that ends exactly at file block 2^32 is valid.
+    let top: *mut u8 = rootOf(inode);
+
+    header(top, 1, 4, 0);
+    leaf(top, 0, 0xFFFFFFFE, 2, 900);
+    expectHole(fs, inode, 0, "an extent that ends at file block 2^32");
+  }
+
+  /// Each corruption of a root answers `CORRUPT` and changes nothing; the
+  /// boundaries just inside are accepted.
+  function checkRootCorruption(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 0, SMALL);
+
+    let mut root: *mut u8 = twoExtents(inode);
+
+    expectFound(fs, inode, 0, 100, false, "the root the corruptions start from");
+    expectFound(fs, inode, 13, 203, false, "the last block of the root the corruptions start from");
+
+    Ext2::Writer::write16(root, 0, 0xF30B);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "a bad magic");
+
+    root = twoExtents(inode);
+    leaf(root, 2, 20, 4, 300);
+    header(root, 3, 2, 0);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "more entries than max");
+    expectStatus(fs, inode, 21, Ext2::Reader::CORRUPT, "more entries than max, in a block the third extent covers");
+
+    root = twoExtents(inode);
+    header(root, 2, 5, 0);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "max past the room of the root");
+
+    root = twoExtents(inode);
+    header(root, 2, 4, 6);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "a depth of 6");
+
+    root = twoExtents(inode);
+    header(root, 0, 4, 1);
+
+    let before: u64 = reads();
+
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "an index node without entries");
+    must(reads() == before, "an index node without entries was followed to a block");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 2, 4, 200);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "an extent that overlaps the one before it");
+    expectStatus(fs, inode, 12, Ext2::Reader::CORRUPT, "an overlap, in a block the second extent covers");
+
+    root = twoExtents(inode);
+    leaf(root, 0, 10, 4, 100);
+    leaf(root, 1, 0, 4, 200);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "extents out of order");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 0, 4, 200);
+    expectStatus(fs, inode, 5, Ext2::Reader::CORRUPT, "two extents that start at the same block");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 10, 0, 200);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "a length of 0 in an entry the lookup does not reach");
+
+    root = twoExtents(inode);
+    leaf(root, 0, 0, 0, 100);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "a length of 0");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 10, 4, 0);
+    expectStatus(fs, inode, 11, Ext2::Reader::CORRUPT, "a start of 0");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 10, 4, SMALL - 3);
+    expectStatus(fs, inode, 10, Ext2::Reader::CORRUPT, "an extent that ends one block past the file system");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 10, 4, SMALL - 4);
+    expectFound(fs, inode, 13, SMALL - 1, false, "an extent that ends on the last block of the file system");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 10, 4, BIT_32 | 200);
+    expectStatus(fs, inode, 10, Ext2::Reader::CORRUPT, "a block number whose high bits put it past the file system");
+
+    root = twoExtents(inode);
+    leaf(root, 1, 0xFFFFFFFF, 2, 200);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "a file block range past 32 bits");
+
+    root = twoExtents(inode);
+    (*fs).featureIncompat = WITHOUT_FEATURE;
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "the extents flag on a file system without the feature");
+    (*fs).featureIncompat = WITH_FEATURE;
+    expectFound(fs, inode, 0, 100, false, "the same inode with the feature");
+  }
+
+  /// The flag chooses the format: the same 60 bytes are an extent root with
+  /// it and an indirect block map without.
+  function checkDispatch(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 0, SMALL);
+    twoExtents(inode);
+    expectFound(fs, inode, 0, 100, false, "an inode with the flag is read through its extents");
+
+    (*inode).flags = 0;
+
+    // Direct block 0 is the first word of the header, a number past the
+    // file system.
+    expectIndirect(fs, inode, 0, Ext2::Reader::CORRUPT, 0xDEAD, "an inode without the flag is read as an indirect one");
+
+    (*inode).blocks[0] = 77;
+    (*inode).blocks[1] = 0;
+    expectIndirect(fs, inode, 0, Ext2::Reader::OK, 77, "an indirect inode is still read through its pointers");
+    expectIndirect(fs, inode, 1, Ext2::Reader::OK, 0, "an indirect hole");
+  }
+
+  /// `blockOf` of `fileBlock` of an inode without the flag answers `status`
+  /// and, when it is `OK`, `*block` is `wanted`; otherwise it is left as it
+  /// was (0xDEAD).
+  function expectIndirect(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, status: u64, wanted: u64, what: str): void {
+    let mut block: u64 = 0xDEAD;
+
+    must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == status
+      && block == wanted, what);
+  }
+
+  /// `mapBlock` and `truncate` refuse an inode with the flag and change
+  /// neither it nor the disk (T2 writes extents; until then nothing may
+  /// treat their words as block pointers).
+  function checkWriterRefusals(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 0, SMALL);
+    twoExtents(inode);
+
+    let mut block: u64 = 0xDEAD;
+    let words: u64 = (*inode).blocks[0] as u64 + (*inode).blocks[1] as u64 + (*inode).blocks[3] as u64 + (*inode).blocks[4] as u64;
+
+    must(Ext2::Writer::mapBlock(fs as *Ext2::FileSystem, inode, 0, &mut block as *mut u64) == Ext2::Writer::READ_ONLY && block == 0xDEAD,
+      "mapBlock of a block of an extent inode was not refused");
+    must(Ext2::Writer::mapBlock(fs as *Ext2::FileSystem, inode, 50, &mut block as *mut u64) == Ext2::Writer::READ_ONLY && block == 0xDEAD,
+      "mapBlock of a hole of an extent inode was not refused");
+    must(Ext2::Writer::truncate(fs as *Ext2::FileSystem, inode, 0) == Ext2::Writer::READ_ONLY,
+      "truncate of an extent inode was not refused");
+    must((*inode).size == 100 * BLOCK && (*inode).sectors == 800 && (*inode).flags == FLAG
+      && (*inode).blocks[0] as u64 + (*inode).blocks[1] as u64 + (*inode).blocks[3] as u64 + (*inode).blocks[4] as u64 == words,
+      "a refused change touched the inode");
+  }
+
+  // -------------------------------------------------------------------------
+  // Trees on the scratch disk.
+  // -------------------------------------------------------------------------
+
+  /// The cache entry of scratch block `block` after zeroing it, with the
+  /// header of an empty node of `depth`; the caller fills it and calls
+  /// `close`. Returns the entry; `*bytes` is the node.
+  function open(disk: u64, block: u64, entries: u64, max: u64, depth: u64, bytes: *mut *mut u8): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      @panic("extents self-test: a scratch block did not read");
+    }
+
+    *bytes = Dev::Blocks::data(entry);
+    Lib::Mem::fill(*bytes, 0, 4096);
+    header(*bytes, entries, max, depth);
+
+    return entry;
+  }
+
+  /// Marks the node dirty and gives the entry back.
+  function close(entry: u64): void {
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+  }
+
+  /// Node `block` of `depth` with one entry: an index to `child` from file
+  /// block 0 when `depth` is above 0, otherwise a leaf of 8 blocks at 9000.
+  function chainNode(disk: u64, block: u64, depth: u64, child: u64): void {
+    let mut bytes: *mut u8 = null;
+    let entry: u64 = open(disk, block, 1, 340, depth, &mut bytes as *mut *mut u8);
+
+    if (depth == 0) {
+      leaf(bytes, 0, 0, 8, 9000);
+    } else {
+      index(bytes, 0, 0, child);
+    }
+
+    close(entry);
+  }
+
+  /// Blocks the cache served so far, hits and misses.
+  function reads(): u64 {
+    return Dev::Blocks::hitCount() + Dev::Blocks::missCount();
+  }
+
+  /// Runs every check on the scratch disk and leaves it zeroed in the
+  /// blocks it used.
+  function checkScratch(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, disk, SMALL);
+
+    checkThreeLeaves(disk, fs, inode);
+    checkChains(disk, fs, inode);
+    checkWrongDepths(disk, fs, inode);
+    checkLoops(disk, fs, inode);
+    checkChildren(disk, fs, inode);
+    checkNodes(disk, fs, inode);
+    checkFullLeaf(disk, fs, inode);
+
+    // Zero what the checks wrote, and require that no entry is held.
+    let mut block: u64 = FIRST_NODE;
+
+    while (block <= LAST_NODE) {
+      let mut entry: u64 = 0;
+
+      if (Dev::Blocks::get(disk, block, &mut entry as *mut u64) != Dev::Blocks::OK) {
+        @panic("extents self-test: a scratch block did not read back");
+      }
+
+      Lib::Mem::fill(Dev::Blocks::data(entry), 0, 4096);
+      Dev::Blocks::markDirty(entry);
+      Dev::Blocks::release(entry);
+      block += 1;
+    }
+
+    if (Dev::Blocks::sync(disk) != Dev::Blocks::OK || Dev::Blocks::forget(disk) != 0) {
+      @panic("extents self-test: a block cache entry of the scratch disk is still referenced");
+    }
+  }
+
+  /// A root of 3 index entries (from file blocks 5, 100 and 500, to the
+  /// leaves 8, 9 and 10), each leaf of two extents, with holes between them,
+  /// and checks around every boundary.
+  function checkThreeLeaves(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let mut bytes: *mut u8 = null;
+    let mut entry: u64 = open(disk, 8, 2, 340, 0, &mut bytes as *mut *mut u8);
+
+    leaf(bytes, 0, 5, 5, 1000);
+    leaf(bytes, 1, 50, 10, 2000);
+    close(entry);
+
+    entry = open(disk, 9, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 100, 4, 3000);
+    leaf(bytes, 1, 200, 100, 4000);
+    close(entry);
+
+    entry = open(disk, 10, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 500, 1, 5000);
+    leaf(bytes, 1, 1000, UNWRITTEN + 10, 6000);
+    close(entry);
+
+    let root: *mut u8 = rootOf(inode);
+
+    header(root, 3, 4, 1);
+    index(root, 0, 5, 8);
+    index(root, 1, 100, 9);
+    index(root, 2, 500, 10);
+
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let before: u64 = reads();
+
+    expectHole(fs, inode, 0, "a block before the first index entry");
+    expectHole(fs, inode, 4, "the block before the first extent of the first leaf");
+    expectFound(fs, inode, 5, 1000, false, "the first block of the first leaf");
+    expectFound(fs, inode, 9, 1004, false, "the last block of the first extent of the first leaf");
+    expectHole(fs, inode, 10, "the block after it");
+    expectHole(fs, inode, 49, "the block before the second extent of the first leaf");
+    expectFound(fs, inode, 50, 2000, false, "the first block of the second extent of the first leaf");
+    expectFound(fs, inode, 59, 2009, false, "the last block of the first leaf's extents");
+    expectHole(fs, inode, 60, "the block after the last extent of the first leaf");
+    expectHole(fs, inode, 99, "the last block the first index entry covers");
+    expectFound(fs, inode, 100, 3000, false, "the first block of the second leaf");
+    expectFound(fs, inode, 103, 3003, false, "the last block of the first extent of the second leaf");
+    expectHole(fs, inode, 104, "a hole in the second leaf");
+    expectHole(fs, inode, 199, "the block before the second extent of the second leaf");
+    expectFound(fs, inode, 200, 4000, false, "the first block of the second extent of the second leaf");
+    expectFound(fs, inode, 299, 4099, false, "the last block of the second extent of the second leaf");
+    expectHole(fs, inode, 300, "the block after the second leaf's last extent");
+    expectHole(fs, inode, 499, "the last block the second index entry covers");
+    expectFound(fs, inode, 500, 5000, false, "the first block of the third leaf");
+    expectHole(fs, inode, 501, "the block after the third leaf's first extent");
+    expectHole(fs, inode, 999, "the block before the unwritten extent of the third leaf");
+    expectFound(fs, inode, 1000, 6000, true, "the first block of the unwritten extent");
+    expectFound(fs, inode, 1009, 6009, true, "the last block of the unwritten extent");
+    expectHole(fs, inode, 1010, "the block after the last extent of the tree");
+    expectHole(fs, inode, 100000, "a block far past the last extent");
+
+    // 25 lookups, each through `find` and `blockOf`, each reading exactly
+    // the one leaf.
+    must(reads() - before == 2 * 25, "a lookup in a tree of depth 1 did not read exactly one block");
+
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 250, path) == Ext2::Reader::OK && (*path).found
+      && (*path).depth == 1 && (*path).blocks[0] == 0 && (*path).blocks[1] == 9 && (*path).indexes[0] == 1 && (*path).indexes[1] == 1,
+      "the path of a lookup does not name the second leaf and its second extent");
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 150, path) == Ext2::Reader::OK && !(*path).found
+      && (*path).depth == 1 && (*path).blocks[1] == 9 && (*path).indexes[1] == 1,
+      "the path of a hole does not name the position after the first extent of the second leaf");
+  }
+
+  /// Chains of depth 1 to 5: one index entry per level, one leaf of 8
+  /// blocks at 9000; the walk reads exactly `depth` blocks, also past the
+  /// extent. Depth 6 is refused before any read.
+  function checkChains(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let mut depth: u64 = 1;
+
+    while (depth <= 5) {
+      buildChain(disk, inode, depth);
+
+      let before: u64 = reads();
+
+      must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 3, path) == Ext2::Reader::OK && (*path).found
+        && (*path).start + 3 - (*path).first == 9003 && (*path).depth == depth, "a chain did not find its extent");
+      must(reads() - before == depth, "the walk of a chain did not read exactly depth blocks");
+
+      let mut level: u64 = 1;
+
+      while (level <= depth) {
+        must((*path).blocks[level] == FIRST_NODE + level - 1, "the path of a chain names the wrong block");
+        level += 1;
+      }
+
+      expectFound(fs, inode, 7, 9007, false, "the last block of a chain's extent");
+      expectHole(fs, inode, 8, "the block after a chain's extent");
+      depth += 1;
+    }
+
+    buildChain(disk, inode, 6);
+
+    let before: u64 = reads();
+
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a chain of depth 6");
+    must(reads() == before, "a tree of depth 6 was read");
+  }
+
+  /// Root of `depth` over blocks 8, 9, ... (`depth` nodes, the last a leaf).
+  function buildChain(disk: u64, inode: *mut Ext2::Inode, depth: u64): void {
+    let root: *mut u8 = rootOf(inode);
+    let mut level: u64 = 1;
+
+    header(root, 1, 4, depth);
+    index(root, 0, 0, FIRST_NODE);
+
+    while (level <= depth && level <= 5) {
+      chainNode(disk, FIRST_NODE + level - 1, depth - level, FIRST_NODE + level);
+      level += 1;
+    }
+  }
+
+  /// A child whose depth is not the parent's minus one.
+  function checkWrongDepths(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let root: *mut u8 = rootOf(inode);
+
+    // Root of depth 2, child a leaf (should be depth 1).
+    header(root, 1, 4, 2);
+    index(root, 0, 0, 8);
+    chainNode(disk, 8, 0, 0);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a leaf where an index node of depth 1 belongs");
+
+    // Root of depth 1, child an index node (should be a leaf).
+    chainNode(disk, 8, 1, 9);
+    chainNode(disk, 9, 0, 0);
+    header(root, 1, 4, 1);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an index node where a leaf belongs");
+
+    // Root of depth 2, child of depth 2 (the parent's own).
+    chainNode(disk, 8, 2, 9);
+    header(root, 1, 4, 2);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a child of the parent's own depth");
+
+    // Root of depth 3, child of depth 1 (skips a level).
+    chainNode(disk, 8, 1, 9);
+    header(root, 1, 4, 3);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a child that skips a level");
+  }
+
+  /// A node that points at itself, a cycle of two nodes and one of four:
+  /// answered with `CORRUPT`, and the walk reads at most 5 blocks.
+  function checkLoops(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let root: *mut u8 = rootOf(inode);
+    let mut before: u64 = reads();
+
+    // Block 8 of depth 1 points at block 8.
+    header(root, 1, 4, 1);
+    index(root, 0, 0, 8);
+    chainNode(disk, 8, 1, 8);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a node that points at itself");
+    must(reads() - before <= 2 * Ext2::Extents::MAX_DEPTH, "the walk of a node that points at itself read too many blocks");
+
+    // Depth 3 root -> 8 (depth 2) -> 9 (depth 1) -> 8.
+    header(root, 1, 4, 3);
+    chainNode(disk, 8, 2, 9);
+    chainNode(disk, 9, 1, 8);
+    before = reads();
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a cycle of two nodes");
+    must(reads() - before <= 2 * Ext2::Extents::MAX_DEPTH, "the walk of a cycle of two nodes read too many blocks");
+
+    // Depth 5 root -> 8 (4) -> 9 (3) -> 10 (2) -> 11 (1) -> 8.
+    header(root, 1, 4, 5);
+    chainNode(disk, 8, 4, 9);
+    chainNode(disk, 9, 3, 10);
+    chainNode(disk, 10, 2, 11);
+    chainNode(disk, 11, 1, 8);
+    before = reads();
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a cycle of four nodes");
+    must(reads() - before <= 2 * Ext2::Extents::MAX_DEPTH, "the walk of a cycle of four nodes read too many blocks");
+  }
+
+  /// A child block that is 0, past the file system, with its high bits set,
+  /// the last block of the file system (not on the disk: `IO`) or past the
+  /// scratch disk.
+  function checkChildren(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let root: *mut u8 = rootOf(inode);
+
+    // Block 8 is a valid leaf: an entry that names it by its low bits alone
+    // would be answered.
+    chainNode(disk, 8, 0, 0);
+    header(root, 1, 4, 1);
+
+    index(root, 0, 0, 0);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an index entry for block 0");
+
+    index(root, 0, 0, SMALL);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an index entry one block past the file system");
+
+    index(root, 0, 0, BIT_32 | 8);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an index entry whose high bits put it past the file system");
+
+    index(root, 0, 0, SMALL - 1);
+    expectStatus(fs, inode, 3, Ext2::Reader::IO, "an index entry for a block the disk cannot read");
+
+    index(root, 0, 0, 300);
+    expectStatus(fs, inode, 3, Ext2::Reader::IO, "an index entry for a block past the disk");
+
+    // An entry the lookup does not choose is checked too.
+    index(root, 0, 0, 8);
+    index(root, 1, 100, SMALL);
+    header(root, 2, 4, 1);
+    chainNode(disk, 8, 0, 0);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a bad index entry the lookup does not choose");
+
+    // Index entries out of order, and equal.
+    index(root, 1, 100, 8);
+    index(root, 0, 200, 8);
+    expectStatus(fs, inode, 150, Ext2::Reader::CORRUPT, "index entries out of order");
+    index(root, 0, 100, 8);
+    expectStatus(fs, inode, 150, Ext2::Reader::CORRUPT, "two index entries from the same block");
+    index(root, 0, 0, 8);
+    expectFound(fs, inode, 3, 9003, false, "the index that the two checks above started from");
+  }
+
+  /// A child with a bad magic, more entries than `max`, `max` past the room
+  /// of a block, an index node without entries, overlapping or empty extents
+  /// or an extent past the file system.
+  function checkNodes(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let root: *mut u8 = rootOf(inode);
+    let mut bytes: *mut u8 = null;
+
+    header(root, 1, 4, 1);
+    index(root, 0, 0, 8);
+
+    chainNode(disk, 8, 0, 0);
+    expectFound(fs, inode, 3, 9003, false, "the leaf the corruptions start from");
+
+    let mut entry: u64 = open(disk, 8, 1, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    Ext2::Writer::write16(bytes, 0, 0xF30B);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "a bad magic in a child");
+
+    entry = open(disk, 8, 3, 2, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    leaf(bytes, 1, 10, 4, 9100);
+    leaf(bytes, 2, 20, 4, 9200);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "more entries than max in a child");
+    expectStatus(fs, inode, 21, Ext2::Reader::CORRUPT, "more entries than max in a child, in a block its third extent covers");
+
+    entry = open(disk, 8, 1, 341, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "max past the room of a block");
+
+    header(root, 1, 4, 2);
+    entry = open(disk, 8, 0, 340, 1, &mut bytes as *mut *mut u8);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an index node without entries in a child");
+    header(root, 1, 4, 1);
+
+    entry = open(disk, 8, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    leaf(bytes, 1, 7, 8, 9100);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "overlapping extents in a child");
+
+    entry = open(disk, 8, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    leaf(bytes, 1, 8, 0, 9100);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an extent of length 0 in a child");
+
+    entry = open(disk, 8, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    leaf(bytes, 1, 8, 8, SMALL - 7);
+    close(entry);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "an extent past the file system in a child");
+
+    entry = open(disk, 8, 2, 340, 0, &mut bytes as *mut *mut u8);
+    leaf(bytes, 0, 0, 8, 9000);
+    leaf(bytes, 1, 8, 8, SMALL - 8);
+    close(entry);
+    expectFound(fs, inode, 15, SMALL - 1, false, "an extent that ends on the last block of the file system, in a child");
+    expectFound(fs, inode, 0, 9000, false, "the extent before it");
+
+    // Depth 2: an index node of a child with two entries out of order.
+    header(root, 1, 4, 2);
+    entry = open(disk, 8, 2, 340, 1, &mut bytes as *mut *mut u8);
+    index(bytes, 0, 10, 9);
+    index(bytes, 1, 10, 9);
+    close(entry);
+    chainNode(disk, 9, 0, 0);
+    expectStatus(fs, inode, 3, Ext2::Reader::CORRUPT, "equal index entries in a child");
+  }
+
+  /// A leaf of 340 entries (the room of a block) is read, one of 341 is
+  /// refused, and the first, middle and last extents are found.
+  function checkFullLeaf(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let root: *mut u8 = rootOf(inode);
+    let mut bytes: *mut u8 = null;
+    let entry: u64 = open(disk, 8, 340, 340, 0, &mut bytes as *mut *mut u8);
+    let mut slot: u64 = 0;
+
+    while (slot < 340) {
+      leaf(bytes, slot, slot * 2, 1, 1000 + slot);
+      slot += 1;
+    }
+
+    close(entry);
+    header(root, 1, 4, 1);
+    index(root, 0, 0, 8);
+
+    expectFound(fs, inode, 0, 1000, false, "the first extent of a full leaf");
+    expectHole(fs, inode, 1, "a hole in a full leaf");
+    expectFound(fs, inode, 338, 1169, false, "the middle extent of a full leaf");
+    expectFound(fs, inode, 678, 1339, false, "the last extent of a full leaf");
+    expectHole(fs, inode, 679, "the block after a full leaf");
+
+    let mut dirty: u64 = 0;
+
+    if (Dev::Blocks::get(disk, 8, &mut dirty as *mut u64) != Dev::Blocks::OK) {
+      @panic("extents self-test: a scratch block did not read");
+    }
+
+    Ext2::Writer::write16(Dev::Blocks::data(dirty), 2, 341);
+    Dev::Blocks::markDirty(dirty);
+    Dev::Blocks::release(dirty);
+    expectStatus(fs, inode, 0, Ext2::Reader::CORRUPT, "341 entries in a block");
+  }
+
+  // -------------------------------------------------------------------------
+  // The extent image.
+  // -------------------------------------------------------------------------
+
+  /// What file block `block` of `file` holds in the layout the image was
+  /// built with (scripts/extentgate.sh).
+  function kindOf(file: u64, block: u64): u64 {
+    if (file == FRAG) {
+      // Islands of 1, 2 and 3 blocks at file blocks 4 * i, for i in 0..12.
+      if (block >= 48 || block % 4 >= 1 + (block / 4) % 3) {
+        return HOLE;
+      }
+
+      return DATA;
+    }
+
+    if (file == DEEP) {
+      return (block % 2 == 0 && block <= 3998) ? DATA : HOLE;
+    }
+
+    // Data 2-5 and 10, unwritten 6-9 and 14-15.
+    if ((block >= 2 && block <= 5) || block == 10) {
+      return DATA;
+    }
+
+    if ((block >= 6 && block <= 9) || block == 14 || block == 15) {
+      return MAPPED_UNWRITTEN;
+    }
+
+    return HOLE;
+  }
+
+  /// Byte `offset` of data block `block`: its number, 4 bytes little endian,
+  /// then (block * 131 + offset * 7 + 3) & 255.
+  function patternAt(block: u64, offset: u64): u8 {
+    if (offset < 4) {
+      return ((block >> (offset * 8)) & 255) as u8;
+    }
+
+    return ((block * 131 + offset * 7 + 3) & 255) as u8;
+  }
+
+  /// The size of `file` in bytes.
+  function sizeOf(file: u64): u64 {
+    return file == FRAG ? FRAG_SIZE : (file == DEEP ? DEEP_SIZE : UNWRITTEN_SIZE);
+  }
+
+  /// Looks up every block of the three files of `/dir/extents`, the shapes
+  /// of the trees and the content of every data block.
+  function checkImage(disk: u64, fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let cachedBefore: u64 = Dev::Blocks::cachedCount();
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("extents self-test: no frame");
+    }
+
+    if (Ext2::Reader::mount(disk, fs) != Ext2::Reader::OK || ((*fs).featureIncompat & 0x40) == 0
+      || (*fs).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY) {
+      @panic("extents self-test: the extent image did not mount read-only for its extents");
+    }
+
+    checkRootShapes(fs, inode);
+    checkFile(fs, inode, frame, FRAG, 1, 12, 40);
+    checkFile(fs, inode, frame, DEEP, 2, 2000, 2000);
+    checkFile(fs, inode, frame, UNWRITTEN_FILE, 0, 4, 4);
+
+    Mm::Pmm::freeFrame(frame);
+
+    if (Dev::Blocks::forget(disk) != 0 || Dev::Blocks::cachedCount() != cachedBefore || Mm::Pmm::freeFrameCount() != freeBefore) {
+      @panic("extents self-test: the image checks leaked block references or frames");
+    }
+  }
+
+  /// `big`, `huge`, `hello.txt` and `empty` have their extents in the root.
+  function checkRootShapes(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+    let mut index: u64 = 0;
+
+    while (index < 4) {
+      Tests::Ext2::openPath(fs as *Ext2::FileSystem, Ext2::Reader::ROOT_INODE, rootName(index), inode);
+
+      must(Ext2::Extents::usesExtents(inode as *Ext2::Inode), "a file of the extent image does not use extents");
+      must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 0, path) == Ext2::Reader::OK && (*path).depth == 0
+        && (index == 3 ? !(*path).found : ((*path).found && (*path).first == 0)), "a seeded file does not have its extent in the root");
+
+      index += 1;
+    }
+
+    // `huge` is one extent of 1280 blocks.
+    Tests::Ext2::openPath(fs as *Ext2::FileSystem, Ext2::Reader::ROOT_INODE, "huge", inode);
+    must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 1279, path) == Ext2::Reader::OK && (*path).found
+      && (*path).first == 0 && (*path).length == 1280 && !(*path).unwritten, "huge is not one extent of 1280 blocks");
+  }
+
+  /// The names of the seeded files `checkRootShapes` looks at.
+  function rootName(index: u64): str {
+    if (index == 0) {
+      return "big";
+    }
+
+    if (index == 1) {
+      return "huge";
+    }
+
+    return index == 2 ? "hello.txt" : "empty";
+  }
+
+  /// The name of `file` in `/dir/extents`.
+  function fileName(file: u64): str {
+    return file == FRAG ? "frag" : (file == DEEP ? "deep" : "unwritten");
+  }
+
+  /// Every block of `file` from 0 to two past its size: the answer of
+  /// `find`, the block `blockOf` gives, the bytes `readFileBlock` reads. The
+  /// tree has `depth` levels below the root and `least` or more extents
+  /// (`most` or fewer).
+  function checkFile(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, frame: u64, file: u64, depth: u64, least: u64, most: u64): void {
+    let path: *mut Ext2::ExtentPath = &mut ExtentsTestState::path as *mut Ext2::ExtentPath;
+
+    Tests::Ext2::openPath(fs as *Ext2::FileSystem, Ext2::Reader::ROOT_INODE, "dir", inode);
+    Tests::Ext2::openPath(fs as *Ext2::FileSystem, (*inode).number, "extents", inode);
+    Tests::Ext2::openPath(fs as *Ext2::FileSystem, (*inode).number, fileName(file), inode);
+
+    must(Ext2::Extents::usesExtents(inode as *Ext2::Inode) && (*inode).size == sizeOf(file), "an extent file has the wrong size or no extents flag");
+
+    let blocks: u64 = (sizeOf(file) + 4095) / 4096;
+    let mut extents: u64 = 0;
+    let mut block: u64 = 0;
+
+    while (block < blocks + 2) {
+      let kind: u64 = kindOf(file, block);
+      let mut mapped: u64 = 0xDEAD;
+
+      must(Ext2::Extents::find(fs as *Ext2::FileSystem, inode as *Ext2::Inode, block, path) == Ext2::Reader::OK, "find failed in an extent file");
+      must((*path).depth == depth, "an extent file has a tree of another depth");
+      must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, block, &mut mapped as *mut u64) == Ext2::Reader::OK,
+        "blockOf failed in an extent file");
+
+      if (kind == HOLE) {
+        must(!(*path).found && mapped == 0, "a hole of an extent file is mapped");
+      } else {
+        must((*path).found && (*path).first <= block && block < (*path).first + (*path).length && (*path).start != 0
+          && (*path).unwritten == (kind == MAPPED_UNWRITTEN), "a block of an extent file has the wrong kind of extent");
+        must(mapped == (kind == DATA ? (*path).start + block - (*path).first : 0), "blockOf did not agree with find");
+
+        if (block == (*path).first) {
+          extents += 1;
+        }
+      }
+
+      checkContent(fs, inode, frame, file, block, kind);
+      block += 1;
+    }
+
+    must(extents >= least && extents <= most, "an extent file has an unexpected number of extents");
+
+    // Past the last extent and past the range.
+    expectHole(fs, inode, 100000, "a block far past the end of an extent file");
+    expectStatus(fs, inode, Ext2::Reader::FILE_BLOCK_LIMIT, Ext2::Reader::TOO_LARGE, "a block past the range of an extent file");
+  }
+
+  /// Reads `block` of `*inode` into `frame` (filled with 0xAA first) and
+  /// compares it: a data block with its pattern (all of it for the files
+  /// but `deep`, the first and last 64 bytes and every 64th otherwise),
+  /// the bytes past the size as zeros, a hole or an unwritten block as zeros
+  /// (all of it for the files but `deep`).
+  function checkContent(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, frame: u64, file: u64, block: u64, kind: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    Lib::Mem::fill(bytes, 0xAA, 4096);
+
+    must(Ext2::Reader::readFileBlock(fs as *Ext2::FileSystem, inode as *Ext2::Inode, block, frame) == Ext2::Reader::OK,
+      "readFileBlock failed in an extent file");
+
+    let start: u64 = block * 4096;
+    let size: u64 = sizeOf(file);
+    let mut offset: u64 = 0;
+
+    while (offset < 4096) {
+      let wanted: u8 = (kind == DATA && start + offset < size) ? patternAt(block, offset) : 0;
+
+      if (*(bytes + offset) != wanted) {
+        Drivers::Console::write("extents self-test: file ");
+        Drivers::Console::writeDecimal(file);
+        Drivers::Console::write(" block ");
+        Drivers::Console::writeDecimal(block);
+        Drivers::Console::write(" byte ");
+        Drivers::Console::writeDecimal(offset);
+        Drivers::Console::writeLine(" differs");
+        @panic("extents self-test: a block of an extent file did not read as it was written");
+      }
+
+      // `deep` checks the first 64 bytes, the last 64 and a spread.
+      if (file == DEEP && offset >= 64 && offset < 4032) {
+        offset = (offset + 61 < 4032) ? offset + 61 : 4032;
+      } else {
+        offset += 1;
+      }
+    }
+  }
+}

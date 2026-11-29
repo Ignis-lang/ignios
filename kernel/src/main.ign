@@ -65,6 +65,7 @@
 //!   ├─ Dev::Blocks::initialize + Tests::Blocks
 //!   │  .................................... block cache over the disks    dev/
 //!   ├─ Tests::Ext2 ........................ ext2 reader on the data disk  ext2/
+//!   ├─ Tests::Extents ..................... extent trees: lookups, corruption ext2/
 //!   ├─ Tests::Writer ...................... ext2 writer: allocators, files ext2/
 //!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-write fs/
 //!   ├─ Tests::Eviction .................... disk pages evicted from the cache fs/
@@ -240,6 +241,7 @@ function kmain(): void {
   Dev::Blocks::initialize();
   Tests::Blocks::run();
   Tests::Ext2::run();
+  Tests::Extents::run();
   Tests::Writer::run();
 
   // The initramfs tree stays the root; the data disk, when there is one,

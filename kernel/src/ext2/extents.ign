@@ -1,0 +1,390 @@
+//!
+//! # Extents
+//!
+//! The extent tree of an inode with the extents flag (`i_flags` bit 0x80000,
+//! the `extent` feature of ext4): which disk blocks hold which file blocks.
+//! This file reads it; `Ext2::Reader::blockOf` dispatches here for every
+//! inode that has the flag, so `readFileBlock`, the directory iterator, the
+//! VFS and the programs loader do not know the format.
+//!
+//! ## Format
+//!
+//! The 60 bytes of `i_block` are the root of a tree of nodes. A node is a
+//! header of 12 bytes and entries of 12 bytes, all little endian:
+//!
+//! ```text
+//!   header   0 eh_magic 0xF30A (u16)   2 eh_entries (u16)   4 eh_max (u16)
+//!            6 eh_depth (u16)          8 eh_generation (u32, unused)
+//!   index    0 ei_block (u32)   4 ei_leaf_lo (u32)   8 ei_leaf_hi (u16)   10 unused
+//!   leaf     0 ee_block (u32)   4 ee_len (u16)   6 ee_start_hi (u16)   8 ee_start_lo (u32)
+//! ```
+//!
+//! The root holds up to 4 entries (`ROOT_ENTRIES`), a node in a block up to
+//! 340 (`BLOCK_ENTRIES`). `eh_depth` is the number of levels below the node:
+//! 0 for a leaf, whose entries are extents, and above 0 for an index node,
+//! whose entries name the block of the node one level down. An index entry
+//! covers the file blocks from `ei_block` to the next entry's `ei_block`; an
+//! extent covers `ee_len` file blocks from `ee_block` and lies on disk from
+//! `ee_start` (hi and lo make 48 bits). An `ee_len` above 32768 is an
+//! unwritten extent of `ee_len - 32768` blocks (`fallocate`): it covers file
+//! blocks but its disk blocks hold nothing that may be read, so it reads as
+//! zeros, as a hole does. A file block no extent covers is a hole.
+//!
+//! ## Lookup
+//!
+//! `find` walks from the root to the leaf that covers (or would cover) a
+//! file block, one block read through `Dev::Blocks` per level below the
+//! root, and fills an `Ext2::ExtentPath`:
+//!
+//! ```text
+//!   depth        the root's eh_depth: the levels below the root
+//!   blocks[l]    the block of the node at level l (level 0 is the root: block 0)
+//!   indexes[l]   the entry taken at level l; at the leaf, the entry that covers
+//!                the file block when `found`, else the position an extent that
+//!                starts there would take (the number of entries before it)
+//!   found        an extent covers the file block: first, length, start, unwritten
+//! ```
+//!
+//! At an index node the entry taken is the last one whose `ei_block` is at or
+//! below the file block, the first one when there is none (the leaf then
+//! finds nothing). `map` is `find` for a caller that wants the disk block
+//! only: 0 for a hole and for an unwritten extent.
+//!
+//! ## Corruption
+//!
+//! Every node the walk reads is checked whole before any entry is trusted,
+//! and a failure answers `Ext2::Reader::CORRUPT` and reads nothing more:
+//!
+//! ```text
+//!   the header   magic; eh_entries above eh_max; eh_max above the room of the
+//!                node (4 or 340); at the root a depth above MAX_DEPTH (5); below
+//!                the root a depth that is not the parent's minus one; an index
+//!                node without entries
+//!   an index     ei_block not above the entry before it; a child block 0, at or
+//!                past the file system, or one already on the path (the node
+//!                itself included)
+//!   a leaf       ee_len 0; ee_block below the end of the extent before it (out
+//!                of order or overlapping); an extent that ends past file block
+//!                2^32; ee_start 0 or an extent that ends past the file system
+//!   the inode    the extents flag on a file system without the feature
+//! ```
+//!
+//! The walk is bounded by the depth: it reads at most `MAX_DEPTH` blocks and
+//! loops over at most 340 entries a node, so a node that points at itself or
+//! a cycle ends in a status. A block that cannot be read is `IO`; a file block
+//! at or past `Ext2::Reader::FILE_BLOCK_LIMIT` is `TOO_LARGE`.
+//!
+//! ## Locking
+//!
+//! Reading takes no lock of its own: the caller holds what `blockOf` needs
+//! (every node is read and released through `Dev::Blocks`, which has its own
+//! mutex), and the record the caller passes is its own.
+
+import Dev from "@dev";
+
+namespace Ext2 {
+  /// Where `Ext2::Extents::find` stopped; see the module header.
+  @cLayout
+  record ExtentPath {
+    /// The root's `eh_depth`: the levels below the root.
+    public depth: u64;
+
+    /// The block of the node at each level (level 0, the root in the
+    /// inode, is block 0), valid for levels 0 to `depth`.
+    public blocks: u64[6];
+
+    /// The entry taken at each level.
+    public indexes: u64[6];
+
+    /// True when an extent covers the file block: `first` is its first file
+    /// block, `length` its blocks (unwritten ones included), `start` the disk
+    /// block of `first`.
+    public found: boolean;
+    public first: u64;
+    public length: u64;
+    public start: u64;
+
+    /// True when the extent is unwritten (reads as zeros).
+    public unwritten: boolean;
+  }
+}
+
+namespace Ext2::Extents {
+  /// `i_flags` bit of an inode whose `i_block` is an extent root, and the
+  /// incompatible feature bit of a file system that has such inodes.
+  const FLAG: u64 = 0x80000;
+  const INCOMPAT_EXTENTS: u64 = 0x40;
+
+  /// The magic number of a node header.
+  const MAGIC: u64 = 0xF30A;
+
+  /// The deepest tree: levels below the root.
+  const MAX_DEPTH: u64 = 5;
+
+  /// Bytes of a node header and of an entry.
+  const HEADER_SIZE: u64 = 12;
+  const ENTRY_SIZE: u64 = 12;
+
+  /// Entries in the root (the 48 bytes of `i_block` after the header) and in
+  /// a node that fills a 4096-byte block.
+  const ROOT_ENTRIES: u64 = 4;
+  const BLOCK_ENTRIES: u64 = 340;
+
+  /// The longest written extent. `ee_len` above it is an unwritten extent of
+  /// `ee_len - WRITTEN_LENGTH` blocks.
+  const WRITTEN_LENGTH: u64 = 32768;
+
+  /// File blocks are 32 bits: an extent must end at or below this.
+  const BLOCK_RANGE: u64 = 0x100000000;
+
+  /// True when `*inode` has its blocks in an extent tree.
+  function usesExtents(inode: *Ext2::Inode): boolean {
+    return ((*inode).flags & FLAG) != 0;
+  }
+
+  /// Puts the disk block of file block `fileBlock` of `*inode` in `*block`: 0
+  /// for a hole and for an unwritten extent. `CORRUPT`, `IO` and `TOO_LARGE`
+  /// as `find`.
+  function map(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fileBlock: u64, block: *mut u64): u64 {
+    let mut path: Ext2::ExtentPath;
+    let found: *mut Ext2::ExtentPath = &mut path as *mut Ext2::ExtentPath;
+    let result: u64 = find(fs, inode, fileBlock, found);
+
+    if (result != Ext2::Reader::OK) {
+      return result;
+    }
+
+    if (!(*found).found || (*found).unwritten) {
+      *block = 0;
+    } else {
+      *block = (*found).start + (fileBlock - (*found).first);
+    }
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Walks the tree of `*inode` to file block `fileBlock` and fills `*path`
+  /// (see the module header). `OK` for a hole too. `CORRUPT` for a tree that
+  /// breaks a rule of the module header, `IO` when a node cannot be read,
+  /// `TOO_LARGE` for a file block past `Ext2::Reader::FILE_BLOCK_LIMIT`. `*path`
+  /// is not meaningful after a failure.
+  function find(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fileBlock: u64, path: *mut Ext2::ExtentPath): u64 {
+    let mut level: u64 = 0;
+
+    while (level <= MAX_DEPTH) {
+      (*path).blocks[level] = 0;
+      (*path).indexes[level] = 0;
+      level += 1;
+    }
+
+    (*path).depth = 0;
+    (*path).found = false;
+    (*path).first = 0;
+    (*path).length = 0;
+    (*path).start = 0;
+    (*path).unwritten = false;
+
+    if (fileBlock >= Ext2::Reader::FILE_BLOCK_LIMIT) {
+      return Ext2::Reader::TOO_LARGE;
+    }
+
+    if (((*fs).featureIncompat & INCOMPAT_EXTENTS) == 0) {
+      return Ext2::Reader::CORRUPT;
+    }
+
+    let mut bytes: *u8 = &(*inode).blocks[0] as *u8;
+    let mut capacity: u64 = ROOT_ENTRIES;
+    let mut held: u64 = Dev::Blocks::NO_ENTRY;
+    let mut result: u64 = Ext2::Reader::OK;
+
+    level = 0;
+
+    // Each pass checks one node and either ends in its leaf or moves to the
+    // child. The depth of the root is at most MAX_DEPTH and each child has
+    // exactly one less, so at most MAX_DEPTH + 1 nodes are visited.
+    while (true) {
+      let mut entries: u64 = 0;
+      let mut depth: u64 = 0;
+
+      result = checkHeader(bytes, capacity, &mut entries as *mut u64, &mut depth as *mut u64);
+
+      if (result == Ext2::Reader::OK && level == 0) {
+        if (depth > MAX_DEPTH) {
+          result = Ext2::Reader::CORRUPT;
+        } else {
+          (*path).depth = depth;
+        }
+      } else if (result == Ext2::Reader::OK && depth != (*path).depth - level) {
+        result = Ext2::Reader::CORRUPT;
+      }
+
+      if (result == Ext2::Reader::OK && depth > 0 && entries == 0) {
+        result = Ext2::Reader::CORRUPT;
+      }
+
+      if (result != Ext2::Reader::OK) {
+        break;
+      }
+
+      if (depth == 0) {
+        result = searchLeaf(fs, bytes, entries, fileBlock, path, level);
+        break;
+      }
+
+      let mut child: u64 = 0;
+
+      result = searchIndex(fs, bytes, entries, fileBlock, path, level, &mut child as *mut u64);
+
+      if (result != Ext2::Reader::OK) {
+        break;
+      }
+
+      if (held != Dev::Blocks::NO_ENTRY) {
+        Dev::Blocks::release(held);
+        held = Dev::Blocks::NO_ENTRY;
+      }
+
+      if (Dev::Blocks::get((*fs).disk, child, &mut held as *mut u64) != Dev::Blocks::OK) {
+        held = Dev::Blocks::NO_ENTRY;
+        result = Ext2::Reader::IO;
+        break;
+      }
+
+      level += 1;
+      (*path).blocks[level] = child;
+      bytes = Dev::Blocks::data(held) as *u8;
+      capacity = BLOCK_ENTRIES;
+    }
+
+    if (held != Dev::Blocks::NO_ENTRY) {
+      Dev::Blocks::release(held);
+    }
+
+    return result;
+  }
+
+  /// Checks the header of the node at `bytes`, which has room for `capacity`
+  /// entries, and puts its entry count and depth in `*entries` and `*depth`.
+  function checkHeader(bytes: *u8, capacity: u64, entries: *mut u64, depth: *mut u64): u64 {
+    if (Ext2::Reader::read16(bytes, 0) != MAGIC) {
+      return Ext2::Reader::CORRUPT;
+    }
+
+    let count: u64 = Ext2::Reader::read16(bytes, 2);
+    let max: u64 = Ext2::Reader::read16(bytes, 4);
+
+    if (count > max) {
+      return Ext2::Reader::CORRUPT;
+    }
+
+    if (max > capacity) {
+      return Ext2::Reader::CORRUPT;
+    }
+
+    *entries = count;
+    *depth = Ext2::Reader::read16(bytes, 6);
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Checks every entry of the index node at `bytes` (`entries` of them, at
+  /// `level` of the path) and puts in `*child` the block of the entry that
+  /// covers `fileBlock`, and in `path` its position.
+  function searchIndex(fs: *Ext2::FileSystem, bytes: *u8, entries: u64, fileBlock: u64, path: *mut Ext2::ExtentPath,
+    level: u64, child: *mut u64): u64 {
+    let mut slot: u64 = 0;
+    let mut previous: u64 = 0;
+
+    while (slot < entries) {
+      let entry: *u8 = bytes + HEADER_SIZE + slot * ENTRY_SIZE;
+      let first: u64 = Ext2::Reader::read32(entry, 0);
+      let leaf: u64 = (Ext2::Reader::read16(entry, 8) << 32) | Ext2::Reader::read32(entry, 4);
+
+      if (slot > 0 && first <= previous) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      if (leaf == 0 || leaf >= (*fs).blocksCount) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      if (slot == 0 || first <= fileBlock) {
+        (*path).indexes[level] = slot;
+        *child = leaf;
+      }
+
+      previous = first;
+      slot += 1;
+    }
+
+    // The node already on the path: its own block, or an ancestor's (the
+    // root is no block, level 0 is skipped).
+    let mut above: u64 = 1;
+
+    while (above <= level) {
+      if ((*path).blocks[above] == *child) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      above += 1;
+    }
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Checks every extent of the leaf at `bytes` (`entries` of them, at
+  /// `level` of the path) and records in `path` the one that covers
+  /// `fileBlock`, or the position it would have.
+  function searchLeaf(fs: *Ext2::FileSystem, bytes: *u8, entries: u64, fileBlock: u64, path: *mut Ext2::ExtentPath,
+    level: u64): u64 {
+    let mut slot: u64 = 0;
+    let mut end: u64 = 0;
+    let mut position: u64 = 0;
+
+    while (slot < entries) {
+      let entry: *u8 = bytes + HEADER_SIZE + slot * ENTRY_SIZE;
+      let first: u64 = Ext2::Reader::read32(entry, 0);
+      let raw: u64 = Ext2::Reader::read16(entry, 4);
+      let start: u64 = (Ext2::Reader::read16(entry, 6) << 32) | Ext2::Reader::read32(entry, 8);
+      let unwritten: boolean = raw > WRITTEN_LENGTH;
+      let length: u64 = unwritten ? raw - WRITTEN_LENGTH : raw;
+
+      if (raw == 0) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      if (first < end) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      if (first + length > BLOCK_RANGE) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      if (start == 0 || start + length > (*fs).blocksCount) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      end = first + length;
+
+      if (first <= fileBlock) {
+        position = slot + 1;
+
+        if (fileBlock < end) {
+          (*path).found = true;
+          (*path).first = first;
+          (*path).length = length;
+          (*path).start = start;
+          (*path).unwritten = unwritten;
+          position = slot;
+        }
+      }
+
+      slot += 1;
+    }
+
+    (*path).indexes[level] = position;
+
+    return Ext2::Reader::OK;
+  }
+}

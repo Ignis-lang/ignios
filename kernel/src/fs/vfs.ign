@@ -141,7 +141,7 @@
 //! `NO_CLOCK` (0), and a new file is rw-r--r--, a directory rwxr-xr-x
 //! whatever mode is asked.
 //!
-//! On a read-only mount (a journal, an unknown read-only feature) every
+//! On a read-only mount (a journal, extents, an unknown read-only feature) every
 //! change of an `EXT2` node is `READ_ONLY`: `create` of a new name
 //! in a disk directory (an existing name is `EXISTS` first, as on Linux),
 //! `remove`, `write` and `truncate` of a disk node, and in
@@ -822,10 +822,11 @@ namespace Fs::Vfs {
   }
 
   /// The number of pages a file of `node`'s backing can have: a disk file
-  /// reaches the end of the reader's double indirect range (only writes stop
-  /// at `MAX_FILE_SIZE`), an in-memory file `MAX_FILE_SIZE`.
+  /// reaches the file block limit of the reader, whatever the format of its
+  /// block map (only writes stop at `MAX_FILE_SIZE`), an in-memory file
+  /// `MAX_FILE_SIZE`.
   function pageLimit(node: *mut Fs::Node): u64 {
-    return (*node).backing == EXT2 ? Ext2::Reader::TRIPLE_START : MAX_FILE_SIZE / PAGE_SIZE;
+    return (*node).backing == EXT2 ? Ext2::Reader::FILE_BLOCK_LIMIT : MAX_FILE_SIZE / PAGE_SIZE;
   }
 
   /// A frame for a page of the cache. When none is free, evicts a batch of

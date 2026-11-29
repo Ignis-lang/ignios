@@ -2,9 +2,9 @@
 //! # Seeded Image Check
 //!
 //! Tells whether the data disk is the seeded image the Makefile builds
-//! (storage S4, decision D10) or the compatibility image of `make compattest`
-//! (storage S5, decision D21), so the self-tests that expect the contents of
-//! one run only on it.
+//! (storage S4, decision D10), its twin made with extents, or the
+//! compatibility image of `make compattest` (storage S5, decision D21), so
+//! the self-tests that expect the contents of one run only on it.
 //!
 //! ## Overview
 //!
@@ -16,6 +16,12 @@
 //! bytes differ is not the seeded image. `Tests::Blocks`, `Tests::Ext2`, `Tests::Writer`,
 //! `Tests::Mount` and `Tests::User`'s disk run skip with a line ending in
 //! `the data disk is not the seeded image` when it returns false.
+//!
+//! The image of `make extenttest` holds the same tree built with the `extent`
+//! feature (storage S7) and has a UUID of its own, `EXTENT_UUID` of the
+//! Makefile, `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a64`. `isSeeded` is true for
+//! it too, since the tests that expect the seeded files run there, and
+//! `isExtent` tells it apart.
 //!
 //! The compatibility image has a UUID of its own, `COMPAT_UUID` of the
 //! Makefile, `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a62` (the last byte is the
@@ -41,12 +47,20 @@ namespace Tests::Seeded {
   const UUID_LOW: u64 = 0x8A4E3B5D2C0E1F6A;
   const UUID_HIGH: u64 = 0x605A4F3E2D1B7F9C;
 
-  /// The same for the compatibility image (`COMPAT_UUID`).
+  /// The same for the compatibility image (`COMPAT_UUID`) and the image
+  /// made with extents (`EXTENT_UUID`).
   const COMPAT_HIGH: u64 = 0x625A4F3E2D1B7F9C;
+  const EXTENT_HIGH: u64 = 0x645A4F3E2D1B7F9C;
 
-  /// True when `disk` holds the seeded image's UUID.
+  /// True when `disk` holds the UUID of the seeded image or of the image
+  /// made with extents: the files of the seeded tree are there.
   function isSeeded(disk: u64): boolean {
-    return hasUuid(disk, UUID_LOW, UUID_HIGH);
+    return hasUuid(disk, UUID_LOW, UUID_HIGH) || isExtent(disk);
+  }
+
+  /// True when `disk` holds the UUID of the image made with extents.
+  function isExtent(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, EXTENT_HIGH);
   }
 
   /// True when `disk` holds the UUID of the compatibility image.

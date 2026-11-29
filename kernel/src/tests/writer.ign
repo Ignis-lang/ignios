@@ -218,7 +218,8 @@ namespace Tests::Writer {
 
     Arch::Cpu::enableInterrupts();
 
-    // An image the reader mounts read-only (a journal, `make journaltest`)
+    // An image the reader mounts read-only (a journal, `make journaltest`;
+    // extents, `make extenttest`)
     // must not be written: the writer has nothing to test there.
     let mounted: *mut Ext2::FileSystem = &mut WriterTestState::fs as *mut Ext2::FileSystem;
     let status: u64 = Ext2::Reader::mount(disk, mounted);

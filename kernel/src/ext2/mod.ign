@@ -10,15 +10,18 @@
 //! | `Ext2::FileSystem` | `reader.ign`    | a mounted file system: disk, sizes, group table, flags, reason   |
 //! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the kernel models                         |
 //! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
+//! | `Ext2::Extents`    | `extents.ign`   | `usesExtents`, `find`, `map`: the extent tree of an inode with the extents flag, read at any depth up to 5 (`Ext2::ExtentPath`) |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
 //! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync`, block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
 //! | `Ext2::Writer`     | `entries.ign`   | `addEntry`, `removeEntry`, `createFile`, `makeDirectory`, `unlinkFile`, `removeDirectory` over directory inodes |
 //!
-//! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype`
-//! incompatible feature are accepted. A mount is read-write (`readOnly`
-//! false) unless `readOnlyReason` is a journal or an unknown read-only
-//! compatible feature; `Ext2::Writer` changes only such a mount, and the
-//! VFS (`Fs::Vfs`) sends every change under `/disk` through it.
+//! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype` and
+//! `extent` incompatible features are accepted. A mount is read-write
+//! (`readOnly` false) unless `readOnlyReason` is a journal, extents or an
+//! unknown read-only compatible feature; `Ext2::Writer` changes only such a
+//! mount, and the VFS (`Fs::Vfs`) sends every change under `/disk` through
+//! it. An inode with the extents flag is read through its extent tree, which
+//! `blockOf` hands to `Ext2::Extents`; the writer refuses such an inode.
 //!
 //! ## Block Paths
 //!
@@ -41,6 +44,7 @@
 //! Importers use the `@ext2` alias of `ignis.toml`.
 
 import _ from "./reader";
+import _ from "./extents";
 import _ from "./directory";
 import _ from "./writer";
 import _ from "./entries";

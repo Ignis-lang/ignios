@@ -18,15 +18,18 @@
 //!     multiple of 32 (a whole number of inode table blocks)
 //!   s_blocks_count <= the disk's blocks, groups * inodes per group = s_inodes_count
 //!   the group descriptor table (32 bytes per group) fits in block 1
-//!   incompat: only FILETYPE (0x2); anything else refuses (named reason)
+//!   incompat: FILETYPE (0x2) and EXTENTS (0x40); anything else refuses (named reason)
 //!   ro_compat: any bit but SPARSE_SUPER (0x1) leaves the mount read-only
 //!   compat: HAS_JOURNAL (0x4) leaves it read-only; other bits are ignored
+//!   EXTENTS leaves it read-only too: the kernel reads extent trees
+//!     (`Ext2::Extents`) and does not write them
 //! ```
 //!
 //! `readOnlyReason` says what keeps the mount read-only (`REASON_NONE` when
 //! nothing does), and `readOnly` is true exactly then: `Ext2::Writer` writes
-//! only a mount that left it false. Reasons are `REASON_*` codes; `describe`
-//! gives their text.
+//! only a mount that left it false. A journal is named before extents, and
+//! extents before another read-only compatible feature. Reasons are
+//! `REASON_*` codes; `describe` gives their text.
 //!
 //! ## Inodes
 //!
@@ -41,6 +44,11 @@
 //!
 //! ## Block Map
 //!
+//! An inode with the extents flag (`i_flags` 0x80000) keeps its blocks in an
+//! extent tree whose root is `i_block`: `blockOf` hands it to
+//! `Ext2::Extents::map` and everything below is that module's. Any other
+//! inode has the indirect map:
+//!
 //! ```text
 //!   file block 0 .. 11               i_block[0..11]
 //!   12 .. 1035                       i_block[12] -> 1024 entries
@@ -49,7 +57,8 @@
 //! ```
 //!
 //! A 0 entry at any level is a hole: `blockOf` reports block 0 and the file
-//! block reads as zeros.
+//! block reads as zeros. So it does for a file block no extent covers and for
+//! an unwritten extent.
 
 import Boot from "@boot";
 import Dev from "@dev";
@@ -94,7 +103,7 @@ namespace Ext2 {
     public readOnly: boolean;
 
     /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL`,
-    /// `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
+    /// `REASON_EXTENTS_READ_ONLY`, `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
     public readOnlyReason: u64;
 
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
@@ -132,7 +141,8 @@ namespace Ext2 {
     /// releases the block.
     public fileAcl: u64;
 
-    /// `i_block`: 12 direct, single, double and triple indirect.
+    /// `i_block`: 12 direct, single, double and triple indirect, or the root
+    /// of an extent tree when `flags` has `Ext2::Extents::FLAG`.
     public blocks: u32[15];
   }
 }
@@ -157,8 +167,7 @@ namespace Ext2::Reader {
   /// Inode 0 or past `s_inodes_count`.
   const BAD_INODE: u64 = 5;
 
-  /// A file block past the double indirect range, or a size past
-  /// `MAX_FILE_SIZE`.
+  /// A file block past `FILE_BLOCK_LIMIT`, or a size past `MAX_FILE_SIZE`.
   const TOO_LARGE: u64 = 6;
 
   /// `lookup`: no such name.
@@ -177,7 +186,6 @@ namespace Ext2::Reader {
   const REASON_BLOCK_SIZE: u64 = 3;
   const REASON_INODE_SIZE: u64 = 4;
   const REASON_RECOVER: u64 = 5;
-  const REASON_EXTENTS: u64 = 6;
   const REASON_BITS_64: u64 = 7;
   const REASON_FLEX_BG: u64 = 8;
   const REASON_META_BG: u64 = 9;
@@ -193,6 +201,7 @@ namespace Ext2::Reader {
   const REASON_READ_FAILED: u64 = 19;
   const REASON_JOURNAL: u64 = 20;
   const REASON_RO_COMPAT_OTHER: u64 = 21;
+  const REASON_EXTENTS_READ_ONLY: u64 = 22;
 
   /// The only accepted values.
   const MAGIC: u64 = 0xEF53;
@@ -208,6 +217,7 @@ namespace Ext2::Reader {
   /// Feature bits.
   const COMPAT_HAS_JOURNAL: u64 = 0x4;
   const INCOMPAT_FILETYPE: u64 = 0x2;
+  const INCOMPAT_EXTENTS: u64 = 0x40;
   const RO_COMPAT_SPARSE_SUPER: u64 = 0x1;
 
   /// `i_mode` type bits.
@@ -231,8 +241,11 @@ namespace Ext2::Reader {
   const DOUBLE_START: u64 = 1036;
   const TRIPLE_START: u64 = 1049612;
 
-  /// The largest size the block map covers.
-  const MAX_FILE_SIZE: u64 = TRIPLE_START * BLOCK_SIZE;
+  /// The first file block `blockOf` and `readFileBlock` refuse with
+  /// `TOO_LARGE`, for an inode of either format, and the largest size the
+  /// reader accepts.
+  const FILE_BLOCK_LIMIT: u64 = TRIPLE_START;
+  const MAX_FILE_SIZE: u64 = FILE_BLOCK_LIMIT * BLOCK_SIZE;
 
   /// Superblock offset in data block 0.
   const SUPERBLOCK_OFFSET: u64 = 1024;
@@ -294,11 +307,6 @@ namespace Ext2::Reader {
       return UNSUPPORTED;
     }
 
-    if ((incompat & 0x40) != 0) {
-      (*fs).reason = REASON_EXTENTS;
-      return UNSUPPORTED;
-    }
-
     if ((incompat & 0x80) != 0) {
       (*fs).reason = REASON_BITS_64;
       return UNSUPPORTED;
@@ -314,7 +322,7 @@ namespace Ext2::Reader {
       return UNSUPPORTED;
     }
 
-    if ((incompat & ~INCOMPAT_FILETYPE) != 0) {
+    if ((incompat & ~(INCOMPAT_FILETYPE | INCOMPAT_EXTENTS)) != 0) {
       (*fs).reason = REASON_INCOMPAT_OTHER;
       return UNSUPPORTED;
     }
@@ -387,6 +395,9 @@ namespace Ext2::Reader {
     if ((compat & COMPAT_HAS_JOURNAL) != 0) {
       (*fs).readOnlyReason = REASON_JOURNAL;
       (*fs).readOnly = true;
+    } else if ((incompat & INCOMPAT_EXTENTS) != 0) {
+      (*fs).readOnlyReason = REASON_EXTENTS_READ_ONLY;
+      (*fs).readOnly = true;
     } else if ((readOnlyCompat & ~RO_COMPAT_SPARSE_SUPER) != 0) {
       (*fs).readOnlyReason = REASON_RO_COMPAT_OTHER;
       (*fs).readOnly = true;
@@ -419,10 +430,6 @@ namespace Ext2::Reader {
 
     if (reason == REASON_RECOVER) {
       return "needs journal recovery (incompat RECOVER)";
-    }
-
-    if (reason == REASON_EXTENTS) {
-      return "uses extents (incompat EXTENTS)";
     }
 
     if (reason == REASON_BITS_64) {
@@ -483,6 +490,10 @@ namespace Ext2::Reader {
 
     if (reason == REASON_RO_COMPAT_OTHER) {
       return "has a read-only-compatible feature other than SPARSE_SUPER";
+    }
+
+    if (reason == REASON_EXTENTS_READ_ONLY) {
+      return "has extents, which the kernel reads and does not write (incompat EXTENTS)";
     }
 
     return "unknown reason";
@@ -564,10 +575,15 @@ namespace Ext2::Reader {
   }
 
   /// Puts the disk block of file block `fileBlock` of `*inode` in `*block`,
-  /// 0 for a hole. `TOO_LARGE` past the double indirect range, `CORRUPT` for
-  /// a block number past the file system, `IO` when an indirect block
-  /// cannot be read.
+  /// 0 for a hole (and for an unwritten extent). `TOO_LARGE` past
+  /// `FILE_BLOCK_LIMIT`, `CORRUPT` for a block number or an extent tree that
+  /// cannot be right, `IO` when an indirect block or tree node cannot be read.
+  /// An inode with the extents flag is answered by `Ext2::Extents::map`.
   function blockOf(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fileBlock: u64, block: *mut u64): u64 {
+    if (Ext2::Extents::usesExtents(inode)) {
+      return Ext2::Extents::map(fs, inode, fileBlock, block);
+    }
+
     let mut found: u64 = 0;
     let mut result: u64 = OK;
 
@@ -607,7 +623,7 @@ namespace Ext2::Reader {
     let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
     let start: u64 = fileBlock * BLOCK_SIZE;
 
-    if (fileBlock >= TRIPLE_START) {
+    if (fileBlock >= FILE_BLOCK_LIMIT) {
       return TOO_LARGE;
     }
 
