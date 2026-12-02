@@ -553,8 +553,11 @@ namespace Ext2::Extents {
   /// A block that is mapped is answered as it is; one in an unwritten extent
   /// is `IO` and changes nothing. `insert` records the block, `i_blocks`
   /// gains 8 sectors for it and for each tree block, and the inode is written.
-  /// A failure gives back everything the call allocated and leaves the tree and
-  /// the record as they were. `TOO_LARGE` at or past `Ext2::Reader::FILE_BLOCK_LIMIT`
+  /// A failure up to and including `insert` gives back everything the call
+  /// allocated and leaves the tree and the record as they were. The write of
+  /// the inode that follows is kept from failing: the inode's table block and
+  /// the group descriptors are referenced before anything is allocated, so
+  /// that write reads nothing. `TOO_LARGE` at or past `Ext2::Reader::FILE_BLOCK_LIMIT`
   /// or when the tree would need more than `MAX_DEPTH` levels, `NO_SPACE`,
   /// `CORRUPT`, `IO`.
   function mapNew(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, room: u64, block: *mut u64): u64 {
