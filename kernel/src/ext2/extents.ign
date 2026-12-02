@@ -3,9 +3,10 @@
 //!
 //! The extent tree of an inode with the extents flag (`i_flags` bit 0x80000,
 //! the `extent` feature of ext4): which disk blocks hold which file blocks.
-//! This file reads it; `Ext2::Reader::blockOf` dispatches here for every
-//! inode that has the flag, so `readFileBlock`, the directory iterator, the
-//! VFS and the programs loader do not know the format.
+//! This file reads and writes it; `Ext2::Reader::blockOf` dispatches here for
+//! every inode that has the flag, and so do `Ext2::Writer::mapBlock`,
+//! `truncate` and the creation of an inode, so `readFileBlock`, the directory
+//! iterator, the VFS and the programs loader do not know the format.
 //!
 //! ## Format
 //!
@@ -74,13 +75,68 @@
 //! a cycle ends in a status. A block that cannot be read is `IO`; a file block
 //! at or past `Ext2::Reader::FILE_BLOCK_LIMIT` is `TOO_LARGE`.
 //!
+//! ## Writing
+//!
+//! Everything that changes a tree goes through the validated walk of the
+//! lookup, so a tree that is corrupt is `CORRUPT` and nothing changes.
+//!
+//! `mapNew(fs, inode, fileBlock, room, &block)` (`Ext2::Writer::mapBlock` of an
+//! extent inode): a block that is mapped is answered as it is, one in an
+//! unwritten extent is `IO`. Otherwise a disk block is allocated near its
+//! neighbours (`Ext2::Writer::allocateNear`: the block after the extent that
+//! ends at the file block, else the one before the extent that starts after it,
+//! else the first free block of the inode's group), `insert` records it, `i_blocks`
+//! gains 8 sectors for it and for each tree block, and the inode is written.
+//! The inode's table block and the group descriptors are held for the call so
+//! that last write reads nothing.
+//!
+//! `insert(fs, inode, fileBlock, start, room, spot, &tree)`, in this order:
+//!
+//! ```text
+//!   joins     the extent before ends at the file block and on the disk right before
+//!             the block, is written and has fewer than 32768 blocks: it grows by one;
+//!             else the extent after starts right after the file block and the
+//!             block: it starts one block earlier (and the keys above it follow,
+//!             see below)
+//!   new       an extent of one block goes in order in the leaf. A leaf that is full
+//!             splits: the second half of its entries moves to a new block and the
+//!             parent gets an entry for it (its first key); the parent splits the
+//!             same way when it is full; a full root moves into a new block and the
+//!             root keeps one index entry (the tree is a level deeper, up to 5; a
+//!             tree that would need 6 is `TOO_LARGE`)
+//! ```
+//!
+//! The nodes that must split or grow are counted first and every block they need is
+//! allocated (first fit from the inode's group) before any node changes; when one
+//! cannot be, the blocks taken (the data block too) are given back and the tree,
+//! `i_blocks` and the free counts are as they were. `room` is the entries a new
+//! node gets: 340, the room of a block, for every caller but the self-test, which
+//! passes 4 to reach depth 5 on a small disk.
+//!
+//! An index entry's `ei_block` is always the first key of its node (as e2fsck
+//! requires): a change of the first key of a leaf, by a block that joins the
+//! extent after it as a new first block or by a new first extent, is written in
+//! the entry above and in the entries above that while each is a first entry.
+//!
+//! `freeFrom(fs, inode, keep, &freed)` (`truncate`) frees the file blocks from
+//! `keep` up, working from the last extent down: an extent past `keep` goes whole, the
+//! one that crosses it is cut (the blocks from the end first, so a failure leaves
+//! an extent that matches the bitmap; an unwritten extent stays unwritten), a node that
+//! loses its last entry is freed and leaves its parent, the root that loses its last
+//! entry is an empty leaf. After a call that freed something, a root with one entry
+//! whose node fits in the root takes its entries and frees the node, as often as it can.
+//! `*freed` counts data and tree blocks.
+//!
 //! ## Locking
 //!
 //! Reading takes no lock of its own: the caller holds what `blockOf` needs
 //! (every node is read and released through `Dev::Blocks`, which has its own
-//! mutex), and the record the caller passes is its own.
+//! mutex), and the record the caller passes is its own. Writing runs under the
+//! VFS lock like the rest of `Ext2::Writer`, and holds cache references to the
+//! nodes of the path until the call ends (at most 12).
 
 import Dev from "@dev";
+import Lib from "@lib";
 
 namespace Ext2 {
   /// Where `Ext2::Extents::find` stopped; see the module header.
@@ -106,6 +162,27 @@ namespace Ext2 {
 
     /// True when the extent is unwritten (reads as zeros).
     public unwritten: boolean;
+  }
+
+  /// What `Ext2::Extents` holds between the steps of one change of a tree:
+  /// the block cache references (released together by `drop`), the node of
+  /// each level of the path, and the tree blocks the call allocated up front.
+  @cLayout
+  record ExtentWork {
+    /// The cache entry of the node at each level of the path (level 0, the
+    /// root, is in the inode: `Dev::Blocks::NO_ENTRY`).
+    public nodes: u64[6];
+
+    /// Every cache entry the work references, and how many.
+    public held: u64[16];
+    public heldCount: u64;
+
+    /// The blocks allocated for new nodes, their cache entries (zeroed, held)
+    /// and how many were allocated and used.
+    public made: u64[8];
+    public madeEntries: u64[8];
+    public madeCount: u64;
+    public madeUsed: u64;
   }
 }
 
@@ -169,6 +246,14 @@ namespace Ext2::Extents {
   /// `TOO_LARGE` for a file block past `Ext2::Reader::FILE_BLOCK_LIMIT`. `*path`
   /// is not meaningful after a failure.
   function find(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fileBlock: u64, path: *mut Ext2::ExtentPath): u64 {
+    return walk(fs, inode, fileBlock, true, path);
+  }
+
+  /// `find`, and with `limited` false for any `fileBlock` (`LAST`: the walk
+  /// to the last extent of the tree, which every index answers with its last
+  /// entry).
+  function walk(fs: *Ext2::FileSystem, inode: *Ext2::Inode, fileBlock: u64, limited: boolean,
+    path: *mut Ext2::ExtentPath): u64 {
     let mut level: u64 = 0;
 
     while (level <= MAX_DEPTH) {
@@ -184,7 +269,7 @@ namespace Ext2::Extents {
     (*path).start = 0;
     (*path).unwritten = false;
 
-    if (fileBlock >= Ext2::Reader::FILE_BLOCK_LIMIT) {
+    if (limited && fileBlock >= Ext2::Reader::FILE_BLOCK_LIMIT) {
       return Ext2::Reader::TOO_LARGE;
     }
 
@@ -384,6 +469,834 @@ namespace Ext2::Extents {
     }
 
     (*path).indexes[level] = position;
+
+    return Ext2::Reader::OK;
+  }
+
+  // -------------------------------------------------------------------------
+  // Writing.
+  // -------------------------------------------------------------------------
+
+  /// `walk` to the last extent of the tree: every index takes its last entry.
+  const LAST: u64 = 0xFFFFFFFFFFFFFFFF;
+
+  /// Makes `*inode` an empty extent file: the flag and a root of no entries
+  /// (`max` 4, depth 0). The caller has cleared `i_block`.
+  function start(inode: *mut Ext2::Inode): void {
+    (*inode).flags = (*inode).flags | FLAG;
+    putHeader(rootOf(inode), 0, ROOT_ENTRIES, 0);
+  }
+
+  /// Makes `block` the only block of the empty extent file `*inode`: file
+  /// block 0 at disk block `block`.
+  function startAt(inode: *mut Ext2::Inode, block: u64): void {
+    let root: *mut u8 = rootOf(inode);
+
+    putExtent(slotOf(root, 0), 0, 1, block);
+    setEntries(root, 1);
+  }
+
+  /// Records that file block `fileBlock` of `*inode` is at disk block `start`,
+  /// a block the caller allocated, in the extent tree. A neighbour extent on
+  /// either side that ends or starts right there, on the disk too, takes it
+  /// (up to `WRITTEN_LENGTH` blocks); otherwise a new extent goes in order, in
+  /// a leaf that splits when full, whose parent then takes a new entry, and so
+  /// on up: a node that is full splits in two, and a full root moves into a
+  /// block of its own and the tree grows by one level. The blocks the nodes
+  /// need are allocated first (first fit from the group of `spot`) and given
+  /// back with the tree untouched when one cannot be, so a failure changes
+  /// nothing. `room` is the entries a node that needs a block gets: always
+  /// `BLOCK_ENTRIES`, lower (4 at least) only so that a self-test reaches the
+  /// deepest trees on a small disk. `*tree` is the number of tree blocks
+  /// allocated. `CORRUPT` for a file block that already has an extent or a
+  /// tree the walk refuses, `TOO_LARGE` when the tree would need more than
+  /// `MAX_DEPTH` levels, `NO_SPACE`, `IO`. The inode record changes (`i_block`)
+  /// and is not written; `i_blocks` is the caller's.
+  function insert(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, start: u64, room: u64,
+    spot: u64, tree: *mut u64): u64 {
+    let mut path: Ext2::ExtentPath;
+    let mut work: Ext2::ExtentWork;
+    let pathPointer: *mut Ext2::ExtentPath = &mut path as *mut Ext2::ExtentPath;
+    let workPointer: *mut Ext2::ExtentWork = &mut work as *mut Ext2::ExtentWork;
+
+    startWork(workPointer);
+    *tree = 0;
+
+    let mut result: u64 = find(fs, inode as *Ext2::Inode, fileBlock, pathPointer);
+
+    if (result == Ext2::Reader::OK && path.found) {
+      result = Ext2::Reader::CORRUPT;
+    }
+
+    if (result == Ext2::Reader::OK) {
+      result = openPath(fs, pathPointer as *Ext2::ExtentPath, workPointer);
+    }
+
+    if (result == Ext2::Reader::OK) {
+      result = place(fs, inode, pathPointer, workPointer, fileBlock, start, room, spot);
+    }
+
+    if (result == Ext2::Reader::OK) {
+      *tree = work.madeCount;
+    }
+
+    drop(workPointer);
+
+    return result;
+  }
+
+  /// Puts the disk block of file block `fileBlock` of `*inode` in `*block`,
+  /// allocating it (and the tree blocks it needs) when it is a hole: the block
+  /// after the extent that ends at `fileBlock`, else the one before the
+  /// extent that starts after it, else the first free block of the inode's
+  /// group, whichever is free first in that order (`Ext2::Writer::allocateNear`).
+  /// A block that is mapped is answered as it is; one in an unwritten extent
+  /// is `IO` and changes nothing. `insert` records the block, `i_blocks`
+  /// gains 8 sectors for it and for each tree block, and the inode is written.
+  /// A failure gives back everything the call allocated and leaves the tree and
+  /// the record as they were. `TOO_LARGE` at or past `Ext2::Reader::FILE_BLOCK_LIMIT`
+  /// or when the tree would need more than `MAX_DEPTH` levels, `NO_SPACE`,
+  /// `CORRUPT`, `IO`.
+  function mapNew(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, room: u64, block: *mut u64): u64 {
+    let mut path: Ext2::ExtentPath;
+    let mut work: Ext2::ExtentWork;
+    let pathPointer: *mut Ext2::ExtentPath = &mut path as *mut Ext2::ExtentPath;
+    let workPointer: *mut Ext2::ExtentWork = &mut work as *mut Ext2::ExtentWork;
+
+    startWork(workPointer);
+
+    let found: u64 = find(fs, inode as *Ext2::Inode, fileBlock, pathPointer);
+
+    if (found != Ext2::Reader::OK) {
+      return found;
+    }
+
+    if (path.found) {
+      if (path.unwritten) {
+        return Ext2::Reader::IO;
+      }
+
+      *block = path.start + (fileBlock - path.first);
+      return Ext2::Reader::OK;
+    }
+
+    let opened: u64 = openPath(fs, pathPointer as *Ext2::ExtentPath, workPointer);
+
+    if (opened != Ext2::Reader::OK) {
+      drop(workPointer);
+      return opened;
+    }
+
+    // The inode's table block and the group descriptors stay referenced, so
+    // the write of the inode at the end reads nothing and cannot fail on it.
+    let mut inodeBlock: u64 = 0;
+    let mut offset: u64 = 0;
+    let mut pinned: u64 = Ext2::Writer::locate(fs, (*inode).number, &mut inodeBlock as *mut u64, &mut offset as *mut u64);
+
+    if (pinned == Ext2::Reader::OK) {
+      pinned = pin(fs, inodeBlock, workPointer);
+    }
+
+    if (pinned == Ext2::Reader::OK) {
+      pinned = pin(fs, (*fs).groupTableBlock, workPointer);
+    }
+
+    if (pinned != Ext2::Reader::OK) {
+      drop(workPointer);
+      return pinned;
+    }
+
+    let spot: u64 = (((*inode).number - 1) / (*fs).inodesPerGroup) % (*fs).groupCount * (*fs).blocksPerGroup;
+    let leaf: *mut u8 = nodeBytes(inode, workPointer as *Ext2::ExtentWork, path.depth);
+    let count: u64 = entriesOf(leaf);
+    let position: u64 = path.indexes[path.depth];
+    let mut goal: u64 = spot;
+
+    if (position > 0) {
+      let before: *mut u8 = slotOf(leaf, position - 1);
+      let raw: u64 = Ext2::Writer::read16(before, 4);
+      let length: u64 = raw > WRITTEN_LENGTH ? raw - WRITTEN_LENGTH : raw;
+
+      if (Ext2::Writer::read32(before, 0) + length == fileBlock) {
+        goal = startOf(before) + length;
+      }
+    }
+
+    if (goal == spot && position < count) {
+      let after: *mut u8 = slotOf(leaf, position);
+
+      if (Ext2::Writer::read32(after, 0) == fileBlock + 1 && startOf(after) > 0) {
+        goal = startOf(after) - 1;
+      }
+    }
+
+    let mut data: u64 = 0;
+    let mut result: u64 = Ext2::Writer::allocateNear(fs, goal, &mut data as *mut u64);
+
+    if (result != Ext2::Reader::OK) {
+      drop(workPointer);
+      return result;
+    }
+
+    result = place(fs, inode, pathPointer, workPointer, fileBlock, data, room, spot);
+
+    if (result == Ext2::Reader::OK) {
+      (*inode).sectors += (1 + work.madeCount) * Ext2::Writer::SECTORS_PER_BLOCK;
+      result = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false);
+    }
+
+    drop(workPointer);
+
+    if (result != Ext2::Reader::OK) {
+      Ext2::Writer::freeBlock(fs, data);
+      return result;
+    }
+
+    *block = data;
+    return Ext2::Reader::OK;
+  }
+
+  /// Frees every file block of `*inode` from `keep` up with the tree blocks
+  /// that no longer hold an extent, adding one to `*freed` per block freed
+  /// (data and tree blocks), and updates the root in `i_block`, not `i_blocks`.
+  /// Works from the last extent down: an extent that lies past `keep` goes
+  /// whole, the one that crosses it is cut (its blocks from `keep` freed, an
+  /// unwritten one stays unwritten), a node that loses its last entry is freed
+  /// and leaves its parent, and the root that loses its last entry becomes an
+  /// empty leaf. When something was freed, a root that has one entry whose
+  /// node fits in the root takes that node's entries, as many times as it can
+  /// (the tree shrinks back, down to the root alone). A failure to free a block
+  /// stops the work with the extent shortened by the blocks freed so far.
+  /// `CORRUPT` for a tree the walk refuses, `IO`.
+  function freeFrom(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, keep: u64, freed: *mut u64): u64 {
+    let before: u64 = *freed;
+    let mut result: u64 = Ext2::Reader::OK;
+    let mut more: boolean = true;
+
+    while (more && result == Ext2::Reader::OK) {
+      more = false;
+      result = removeLast(fs, inode, keep, freed, &mut more as *mut boolean);
+    }
+
+    if (result == Ext2::Reader::OK && *freed > before) {
+      result = shrink(fs, inode, freed);
+    }
+
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Nodes.
+  // -------------------------------------------------------------------------
+
+  /// The 60 bytes of `i_block`: the root node.
+  function rootOf(inode: *mut Ext2::Inode): *mut u8 {
+    return &mut (*inode).blocks[0] as *mut u8;
+  }
+
+  /// The entries and the room of the node at `node`.
+  function entriesOf(node: *mut u8): u64 {
+    return Ext2::Writer::read16(node, 2);
+  }
+
+  function maxOf(node: *mut u8): u64 {
+    return Ext2::Writer::read16(node, 4);
+  }
+
+  function setEntries(node: *mut u8, entries: u64): void {
+    Ext2::Writer::write16(node, 2, entries);
+  }
+
+  /// Entry `slot` of the node at `node`.
+  function slotOf(node: *mut u8, slot: u64): *mut u8 {
+    return node + HEADER_SIZE + slot * ENTRY_SIZE;
+  }
+
+  /// The 48-bit disk block of the leaf entry at `entry`.
+  function startOf(entry: *mut u8): u64 {
+    return (Ext2::Writer::read16(entry, 6) << 32) | Ext2::Writer::read32(entry, 8);
+  }
+
+  /// Writes the header of the node at `node`.
+  function putHeader(node: *mut u8, entries: u64, max: u64, depth: u64): void {
+    Ext2::Writer::write16(node, 0, MAGIC);
+    Ext2::Writer::write16(node, 2, entries);
+    Ext2::Writer::write16(node, 4, max);
+    Ext2::Writer::write16(node, 6, depth);
+    Ext2::Writer::write32(node, 8, 0);
+  }
+
+  /// Writes the leaf entry at `entry`: file blocks from `first`, the length
+  /// word `length` (above `WRITTEN_LENGTH` for an unwritten extent) and the
+  /// disk block `start`, 48 bits.
+  function putExtent(entry: *mut u8, first: u64, length: u64, start: u64): void {
+    Ext2::Writer::write32(entry, 0, first);
+    Ext2::Writer::write16(entry, 4, length);
+    Ext2::Writer::write16(entry, 6, (start >> 32) & 0xFFFF);
+    Ext2::Writer::write32(entry, 8, start & 0xFFFFFFFF);
+  }
+
+  /// Writes the index entry at `entry`: file blocks from `first`, the node
+  /// block `child`, 48 bits.
+  function putIndex(entry: *mut u8, first: u64, child: u64): void {
+    Ext2::Writer::write32(entry, 0, first);
+    Ext2::Writer::write32(entry, 4, child & 0xFFFFFFFF);
+    Ext2::Writer::write16(entry, 8, (child >> 32) & 0xFFFF);
+    Ext2::Writer::write16(entry, 10, 0);
+  }
+
+  /// Clears `*work`: no node, no reference, no block made.
+  function startWork(work: *mut Ext2::ExtentWork): void {
+    let mut level: u64 = 0;
+
+    while (level < 6) {
+      (*work).nodes[level] = Dev::Blocks::NO_ENTRY;
+      level += 1;
+    }
+
+    (*work).heldCount = 0;
+    (*work).madeCount = 0;
+    (*work).madeUsed = 0;
+  }
+
+  /// Takes note of a block cache reference `drop` releases.
+  function hold(work: *mut Ext2::ExtentWork, entry: u64): void {
+    (*work).held[(*work).heldCount] = entry;
+    (*work).heldCount += 1;
+  }
+
+  /// Releases every reference the work holds. Nothing may use its nodes
+  /// after.
+  function drop(work: *mut Ext2::ExtentWork): void {
+    let mut index: u64 = 0;
+
+    while (index < (*work).heldCount) {
+      Dev::Blocks::release((*work).held[index]);
+      index += 1;
+    }
+
+    (*work).heldCount = 0;
+    startWork(work);
+  }
+
+  /// Holds a reference to `block` for the work.
+  function pin(fs: *Ext2::FileSystem, block: u64, work: *mut Ext2::ExtentWork): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != Ext2::Reader::OK) {
+      return loaded;
+    }
+
+    hold(work, entry);
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Holds the node of every level of `*path` below the root.
+  function openPath(fs: *Ext2::FileSystem, path: *Ext2::ExtentPath, work: *mut Ext2::ExtentWork): u64 {
+    let mut level: u64 = 1;
+
+    while (level <= (*path).depth) {
+      let mut entry: u64 = 0;
+      let loaded: u64 = Ext2::Writer::load(fs, (*path).blocks[level], &mut entry as *mut u64);
+
+      if (loaded != Ext2::Reader::OK) {
+        return loaded;
+      }
+
+      hold(work, entry);
+      (*work).nodes[level] = entry;
+      level += 1;
+    }
+
+    return Ext2::Reader::OK;
+  }
+
+  /// The bytes of the node at `level` of the open path: the root is in the
+  /// inode record.
+  function nodeBytes(inode: *mut Ext2::Inode, work: *Ext2::ExtentWork, level: u64): *mut u8 {
+    if (level == 0) {
+      return rootOf(inode);
+    }
+
+    return Dev::Blocks::data((*work).nodes[level]);
+  }
+
+  /// Marks the node at `level` changed: a block is written back at the next
+  /// sync, the root goes with the inode.
+  function markNode(work: *Ext2::ExtentWork, level: u64): void {
+    if (level > 0) {
+      Dev::Blocks::markDirty((*work).nodes[level]);
+    }
+  }
+
+  /// Allocates a block for a node (first fit from the group of `spot`), zeroes
+  /// it and keeps a reference to it as the next of `work.made`.
+  function makeNode(fs: *Ext2::FileSystem, spot: u64, work: *mut Ext2::ExtentWork): u64 {
+    let mut block: u64 = 0;
+    let allocated: u64 = Ext2::Writer::allocateBlock(fs, spot, &mut block as *mut u64);
+
+    if (allocated != Ext2::Reader::OK) {
+      return allocated;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != Ext2::Reader::OK) {
+      Ext2::Writer::freeBlock(fs, block);
+      return loaded;
+    }
+
+    Lib::Mem::fill(Dev::Blocks::data(entry), 0, Ext2::Reader::BLOCK_SIZE);
+    Dev::Blocks::markDirty(entry);
+    hold(work, entry);
+    (*work).made[(*work).madeCount] = block;
+    (*work).madeEntries[(*work).madeCount] = entry;
+    (*work).madeCount += 1;
+
+    return Ext2::Reader::OK;
+  }
+
+  /// Gives back every block `makeNode` allocated, after releasing every
+  /// reference (a block with a reference cannot be freed).
+  function giveBack(fs: *Ext2::FileSystem, work: *mut Ext2::ExtentWork): void {
+    let count: u64 = (*work).madeCount;
+    let mut blocks: u64[8];
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      blocks[index] = (*work).made[index];
+      index += 1;
+    }
+
+    drop(work);
+    index = 0;
+
+    while (index < count) {
+      Ext2::Writer::freeBlock(fs, blocks[index]);
+      index += 1;
+    }
+  }
+
+  /// Finds the node closest to the leaf of the open path that has room for
+  /// an entry; puts its level in `*level` and returns true, or returns false
+  /// when every node, the root included, is full.
+  function lowestRoom(inode: *mut Ext2::Inode, work: *Ext2::ExtentWork, depth: u64, level: *mut u64): boolean {
+    let mut at: u64 = depth + 1;
+
+    while (at > 0) {
+      at -= 1;
+
+      let node: *mut u8 = nodeBytes(inode, work, at);
+
+      if (entriesOf(node) < maxOf(node)) {
+        *level = at;
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /// Records the new extent of one block (`fileBlock` at `start`) in the
+  /// leaf of the open path; see `insert`.
+  function place(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, path: *mut Ext2::ExtentPath,
+    work: *mut Ext2::ExtentWork, fileBlock: u64, start: u64, room: u64, spot: u64): u64 {
+    if (room < ROOT_ENTRIES || room > BLOCK_ENTRIES) {
+      return Ext2::Reader::CORRUPT;
+    }
+
+    let mut depth: u64 = (*path).depth;
+    let leaf: *mut u8 = nodeBytes(inode, work as *Ext2::ExtentWork, depth);
+    let count: u64 = entriesOf(leaf);
+    let position: u64 = (*path).indexes[depth];
+
+    // The block joins the extent before it, or the one after it.
+    if (position > 0) {
+      let before: *mut u8 = slotOf(leaf, position - 1);
+      let raw: u64 = Ext2::Writer::read16(before, 4);
+
+      if (raw < WRITTEN_LENGTH && Ext2::Writer::read32(before, 0) + raw == fileBlock && startOf(before) + raw == start) {
+        Ext2::Writer::write16(before, 4, raw + 1);
+        markNode(work as *Ext2::ExtentWork, depth);
+        return Ext2::Reader::OK;
+      }
+    }
+
+    if (position < count) {
+      let after: *mut u8 = slotOf(leaf, position);
+      let raw: u64 = Ext2::Writer::read16(after, 4);
+
+      if (raw < WRITTEN_LENGTH && Ext2::Writer::read32(after, 0) == fileBlock + 1 && startOf(after) == start + 1) {
+        putExtent(after, fileBlock, raw + 1, start);
+        markNode(work as *Ext2::ExtentWork, depth);
+
+        if (position == 0) {
+          correctKeys(inode, path as *Ext2::ExtentPath, work as *Ext2::ExtentWork, depth, fileBlock);
+        }
+
+        return Ext2::Reader::OK;
+      }
+    }
+
+    // A new extent: count the blocks the nodes that must split or grow need.
+    let mut roomAt: u64 = 0;
+    let hasRoom: boolean = lowestRoom(inode, work as *Ext2::ExtentWork, depth, &mut roomAt as *mut u64);
+    let mut need: u64 = 0;
+    let mut level: u64 = 1;
+
+    if (hasRoom) {
+      need = depth - roomAt;
+      level = roomAt + 1;
+    } else {
+      if (depth >= MAX_DEPTH) {
+        return Ext2::Reader::TOO_LARGE;
+      }
+
+      need = 1 + depth + (entriesOf(rootOf(inode)) >= room ? 1 : 0);
+    }
+
+    // A node that splits keeps half of its entries: it needs two.
+    while (level <= depth) {
+      if (entriesOf(nodeBytes(inode, work as *Ext2::ExtentWork, level)) < 2) {
+        return Ext2::Reader::CORRUPT;
+      }
+
+      level += 1;
+    }
+
+    while ((*work).madeCount < need) {
+      let made: u64 = makeNode(fs, spot, work);
+
+      if (made != Ext2::Reader::OK) {
+        giveBack(fs, work);
+        return made;
+      }
+    }
+
+    // Nothing below can fail: the blocks are allocated and held.
+    if (!hasRoom) {
+      grow(inode, path, work, room);
+      depth += 1;
+    }
+
+    let found: boolean = lowestRoom(inode, work as *Ext2::ExtentWork, depth, &mut roomAt as *mut u64);
+
+    if (!found) {
+      @panic("extents: no room after the tree grew");
+    }
+
+    level = roomAt + 1;
+
+    while (level <= depth) {
+      split(inode, path, work, level, depth, room);
+      level += 1;
+    }
+
+    let target: *mut u8 = nodeBytes(inode, work as *Ext2::ExtentWork, depth);
+    let entries: u64 = entriesOf(target);
+    let at: u64 = (*path).indexes[depth];
+
+    Lib::Mem::move(slotOf(target, at + 1), slotOf(target, at) as *u8, (entries - at) * ENTRY_SIZE);
+    putExtent(slotOf(target, at), fileBlock, 1, start);
+    setEntries(target, entries + 1);
+    markNode(work as *Ext2::ExtentWork, depth);
+
+    if (at == 0) {
+      correctKeys(inode, path as *Ext2::ExtentPath, work as *Ext2::ExtentWork, depth, fileBlock);
+    }
+
+    if ((*work).madeUsed != (*work).madeCount) {
+      @panic("extents: a block made for the tree was not used");
+    }
+
+    return Ext2::Reader::OK;
+  }
+
+  /// The node at `level` of the open path got a new first key `key`: the
+  /// entry that names it in its parent takes it, and so on up while that
+  /// entry is the first of its node.
+  function correctKeys(inode: *mut Ext2::Inode, path: *Ext2::ExtentPath, work: *Ext2::ExtentWork, level: u64,
+    key: u64): void {
+    let mut at: u64 = level;
+
+    while (at > 0) {
+      let parent: *mut u8 = nodeBytes(inode, work, at - 1);
+      let slot: u64 = (*path).indexes[at - 1];
+
+      Ext2::Writer::write32(slotOf(parent, slot), 0, key);
+      markNode(work, at - 1);
+
+      if (slot != 0) {
+        break;
+      }
+
+      at -= 1;
+    }
+  }
+
+  /// The root, full, moves into the next block made: the root keeps one
+  /// index entry for it and the tree is one level deeper; the open path
+  /// follows (level `l` becomes `l + 1`).
+  function grow(inode: *mut Ext2::Inode, path: *mut Ext2::ExtentPath, work: *mut Ext2::ExtentWork,
+    room: u64): void {
+    let root: *mut u8 = rootOf(inode);
+    let count: u64 = entriesOf(root);
+    let depth: u64 = (*path).depth;
+    let block: u64 = (*work).made[(*work).madeUsed];
+    let entry: u64 = (*work).madeEntries[(*work).madeUsed];
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+
+    (*work).madeUsed += 1;
+    putHeader(bytes, count, room, Ext2::Writer::read16(root, 6));
+    Lib::Mem::copy(slotOf(bytes, 0), slotOf(root, 0) as *u8, count * ENTRY_SIZE);
+    Dev::Blocks::markDirty(entry);
+
+    putHeader(root, 1, maxOf(root), Ext2::Writer::read16(root, 6) + 1);
+    putIndex(slotOf(root, 0), Ext2::Writer::read32(slotOf(bytes, 0), 0), block);
+
+    let mut level: u64 = depth + 1;
+
+    while (level > 0) {
+      level -= 1;
+      (*path).blocks[level + 1] = (*path).blocks[level];
+      (*path).indexes[level + 1] = (*path).indexes[level];
+      (*work).nodes[level + 1] = (*work).nodes[level];
+    }
+
+    (*path).blocks[1] = block;
+    (*path).indexes[0] = 0;
+    (*path).depth = depth + 1;
+    (*work).nodes[1] = entry;
+  }
+
+  /// The node at `level` of the open path (a full node below the root) keeps
+  /// its first half of entries and the next block made takes the rest, with
+  /// a new entry in the parent; the open path follows into whichever of the
+  /// two holds its entry or position.
+  function split(inode: *mut Ext2::Inode, path: *mut Ext2::ExtentPath, work: *mut Ext2::ExtentWork, level: u64,
+    depth: u64, room: u64): void {
+    let node: *mut u8 = nodeBytes(inode, work as *Ext2::ExtentWork, level);
+    let count: u64 = entriesOf(node);
+    let middle: u64 = count / 2;
+    let block: u64 = (*work).made[(*work).madeUsed];
+    let entry: u64 = (*work).madeEntries[(*work).madeUsed];
+    let sibling: *mut u8 = Dev::Blocks::data(entry);
+
+    (*work).madeUsed += 1;
+    putHeader(sibling, count - middle, room, depth - level);
+    Lib::Mem::copy(slotOf(sibling, 0), slotOf(node, middle) as *u8, (count - middle) * ENTRY_SIZE);
+    setEntries(node, middle);
+    Dev::Blocks::markDirty(entry);
+    markNode(work as *Ext2::ExtentWork, level);
+
+    let parent: *mut u8 = nodeBytes(inode, work as *Ext2::ExtentWork, level - 1);
+    let entries: u64 = entriesOf(parent);
+    let at: u64 = (*path).indexes[level - 1] + 1;
+
+    Lib::Mem::move(slotOf(parent, at + 1), slotOf(parent, at) as *u8, (entries - at) * ENTRY_SIZE);
+    putIndex(slotOf(parent, at), Ext2::Writer::read32(slotOf(sibling, 0), 0), block);
+    setEntries(parent, entries + 1);
+    markNode(work as *Ext2::ExtentWork, level - 1);
+
+    // A position in a leaf is where a new extent goes: at the middle it is
+    // the end of the first half. An entry of an index node is a child.
+    let slot: u64 = (*path).indexes[level];
+    let moves: boolean = level == depth ? slot > middle : slot >= middle;
+
+    if (moves) {
+      (*path).blocks[level] = block;
+      (*path).indexes[level] = slot - middle;
+      (*path).indexes[level - 1] = at;
+      (*work).nodes[level] = entry;
+    }
+  }
+
+  /// One step of `freeFrom`: the last extent of the tree. Sets `*more` when
+  /// the work goes on.
+  function removeLast(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, keep: u64, freed: *mut u64,
+    more: *mut boolean): u64 {
+    let mut path: Ext2::ExtentPath;
+    let mut work: Ext2::ExtentWork;
+    let pathPointer: *mut Ext2::ExtentPath = &mut path as *mut Ext2::ExtentPath;
+    let workPointer: *mut Ext2::ExtentWork = &mut work as *mut Ext2::ExtentWork;
+
+    startWork(workPointer);
+
+    let walked: u64 = walk(fs, inode as *Ext2::Inode, LAST, false, pathPointer);
+
+    if (walked != Ext2::Reader::OK) {
+      return walked;
+    }
+
+    let opened: u64 = openPath(fs, pathPointer as *Ext2::ExtentPath, workPointer);
+
+    if (opened != Ext2::Reader::OK) {
+      drop(workPointer);
+      return opened;
+    }
+
+    let depth: u64 = path.depth;
+    let leaf: *mut u8 = nodeBytes(inode, workPointer as *Ext2::ExtentWork, depth);
+    let count: u64 = entriesOf(leaf);
+
+    if (count == 0) {
+      if (depth == 0) {
+        drop(workPointer);
+        return Ext2::Reader::OK;
+      }
+
+      *more = true;
+      return removeNodes(fs, inode, pathPointer, workPointer, freed);
+    }
+
+    let entry: *mut u8 = slotOf(leaf, count - 1);
+    let first: u64 = Ext2::Writer::read32(entry, 0);
+    let raw: u64 = Ext2::Writer::read16(entry, 4);
+    let begin: u64 = startOf(entry);
+    let unwritten: boolean = raw > WRITTEN_LENGTH;
+    let length: u64 = unwritten ? raw - WRITTEN_LENGTH : raw;
+
+    if (first + length <= keep) {
+      drop(workPointer);
+      return Ext2::Reader::OK;
+    }
+
+    let cut: u64 = first >= keep ? 0 : keep - first;
+    let mut remaining: u64 = length;
+    let mut result: u64 = Ext2::Reader::OK;
+
+    // The blocks from the end down, so a failure leaves a shorter extent.
+    while (remaining > cut && result == Ext2::Reader::OK) {
+      result = Ext2::Writer::freeBlock(fs, begin + remaining - 1);
+
+      if (result == Ext2::Reader::OK) {
+        *freed += 1;
+        remaining -= 1;
+      }
+    }
+
+    if (remaining > 0) {
+      putExtent(entry, first, unwritten ? WRITTEN_LENGTH + remaining : remaining, begin);
+      markNode(workPointer as *Ext2::ExtentWork, depth);
+      drop(workPointer);
+      return result;
+    }
+
+    setEntries(leaf, count - 1);
+    markNode(workPointer as *Ext2::ExtentWork, depth);
+
+    if (count > 1 || depth == 0) {
+      drop(workPointer);
+      *more = true;
+      return Ext2::Reader::OK;
+    }
+
+    *more = true;
+    return removeNodes(fs, inode, pathPointer, workPointer, freed);
+  }
+
+  /// The leaf of the open path (below the root) lost its last entry: it
+  /// leaves its parent and is freed, and so does each parent that loses its
+  /// last entry that way; the root that loses its last entry becomes an
+  /// empty leaf. Releases the open path.
+  function removeNodes(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, path: *mut Ext2::ExtentPath,
+    work: *mut Ext2::ExtentWork, freed: *mut u64): u64 {
+    let mut doomed: u64[6];
+    let mut count: u64 = 0;
+    let mut level: u64 = (*path).depth;
+    let mut empty: boolean = true;
+
+    while (level >= 1 && empty) {
+      doomed[count] = (*path).blocks[level];
+      count += 1;
+
+      let parent: *mut u8 = nodeBytes(inode, work as *Ext2::ExtentWork, level - 1);
+      let entries: u64 = entriesOf(parent);
+
+      setEntries(parent, entries - 1);
+      markNode(work as *Ext2::ExtentWork, level - 1);
+      empty = entries == 1;
+      level -= 1;
+    }
+
+    if (empty) {
+      Ext2::Writer::write16(rootOf(inode), 6, 0);
+    }
+
+    drop(work);
+
+    let mut index: u64 = 0;
+    let mut result: u64 = Ext2::Reader::OK;
+
+    while (index < count && result == Ext2::Reader::OK) {
+      result = Ext2::Writer::freeBlock(fs, doomed[index]);
+
+      if (result == Ext2::Reader::OK) {
+        *freed += 1;
+      }
+
+      index += 1;
+    }
+
+    return result;
+  }
+
+  /// A root with one entry whose node has room in the root takes the
+  /// node's entries and frees the node, as many times as it can.
+  function shrink(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, freed: *mut u64): u64 {
+    while (true) {
+      let mut path: Ext2::ExtentPath;
+      let mut work: Ext2::ExtentWork;
+      let pathPointer: *mut Ext2::ExtentPath = &mut path as *mut Ext2::ExtentPath;
+      let workPointer: *mut Ext2::ExtentWork = &mut work as *mut Ext2::ExtentWork;
+
+      startWork(workPointer);
+
+      let walked: u64 = walk(fs, inode as *Ext2::Inode, LAST, false, pathPointer);
+
+      if (walked != Ext2::Reader::OK) {
+        return walked;
+      }
+
+      let root: *mut u8 = rootOf(inode);
+
+      if (path.depth == 0 || entriesOf(root) != 1) {
+        return Ext2::Reader::OK;
+      }
+
+      let opened: u64 = openPath(fs, pathPointer as *Ext2::ExtentPath, workPointer);
+
+      if (opened != Ext2::Reader::OK) {
+        drop(workPointer);
+        return opened;
+      }
+
+      let child: *mut u8 = nodeBytes(inode, workPointer as *Ext2::ExtentWork, 1);
+      let entries: u64 = entriesOf(child);
+
+      if (entries > maxOf(root)) {
+        drop(workPointer);
+        return Ext2::Reader::OK;
+      }
+
+      let block: u64 = path.blocks[1];
+
+      Lib::Mem::copy(slotOf(root, 0), slotOf(child, 0) as *u8, entries * ENTRY_SIZE);
+      setEntries(root, entries);
+      Ext2::Writer::write16(root, 6, path.depth - 1);
+      drop(workPointer);
+
+      let released: u64 = Ext2::Writer::freeBlock(fs, block);
+
+      if (released != Ext2::Reader::OK) {
+        return released;
+      }
+
+      *freed += 1;
+    }
 
     return Ext2::Reader::OK;
   }

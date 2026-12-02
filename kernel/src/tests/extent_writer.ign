@@ -1,0 +1,1617 @@
+//!
+//! # Extents Writer Self-Test
+//!
+//! Checks the write side of `Ext2::Extents` (storage S7): `newInode`,
+//! `mapBlock`, `truncate` and `destroyInode` on inodes with the extents flag.
+//!
+//! ## Overview
+//!
+//! Every tree the test grows or cuts is compared after each step (or every few
+//! steps for the long runs) with a model the test keeps on its own, a plain
+//! array of file block to disk block, through `Ext2::Reader::blockOf`, and with
+//! `checkTree`, a walk of the tree that does not use `Ext2::Extents`: header
+//! magic, `eh_entries` at or below `eh_max` at or below the room of the node,
+//! depth one less per level, no empty node below the root, index keys
+//! ascending and equal to the first key of their child, extents in order, not
+//! overlapping and inside the file system, every extent block equal to the
+//! model, and no disk block used twice (data and tree blocks). It then
+//! requires `i_blocks` to be 8 sectors per data block and tree block, and the
+//! blocks the bitmaps lost since the start to be as many.
+//!
+//! Three parts:
+//!
+//! - in memory (no disk): the format of a new inode (the flag and an empty
+//!   root with the feature, nothing without it); `Ext2::Extents::insert` on a
+//!   root: a block joins the extent before it or the one after it when it
+//!   follows or precedes it in the file and on the disk, and neither when the
+//!   disk blocks are not adjacent or the extent before is unwritten or has
+//!   32768 blocks (the 32769th block of a file is a new extent), a block
+//!   before the first extent and between two go in order; a disk block above
+//!   2^32 keeps its high 16 bits in the extent and in an index entry;
+//! - on the scratch disk (a one-group file system of 256 blocks with the
+//!   feature, skipped without the disk): a file mapped backwards into a
+//!   freed gap becomes one extent; trees grown one extent at a time (blocks
+//!   of 4 entries, so that every level is reached) to depth 5, each depth
+//!   reached at the extent count the splits predict, every step checked,
+//!   then cut back in steps to nothing with the free counts back at their
+//!   start; a tree whose path to the last extent is full at every level of
+//!   depth 5 refuses another extent with `TOO_LARGE` and no change; a disk
+//!   that has too few blocks for the splits one more extent needs fails
+//!   with `NO_SPACE` after the first tree block was taken, and gives it back
+//!   (the tree, `i_blocks` and the free counts are as they were), and the same
+//!   extent succeeds with the blocks;
+//! - on the extent image of `make extenttest`, which mounts read-write: the
+//!   inodes `makeDirectory` and `createFile` make have the flag and the root;
+//!   a file written sequentially is one extent in the root; two files written
+//!   alternately get an extent a block each, the root points at a leaf at the
+//!   5th extent, the leaf splits at the 341st, the root at the 851st grows
+//!   the tree to depth 2, all checked at those counts; blocks written at
+//!   scattered positions; every shape cut back in steps with the blocks and the
+//!   tree blocks freed; an unwritten extent refuses a write and a cut frees
+//!   it; a tree that is corrupt on the disk makes `mapBlock` and `truncate`
+//!   fail with nothing changed; an indirect inode (no flag) on the image keeps
+//!   its indirect map. It leaves `/dir/ext/seq`, `twoa` and `twob` for the
+//!   host gate.
+//!
+//! The image `make mixedtest` boots (an indirect image converted with
+//! `tune2fs -O extent`) gets `runMixed`: an indirect file grows and is cut
+//! back, and the files and directory created next to it have extents.
+//!
+//! ```text
+//!   extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back
+//!   extents: writer self-test ok, joins and splits in memory, no trees on the scratch disk
+//!   extents: image writer self-test ok, extent inodes created, grown to depth 2 and cut back, unwritten extents, corrupt trees refused, an indirect inode kept
+//!   extents: mixed image self-test ok, an indirect file grown and cut next to new extent files
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+import _ from "./extents";
+import _ from "./seeded";
+import _ from "./writer";
+
+/// The model of two files, the tree walk's counters and the blocks it saw.
+record ExtentWriterState {
+  static mut fs: Ext2::FileSystem;
+  static mut inode: Ext2::Inode;
+  static mut second: Ext2::Inode;
+  static mut third: Ext2::Inode;
+  static mut readBack: Ext2::Inode;
+  static mut directory: Ext2::Inode;
+  static mut path: Ext2::ExtentPath;
+
+  /// File block to disk block (0: a hole), 1200 entries for each of the two
+  /// files.
+  static mut model: u64[2400];
+
+  /// One bit per disk block the walk found in the tree.
+  static mut used: u8[2048];
+
+  /// What the last `checkTree` counted: extents, tree blocks, data blocks
+  /// and the depth of the root.
+  static mut extents: u64 = 0;
+  static mut treeBlocks: u64 = 0;
+  static mut mapped: u64 = 0;
+  static mut depth: u64 = 0;
+
+  /// The root and `i_blocks` as `snapshot` kept them.
+  static mut kept: u8[60];
+  static mut keptSectors: u64 = 0;
+
+  /// The blocks `fillExcept` set, and how many.
+  static mut filler: u64[256];
+  static mut fillers: u64 = 0;
+}
+
+namespace Tests::ExtentWriter {
+  const BLOCK: u64 = 4096;
+
+  /// Model entries of each of the two files.
+  const SLOT: u64 = 1200;
+
+  const FILE_MODE: u64 = 0x81A4;
+  const FLAG: u64 = 0x80000;
+  const WITH_FEATURE: u64 = 0x42;
+  const WITHOUT_FEATURE: u64 = 0x2;
+  const NODE_ROOM: u64 = 340;
+  const SB_FREE_BLOCKS: u64 = 12;
+  const GD_BLOCK_BITMAP: u64 = 0;
+  const WIDE: u64 = 0x200000000;
+  const FAR: u64 = 0x5000000000;
+  const UNWRITTEN_FIVE: u64 = 32773;
+  const UNWRITTEN_TWO: u64 = 32770;
+  const AFTER_LONGEST: u64 = 32868;
+  const BEFORE_LONGEST: u64 = 32867;
+  const SCRATCH_SERIAL: str = "scratch";
+
+  /// Runs the checks that need no image (in memory, on the scratch disk) and
+  /// those of the extent image when the data disk is one. Interrupts are on
+  /// for the duration.
+  function run(): void {
+    let fs: *mut Ext2::FileSystem = &mut ExtentWriterState::fs as *mut Ext2::FileSystem;
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+
+    checkNewInode(fs, inode);
+    checkJoins(fs, inode);
+    checkHighBits(fs, inode);
+
+    let wasEnabled: boolean = Arch::Cpu::interruptsEnabled();
+    let scratch: u64 = Tests::Ext2::findDisk(SCRATCH_SERIAL);
+
+    Arch::Cpu::enableInterrupts();
+
+    if (scratch == Virtio::Block::count()) {
+      Drivers::Console::writeLine("extents: writer self-test ok, joins and splits in memory, no trees on the scratch disk");
+    } else {
+      checkScratch(scratch);
+      Drivers::Console::writeLine("extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back");
+    }
+
+    let data: u64 = Tests::Ext2::findDisk("data");
+
+    if (data != Virtio::Block::count() && Tests::Seeded::isExtent(data)) {
+      checkImage(data);
+      Drivers::Console::writeLine("extents: image writer self-test ok, extent inodes created, grown to depth 2 and cut back, unwritten extents, corrupt trees refused, an indirect inode kept");
+    }
+
+    if (data != Virtio::Block::count() && Tests::Seeded::isMixed(data)) {
+      checkMixed(data);
+      Drivers::Console::writeLine("extents: mixed image self-test ok, an indirect file grown into the double indirect range and cut back, files and a directory with extents made next to it");
+    }
+
+    if (!wasEnabled) {
+      Arch::Cpu::disableInterrupts();
+    }
+  }
+
+  function must(condition: boolean, what: str): void {
+    Tests::Extents::must(condition, what);
+  }
+
+  // -------------------------------------------------------------------------
+  // In memory.
+  // -------------------------------------------------------------------------
+
+  /// A file system record of `blocks` blocks, with or without the feature.
+  function useFileSystem(fs: *mut Ext2::FileSystem, blocks: u64, features: u64): void {
+    Ext2::Reader::clear(fs);
+    (*fs).disk = 0;
+    (*fs).blockSize = 4096;
+    (*fs).blocksCount = blocks;
+    (*fs).featureIncompat = features;
+  }
+
+  /// An inode record with an empty extent root.
+  function emptyFile(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    Ext2::Writer::newInode(fs as *Ext2::FileSystem, inode, 12, FILE_MODE, 0);
+  }
+
+  function rootOf(inode: *mut Ext2::Inode): *mut u8 {
+    return &mut (*inode).blocks[0] as *mut u8;
+  }
+
+  function read16(bytes: *mut u8, offset: u64): u64 {
+    return Ext2::Writer::read16(bytes, offset);
+  }
+
+  function read32(bytes: *mut u8, offset: u64): u64 {
+    return Ext2::Writer::read32(bytes, offset);
+  }
+
+  /// A new inode has the flag and an empty root with the feature, nothing
+  /// without it, and `startBlock` makes the one extent or the first direct
+  /// block.
+  function checkNewInode(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 20000, WITH_FEATURE);
+    emptyFile(fs, inode);
+
+    let root: *mut u8 = rootOf(inode);
+
+    must((*inode).flags == FLAG && read16(root, 0) == 0xF30A && read16(root, 2) == 0 && read16(root, 4) == 4
+      && read16(root, 6) == 0 && read32(root, 8) == 0, "a new inode on an extent file system has no empty extent root");
+
+    let mut word: u64 = 3;
+    let mut clear: boolean = true;
+
+    while (word < 15) {
+      clear = clear && (*inode).blocks[word] == 0;
+      word += 1;
+    }
+
+    must(clear, "the rest of the root of a new inode is not zero");
+
+    Ext2::Writer::startBlock(inode, 777);
+    must(read16(root, 2) == 1 && read32(root, 12) == 0 && read16(root, 16) == 1 && startOf(root, 0) == 777,
+      "startBlock did not make file block 0 the one extent");
+    expectMapped(fs, inode, 0, 777, "the first block of an extent inode");
+
+    useFileSystem(fs, 20000, WITHOUT_FEATURE);
+    emptyFile(fs, inode);
+    word = 0;
+    clear = true;
+
+    while (word < 15) {
+      clear = clear && (*inode).blocks[word] == 0;
+      word += 1;
+    }
+
+    must((*inode).flags == 0 && clear, "a new inode on a file system without the feature has a flag or a root");
+    Ext2::Writer::startBlock(inode, 777);
+    must((*inode).blocks[0] == 777 && (*inode).flags == 0 && (*inode).blocks[1] == 0,
+      "startBlock on an indirect inode did not set the first direct block");
+  }
+
+  /// The disk block of the extent at `slot` of the root.
+  function startOf(root: *mut u8, slot: u64): u64 {
+    return Ext2::Extents::startOf(Ext2::Extents::slotOf(root, slot));
+  }
+
+  function expectMapped(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, wanted: u64, what: str): void {
+    let mut block: u64 = 0xDEAD;
+
+    must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == Ext2::Reader::OK
+      && block == wanted, what);
+  }
+
+  /// `insert` of the block `fileBlock` at `start`: `OK` and no tree block.
+  function put(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, start: u64): void {
+    let mut tree: u64 = 99;
+
+    must(Ext2::Extents::insert(fs as *Ext2::FileSystem, inode, fileBlock, start, NODE_ROOM, 0, &mut tree as *mut u64) == Ext2::Reader::OK
+      && tree == 0, "insert in the root failed");
+  }
+
+  /// The extent at `slot` of the root is `first`, `length` (the word), `start`.
+  function expectExtent(inode: *mut Ext2::Inode, slot: u64, first: u64, length: u64, start: u64, what: str): void {
+    let entry: *mut u8 = Ext2::Extents::slotOf(rootOf(inode), slot);
+
+    must(read32(entry, 0) == first && read16(entry, 4) == length && Ext2::Extents::startOf(entry) == start, what);
+  }
+
+  function expectEntries(inode: *mut Ext2::Inode, entries: u64, what: str): void {
+    must(read16(rootOf(inode), 2) == entries, what);
+  }
+
+  /// Joins, in order, and the limits of an extent, on roots in memory.
+  function checkJoins(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, 100000, WITH_FEATURE);
+    emptyFile(fs, inode);
+
+    // A first extent, then a block before it that precedes it on the disk
+    // too joins it; one after it, that follows it, joins it.
+    put(fs, inode, 10, 200);
+    put(fs, inode, 11, 201);
+    put(fs, inode, 12, 202);
+    expectExtent(inode, 0, 10, 3, 200, "three blocks in a row are not one extent");
+    expectEntries(inode, 1, "three blocks in a row made more than one extent");
+    put(fs, inode, 9, 199);
+    expectExtent(inode, 0, 9, 4, 199, "a block before the first extent did not join it");
+    expectEntries(inode, 1, "the join with the right neighbour added an entry");
+    put(fs, inode, 13, 203);
+    expectExtent(inode, 0, 9, 5, 199, "a block after the extent did not join it");
+
+    // Not adjacent on the disk: a new extent, on either side.
+    put(fs, inode, 14, 500);
+    expectEntries(inode, 2, "a block that follows in the file and not on the disk joined the extent before");
+    expectExtent(inode, 1, 14, 1, 500, "the new extent after is wrong");
+    put(fs, inode, 7, 90);
+    expectEntries(inode, 3, "a block before the first extent did not make an entry");
+    expectExtent(inode, 0, 7, 1, 90, "the extent before the first is wrong or out of order");
+    expectExtent(inode, 1, 9, 5, 199, "the first extent moved wrongly");
+
+    // A block that precedes the extent after it in the file and not on the
+    // disk does not join it.
+    put(fs, inode, 4, 1000);
+    put(fs, inode, 3, 999);
+    expectExtent(inode, 0, 3, 2, 999, "two blocks before the first extent did not join");
+    expectEntries(inode, 4, "the entries are not 4");
+
+    expectMapped(fs, inode, 3, 999, "block 3");
+    expectMapped(fs, inode, 4, 1000, "block 4");
+    expectMapped(fs, inode, 7, 90, "block 7");
+    expectMapped(fs, inode, 9, 199, "block 9");
+    expectMapped(fs, inode, 13, 203, "block 13");
+    expectMapped(fs, inode, 14, 500, "block 14");
+    expectMapped(fs, inode, 8, 0, "block 8 is a hole");
+
+    // The right neighbour is next in the file and not on the disk.
+    emptyFile(fs, inode);
+    put(fs, inode, 30, 700);
+    put(fs, inode, 31, 701);
+    put(fs, inode, 29, 100);
+    expectEntries(inode, 2, "a block that precedes the extent in the file and not on the disk joined it");
+    expectExtent(inode, 0, 29, 1, 100, "the extent before is wrong");
+    expectExtent(inode, 1, 30, 2, 700, "the extent after changed");
+    put(fs, inode, 32, 900);
+    expectEntries(inode, 3, "a block that follows in the file and not on the disk joined the extent before");
+
+    // An unwritten extent is never extended.
+    emptyFile(fs, inode);
+
+    let root: *mut u8 = rootOf(inode);
+
+    Ext2::Extents::putHeader(root, 1, 4, 0);
+    Ext2::Extents::putExtent(Ext2::Extents::slotOf(root, 0), 0, UNWRITTEN_FIVE, 100);
+    put(fs, inode, 5, 105);
+    expectEntries(inode, 2, "a block joined an unwritten extent");
+    expectExtent(inode, 0, 0, UNWRITTEN_FIVE, 100, "the unwritten extent changed");
+
+    // The longest extent: 32768 blocks, the next block is another extent.
+    emptyFile(fs, inode);
+
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < 32768) {
+      put(fs, inode, fileBlock, fileBlock + 100);
+      fileBlock += 1;
+    }
+
+    expectEntries(inode, 1, "32768 blocks in a row are not one extent");
+    expectExtent(inode, 0, 0, 32768, 100, "the extent of 32768 blocks is wrong");
+    put(fs, inode, 32768, AFTER_LONGEST);
+    expectEntries(inode, 2, "the 32769th block extended an extent past 32768 blocks");
+    expectExtent(inode, 0, 0, 32768, 100, "the longest extent changed");
+    expectExtent(inode, 1, 32768, 1, AFTER_LONGEST, "the block after the longest extent is not an extent of its own");
+    expectMapped(fs, inode, 32768, AFTER_LONGEST, "block 32768");
+    expectMapped(fs, inode, 32767, BEFORE_LONGEST, "block 32767");
+  }
+
+  /// A disk block above 2^32 keeps its high 16 bits in an extent and in an
+  /// index entry.
+  function checkHighBits(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    useFileSystem(fs, WIDE * 2, WITH_FEATURE);
+    emptyFile(fs, inode);
+    put(fs, inode, 0, WIDE + 0x12345678);
+    put(fs, inode, 1, WIDE + 0x12345679);
+
+    let root: *mut u8 = rootOf(inode);
+
+    must(read16(root, 2) == 1 && read16(root, 16) == 2 && read16(root, 18) == 2 && read32(root, 20) == 0x12345678,
+      "the high 16 bits of an extent's block were not written");
+    expectMapped(fs, inode, 1, WIDE + 0x12345679, "the block with the high bits");
+
+    let mut entry: u8[16];
+    let bytes: *mut u8 = &mut entry[0] as *mut u8;
+
+    Ext2::Extents::putIndex(bytes, 7, FAR + 0x1234);
+    must(read32(bytes, 0) == 7 && read32(bytes, 4) == 0x1234 && read16(bytes, 8) == 0x50 && read16(bytes, 10) == 0,
+      "the high 16 bits of an index entry's child were not written");
+    Ext2::Extents::putExtent(bytes, 7, 3, FAR + 0x1234);
+    must(read16(bytes, 6) == 0x50 && read32(bytes, 8) == 0x1234, "putExtent lost the high 16 bits");
+  }
+
+  // -------------------------------------------------------------------------
+  // The tree walk and the model.
+  // -------------------------------------------------------------------------
+
+  /// Marks disk block `block` as used by the walked file; panics when it was.
+  function claim(block: u64): void {
+    let bit: u64 = 1;
+    let mask: u64 = bit << (block % 8);
+
+    must((ExtentWriterState::used[block / 8] as u64 & mask) == 0, "a disk block is used twice in a file");
+    ExtentWriterState::used[block / 8] = ((ExtentWriterState::used[block / 8] as u64) | mask) as u8;
+  }
+
+  /// Walks the tree of `*inode` (file `which` of the model) and panics on the
+  /// first broken rule of the module header; leaves the counts in the state.
+  function checkTree(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, which: u64): void {
+    let mut index: u64 = 0;
+
+    while (index < 2048) {
+      ExtentWriterState::used[index] = 0;
+      index += 1;
+    }
+
+    ExtentWriterState::extents = 0;
+    ExtentWriterState::treeBlocks = 0;
+    ExtentWriterState::mapped = 0;
+
+    let root: *mut u8 = rootOf(inode);
+    let mut held: u64[6];
+    let mut slot: u64[6];
+    let mut count: u64[6];
+    let mut depth: u64[6];
+    let mut last: u64[6];
+
+    must(read16(root, 0) == 0xF30A && read16(root, 4) == 4 && read16(root, 2) <= 4 && read16(root, 6) <= 5,
+      "the root header is wrong");
+    depth[0] = read16(root, 6);
+    count[0] = read16(root, 2);
+    slot[0] = 0;
+    held[0] = Dev::Blocks::NO_ENTRY;
+    last[0] = 0;
+    ExtentWriterState::depth = depth[0];
+    must(depth[0] == 0 || count[0] > 0, "an index root without entries");
+
+    let mut level: u64 = 0;
+    let mut end: u64 = 0;
+
+    while (true) {
+      if (slot[level] == count[level]) {
+        if (level == 0) {
+          break;
+        }
+
+        Dev::Blocks::release(held[level]);
+        level -= 1;
+      } else {
+        let mut node: *mut u8 = root;
+
+        if (level > 0) {
+          node = Dev::Blocks::data(held[level]);
+        }
+
+        let entry: *mut u8 = node + 12 + slot[level] * 12;
+        let key: u64 = read32(entry, 0);
+
+        slot[level] += 1;
+
+        if (depth[level] == 0) {
+          let raw: u64 = read16(entry, 4);
+          let unwritten: boolean = raw > 32768;
+          let length: u64 = unwritten ? raw - 32768 : raw;
+          let start: u64 = (read16(entry, 6) << 32) | read32(entry, 8);
+
+          must(raw != 0 && key >= end, "an extent of no blocks, out of order or overlapping");
+          must(start != 0 && start + length <= (*fs).blocksCount, "an extent outside the file system");
+
+          let mut block: u64 = 0;
+
+          while (block < length) {
+            claim(start + block);
+
+            if (!unwritten) {
+              must(ExtentWriterState::model[which * SLOT + key + block] == start + block, "an extent block differs from the model");
+            }
+
+            block += 1;
+          }
+
+          end = key + length;
+          ExtentWriterState::extents += 1;
+          ExtentWriterState::mapped += length;
+        } else {
+          let child: u64 = (read16(entry, 8) << 32) | read32(entry, 4);
+
+          must(slot[level] == 1 || key > last[level], "index keys do not ascend");
+          must(key >= end, "an index key inside an extent already seen");
+          last[level] = key;
+          must(child != 0 && child < (*fs).blocksCount, "an index entry names a block outside the file system");
+          claim(child);
+          ExtentWriterState::treeBlocks += 1;
+
+          let mut entryNumber: u64 = 0;
+
+          must(Dev::Blocks::get((*fs).disk, child, &mut entryNumber as *mut u64) == Dev::Blocks::OK, "a tree node did not read");
+
+          let bytes: *mut u8 = Dev::Blocks::data(entryNumber);
+
+          must(read16(bytes, 0) == 0xF30A && read16(bytes, 2) <= read16(bytes, 4) && read16(bytes, 4) <= 340
+            && read16(bytes, 2) > 0, "a node header is wrong or the node is empty");
+          must(read16(bytes, 6) + 1 == depth[level], "a node has the wrong depth");
+          must(read32(bytes, 12) == key, "an index key is not the first key of its node");
+
+          level += 1;
+          held[level] = entryNumber;
+          depth[level] = depth[level - 1] - 1;
+          count[level] = read16(bytes, 2);
+          slot[level] = 0;
+          last[level] = 0;
+        }
+      }
+    }
+
+    must((*inode).sectors == (ExtentWriterState::mapped + ExtentWriterState::treeBlocks) * 8, "i_blocks is not 8 sectors per block");
+  }
+
+  /// Every file block of `which` below `limit` + 2 is where the model says,
+  /// the tree is well formed and the bitmaps agree with the counts.
+  function verify(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, which: u64, limit: u64): void {
+    let mut fileBlock: u64 = 0;
+    let mut count: u64 = 0;
+
+    while (fileBlock < limit + 2) {
+      let mut block: u64 = 0xDEAD;
+      let wanted: u64 = ExtentWriterState::model[which * SLOT + fileBlock];
+
+      must(Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == Ext2::Reader::OK && block == wanted,
+        "blockOf differs from the model");
+
+      if (wanted != 0) {
+        count += 1;
+      }
+
+      fileBlock += 1;
+    }
+
+    checkTree(fs, inode, which);
+    must(count == ExtentWriterState::mapped, "the tree maps another number of blocks than the model");
+    Tests::Writer::checkCounts(fs, true);
+  }
+
+  /// The blocks the bitmaps lost since `startFree` are `blocks`.
+  function expectUsed(fs: *Ext2::FileSystem, startFree: u64, blocks: u64): void {
+    must(startFree - Tests::Writer::superblockField(fs, SB_FREE_BLOCKS) == blocks, "the free block count is not what the files hold");
+  }
+
+  /// Allocates an inode and makes it an empty file of the format of the
+  /// file system.
+  function newFile(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    let mut number: u64 = 0;
+
+    must(Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) == Ext2::Writer::OK, "allocateInode failed");
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
+    must(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) == Ext2::Writer::OK, "writeInode failed");
+  }
+
+  /// Maps the hole `fileBlock` of file `which`: through `mapBlock`, or with
+  /// `room` entries a node when that is not `NODE_ROOM`. The model learns it.
+  function addBlock(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, which: u64, fileBlock: u64, room: u64): u64 {
+    let mut block: u64 = 0;
+    let mut result: u64 = 0;
+
+    if (room == NODE_ROOM) {
+      result = Ext2::Writer::mapBlock(fs, inode, fileBlock, &mut block as *mut u64);
+    } else {
+      result = Ext2::Extents::mapNew(fs, inode, fileBlock, room, &mut block as *mut u64);
+    }
+
+    must(result == Ext2::Writer::OK, "mapBlock failed");
+    must(block != 0 && block < (*fs).blocksCount && ExtentWriterState::model[which * SLOT + fileBlock] == 0, "mapBlock returned no block or a block that was mapped");
+    ExtentWriterState::model[which * SLOT + fileBlock] = block;
+
+    return block;
+  }
+
+  /// The model of file `which` is empty.
+  function forgetModel(which: u64): void {
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < SLOT) {
+      ExtentWriterState::model[which * SLOT + fileBlock] = 0;
+      fileBlock += 1;
+    }
+  }
+
+  /// Truncates file `which` to `blocks` blocks and clears the model above.
+  function cutTo(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, which: u64, blocks: u64): void {
+    let mut fileBlock: u64 = blocks;
+
+    (*inode).size = SLOT * BLOCK;
+    must(Ext2::Writer::truncate(fs, inode, blocks * BLOCK) == Ext2::Writer::OK, "truncate failed");
+
+    while (fileBlock < SLOT) {
+      ExtentWriterState::model[which * SLOT + fileBlock] = 0;
+      fileBlock += 1;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // The scratch disk.
+  // -------------------------------------------------------------------------
+
+  /// Writes a one-group file system of 256 blocks with the feature to the
+  /// scratch disk: block 0 the superblock, 1 the descriptor, 2 and 3 the
+  /// bitmaps, 4 the inode table (32 inodes); 251 blocks free.
+  function buildScratch(disk: u64, frame: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    Lib::Mem::fill(bytes, 0, BLOCK);
+
+    let superblock: *mut u8 = bytes + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    Ext2::Writer::write32(superblock, 0, 32);
+    Ext2::Writer::write32(superblock, 4, 256);
+    Ext2::Writer::write32(superblock, 12, 251);
+    Ext2::Writer::write32(superblock, 16, 32);
+    Ext2::Writer::write32(superblock, 20, 0);
+    Ext2::Writer::write32(superblock, 24, 2);
+    Ext2::Writer::write32(superblock, 32, 256);
+    Ext2::Writer::write32(superblock, 40, 32);
+    Ext2::Writer::write16(superblock, 56, 0xEF53);
+    Ext2::Writer::write16(superblock, 58, 1);
+    Ext2::Writer::write32(superblock, 76, 1);
+    Ext2::Writer::write32(superblock, 84, 11);
+    Ext2::Writer::write16(superblock, 88, 128);
+    Ext2::Writer::write32(superblock, 96, WITH_FEATURE);
+    Tests::Writer::putBlock(disk, 0, frame);
+
+    Lib::Mem::fill(bytes, 0, BLOCK);
+    Ext2::Writer::write32(bytes, 0, 2);
+    Ext2::Writer::write32(bytes, 4, 3);
+    Ext2::Writer::write32(bytes, 8, 4);
+    Ext2::Writer::write16(bytes, 12, 251);
+    Ext2::Writer::write16(bytes, 14, 32);
+    Tests::Writer::putBlock(disk, 1, frame);
+
+    Lib::Mem::fill(bytes, 0, BLOCK);
+
+    let mut bit: u64 = 0;
+
+    while (bit < 5) {
+      Ext2::Writer::setBit(bytes, bit);
+      bit += 1;
+    }
+
+    Tests::Writer::putBlock(disk, 2, frame);
+    Lib::Mem::fill(bytes, 0, BLOCK);
+    Tests::Writer::putBlock(disk, 3, frame);
+    Tests::Writer::putBlock(disk, 4, frame);
+  }
+
+  /// Sets every clear bit of the one group's block bitmap but the last
+  /// `keep`, remembering them in the state, and the free counts to `keep`.
+  function fillExcept(fs: *Ext2::FileSystem, keep: u64): void {
+    let mut entry: u64 = 0;
+
+    must(Dev::Blocks::get((*fs).disk, 2, &mut entry as *mut u64) == Dev::Blocks::OK, "the bitmap did not read");
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut spared: u64 = 0;
+    let mut bit: u64 = (*fs).blocksCount;
+
+    ExtentWriterState::fillers = 0;
+
+    while (bit > 0) {
+      bit -= 1;
+
+      if (!Ext2::Writer::bitIsSet(bytes as *u8, bit)) {
+        if (spared < keep) {
+          spared += 1;
+        } else {
+          Ext2::Writer::setBit(bytes, bit);
+          ExtentWriterState::filler[ExtentWriterState::fillers] = bit;
+          ExtentWriterState::fillers += 1;
+        }
+      }
+    }
+
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+    Tests::Writer::setCounts(fs, keep, keep);
+  }
+
+  /// Gives back the blocks `fillExcept` took and adds them to the counts.
+  function unfill(fs: *Ext2::FileSystem): void {
+    let mut entry: u64 = 0;
+
+    must(Dev::Blocks::get((*fs).disk, 2, &mut entry as *mut u64) == Dev::Blocks::OK, "the bitmap did not read");
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut index: u64 = 0;
+
+    while (index < ExtentWriterState::fillers) {
+      Ext2::Writer::clearBit(bytes, ExtentWriterState::filler[index]);
+      index += 1;
+    }
+
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    let free: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS) + ExtentWriterState::fillers;
+
+    Tests::Writer::setCounts(fs, free, free);
+    ExtentWriterState::fillers = 0;
+  }
+
+  /// Saves the root and `i_blocks` of `*inode` for `expectSame`.
+  function snapshot(inode: *mut Ext2::Inode): void {
+    let mut word: u64 = 0;
+    let root: *mut u8 = rootOf(inode);
+
+    while (word < 60) {
+      ExtentWriterState::kept[word] = *(root + word);
+      word += 1;
+    }
+
+    ExtentWriterState::keptSectors = (*inode).sectors;
+  }
+
+  /// The root and `i_blocks` of `*inode` are what `snapshot` saved.
+  function expectSame(inode: *mut Ext2::Inode, what: str): void {
+    let mut word: u64 = 0;
+    let root: *mut u8 = rootOf(inode);
+    let mut same: boolean = (*inode).sectors == ExtentWriterState::keptSectors;
+
+    while (word < 60) {
+      same = same && *(root + word) == ExtentWriterState::kept[word];
+      word += 1;
+    }
+
+    must(same, what);
+  }
+
+  /// The tree of `*inode` has the root of an empty file: no entries, depth 0.
+  function expectEmpty(inode: *mut Ext2::Inode, what: str): void {
+    let root: *mut u8 = rootOf(inode);
+
+    must(read16(root, 0) == 0xF30A && read16(root, 2) == 0 && read16(root, 4) == 4 && read16(root, 6) == 0
+      && (*inode).sectors == 0 && ((*inode).flags & FLAG) != 0, what);
+  }
+
+  /// Destroys `*inode` (not in any directory): its blocks and the inode go.
+  function finish(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode): void {
+    must(Ext2::Writer::destroyInode(fs, inode, false, 0) == Ext2::Writer::OK, "destroyInode of an extent file failed");
+  }
+
+  /// Maps `count` file blocks of file `which`, 0, 2, 4 and so on, so that no
+  /// two are adjacent in the file and every one is an extent of its own.
+  function growSparse(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, which: u64, count: u64, room: u64): void {
+    let mut done: u64 = 0;
+
+    while (done < count) {
+      addBlock(fs, inode, which, 2 * done, room);
+      done += 1;
+    }
+  }
+
+  /// The scratch disk: a file mapped backwards into a gap, the trees grown
+  /// to depth 5 with nodes of 4 entries and cut back, a path full at depth
+  /// 5, and a disk with too few blocks.
+  function checkScratch(disk: u64): void {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("extents writer self-test: no frame");
+    }
+
+    buildScratch(disk, frame);
+    Dev::Blocks::forget(disk);
+
+    let fs: *mut Ext2::FileSystem = &mut ExtentWriterState::fs as *mut Ext2::FileSystem;
+
+    must(Ext2::Reader::mount(disk, fs) == Ext2::Reader::OK && !(*fs).readOnly && ((*fs).featureIncompat & 0x40) != 0
+      && (*fs).blocksCount == 256, "the scratch file system did not mount");
+
+    let view: *Ext2::FileSystem = fs as *Ext2::FileSystem;
+    let start: u64 = Tests::Writer::superblockField(view, SB_FREE_BLOCKS);
+
+    must(start == 251, "the scratch file system does not have 251 free blocks");
+    Tests::Writer::checkCounts(view, true);
+    checkBackwards(view);
+    expectUsed(view, start, 0);
+    checkGrowth(view);
+    expectUsed(view, start, 0);
+    checkTooDeep(disk, view);
+    expectUsed(view, start, 0);
+
+    must(Dev::Blocks::sync(disk) == Dev::Blocks::OK && Dev::Blocks::forget(disk) == 0, "the scratch checks left a block referenced");
+    Mm::Pmm::freeFrame(frame);
+    must(Mm::Pmm::freeFrameCount() == freeBefore + 1, "the scratch checks leaked frames");
+  }
+
+  /// A file mapped from its last block to its first, into a gap that was
+  /// freed, is one extent: each block takes the one before the extent after
+  /// it. Then cut inside the extent and to nothing.
+  function checkBackwards(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut gap: u64 = 0;
+    let mut first: u64 = 0;
+    let mut index: u64 = 0;
+
+    newFile(fs, inode);
+
+    while (index < 40) {
+      must(Ext2::Writer::allocateBlock(fs, 0, &mut gap as *mut u64) == Ext2::Writer::OK, "no gap block");
+
+      if (index == 0) {
+        first = gap;
+      }
+
+      must(gap == first + index, "the gap is not a run");
+      index += 1;
+    }
+
+    let top: u64 = addBlock(fs, inode, 0, 39, NODE_ROOM);
+
+    must(top == first + 40, "the block after the gap is not the first free block after it");
+    index = 0;
+
+    while (index < 40) {
+      must(Ext2::Writer::freeBlock(fs, first + index) == Ext2::Writer::OK, "the gap did not free");
+      index += 1;
+    }
+
+    let mut fileBlock: u64 = 39;
+
+    while (fileBlock > 0) {
+      fileBlock -= 1;
+
+      let block: u64 = addBlock(fs, inode, 0, fileBlock, NODE_ROOM);
+
+      must(block + 1 == ExtentWriterState::model[fileBlock + 1], "a block mapped backwards did not take the one before the extent after it");
+      verify(fs, inode, 0, 40);
+    }
+
+    must(ExtentWriterState::extents == 1 && ExtentWriterState::treeBlocks == 0 && ExtentWriterState::mapped == 40,
+      "40 blocks mapped backwards are not one extent");
+    expectExtent(inode, 0, 0, 40, first + 1, "the extent of the backward file is wrong");
+    expectUsed(fs, start, 40);
+
+    // A cut inside the extent keeps its start.
+    cutTo(fs, inode, 0, 25);
+    verify(fs, inode, 0, 40);
+    expectExtent(inode, 0, 0, 25, first + 1, "the cut extent is wrong");
+    expectUsed(fs, start, 25);
+    cutTo(fs, inode, 0, 0);
+    verify(fs, inode, 0, 40);
+    expectEmpty(inode, "a cut to nothing did not leave an empty root");
+    expectUsed(fs, start, 0);
+    finish(fs, inode);
+  }
+
+  /// Trees of nodes of 4 entries, one extent a block at 0, 2, 4...: every
+  /// step checked against the model, the depth where it first reaches 1 to 5
+  /// recorded, cut back to nothing in steps; the same tree built again to
+  /// the extent before the one that makes it depth 5, which needs more
+  /// blocks than the disk has free, for each number of free blocks that is
+  /// too few.
+  function checkGrowth(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut reached: u64[6];
+    let mut count: u64 = 0;
+    let mut depth: u64 = 0;
+    let mut level: u64 = 0;
+
+    while (level < 6) {
+      reached[level] = 0;
+      level += 1;
+    }
+
+    // A block of the gap before the first extent is taken first and freed
+    // after the tree is built, so that file block 1 can join the first extent
+    // (at file block 2) on the disk too.
+    let mut dummy: u64 = 0;
+
+    must(Ext2::Writer::allocateBlock(fs, 0, &mut dummy as *mut u64) == Ext2::Writer::OK, "no block for the gap");
+    newFile(fs, inode);
+
+    while (depth < 5) {
+      must(count < 130, "the tree did not reach depth 5");
+      addBlock(fs, inode, 0, 2 * count + 2, 4);
+      count += 1;
+      verify(fs, inode, 0, 2 * count + 2);
+
+      must(ExtentWriterState::depth >= depth && ExtentWriterState::depth <= depth + 1, "the depth rose by more than one level");
+
+      if (ExtentWriterState::depth > depth) {
+        depth = ExtentWriterState::depth;
+        reached[depth] = count;
+      }
+    }
+
+    must(reached[1] == 5 && reached[2] > reached[1] && reached[3] > reached[2] && reached[4] > reached[3] && reached[5] > reached[4],
+      "the depths were not reached in order, the first at the fifth extent");
+
+    // The first key of the first leaf changes, and every index above it:
+    // file block 1 joins the first extent from before (the block before its
+    // disk block is the one given back), file block 0 is a new first extent.
+    must(Ext2::Writer::freeBlock(fs, dummy) == Ext2::Writer::OK, "the gap block did not free");
+
+    let leaves: u64 = ExtentWriterState::treeBlocks;
+    let extents: u64 = ExtentWriterState::extents;
+
+    addBlock(fs, inode, 0, 1, 4);
+    verify(fs, inode, 0, 2 * count + 2);
+    must(ExtentWriterState::extents == extents && ExtentWriterState::model[1] + 1 == ExtentWriterState::model[2],
+      "a block before the first extent did not join it");
+    addBlock(fs, inode, 0, 0, 4);
+    verify(fs, inode, 0, 2 * count + 2);
+    must(ExtentWriterState::extents == extents + 1 && ExtentWriterState::treeBlocks >= leaves, "a new first extent was not an extent of its own");
+    expectUsed(fs, start, ExtentWriterState::mapped + ExtentWriterState::treeBlocks);
+
+    let last: u64 = reached[5];
+
+    // Cut back in steps: file blocks kept.
+    let mut steps: u64[10];
+
+    steps[0] = 2 * last;
+    steps[1] = last + 7;
+    steps[2] = last / 2 + 3;
+    steps[3] = 41;
+    steps[4] = 20;
+    steps[5] = 9;
+    steps[6] = 5;
+    steps[7] = 3;
+    steps[8] = 1;
+    steps[9] = 0;
+
+    let mut step: u64 = 0;
+    let mut before: u64 = ExtentWriterState::depth;
+
+    while (step < 10) {
+      cutTo(fs, inode, 0, steps[step]);
+      verify(fs, inode, 0, 2 * last);
+      expectUsed(fs, start, ExtentWriterState::mapped + ExtentWriterState::treeBlocks);
+      must(ExtentWriterState::depth <= before, "a cut made the tree deeper");
+      before = ExtentWriterState::depth;
+      step += 1;
+    }
+
+    expectEmpty(inode, "a tree cut to nothing did not leave an empty root");
+    expectUsed(fs, start, 0);
+    finish(fs, inode);
+    expectUsed(fs, start, 0);
+
+    // The extent that makes the tree depth 5 needs the data block and many
+    // tree blocks: with fewer free blocks it fails, after it took some, and
+    // gives them back.
+    let mut free: u64 = 1;
+    let mut failures: u64 = 0;
+    let mut done: boolean = false;
+
+    while (!done) {
+      must(free < 12, "the extent that deepens the tree needs more than 11 blocks");
+      newFile(fs, inode);
+      growSparse(fs, inode, 0, last - 1, 4);
+      verify(fs, inode, 0, 2 * last);
+      must(ExtentWriterState::depth == 4, "the tree before the last extent is not depth 4");
+
+      let used: u64 = ExtentWriterState::mapped + ExtentWriterState::treeBlocks;
+
+      snapshot(inode);
+      fillExcept(fs, free);
+
+      let mut block: u64 = 0;
+      let result: u64 = Ext2::Extents::mapNew(fs, inode, 2 * (last - 1), 4, &mut block as *mut u64);
+
+      if (result == Ext2::Writer::NO_SPACE) {
+        failures += 1;
+        expectSame(inode, "a mapBlock that ran out of space changed the root or i_blocks");
+        must(Tests::Writer::superblockField(fs, SB_FREE_BLOCKS) == free, "a mapBlock that ran out of space kept a block");
+        Tests::Writer::checkCounts(fs, true);
+        unfill(fs);
+        verify(fs, inode, 0, 2 * last);
+        must(ExtentWriterState::mapped + ExtentWriterState::treeBlocks == used, "a failed mapBlock changed the blocks of the file");
+      } else {
+        must(result == Ext2::Writer::OK && block != 0, "the extent failed with enough blocks");
+        ExtentWriterState::model[2 * (last - 1)] = block;
+        unfill(fs);
+        verify(fs, inode, 0, 2 * last);
+        must(ExtentWriterState::depth == 5, "the last extent did not make the tree depth 5");
+        done = true;
+      }
+
+      cutTo(fs, inode, 0, 0);
+      finish(fs, inode);
+      expectUsed(fs, start, 0);
+      free += 1;
+    }
+
+    must(failures >= 3, "the extent that deepens the tree failed fewer than three times: it needs fewer blocks than the test assumes");
+  }
+
+  /// A tree of depth 5 whose path to the last extent is full at every level
+  /// (the other entries name blocks nobody reads): one more extent at the
+  /// end is `TOO_LARGE`, the data block is given back and nothing changes.
+  function checkTooDeep(disk: u64, fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut bytes: *mut u8 = null;
+
+    newFile(fs, inode);
+
+    let root: *mut u8 = rootOf(inode);
+
+    Ext2::Extents::putHeader(root, 4, 4, 5);
+
+    let mut level: u64 = 0;
+
+    // The root and the blocks 10 to 13 are index nodes of depth 5 to 1, each
+    // with three entries nobody reads and the last one to the next node;
+    // block 14 is the leaf.
+    while (level < 5) {
+      let mut entry: u64 = Dev::Blocks::NO_ENTRY;
+
+      if (level > 0) {
+        entry = Tests::Extents::open(disk, 9 + level, 4, 4, 5 - level, &mut bytes as *mut *mut u8);
+      } else {
+        bytes = root;
+      }
+
+      Tests::Extents::index(bytes, 0, 10, 200);
+      Tests::Extents::index(bytes, 1, 20, 200);
+      Tests::Extents::index(bytes, 2, 30, 200);
+      Tests::Extents::index(bytes, 3, 70, 10 + level);
+
+      if (level > 0) {
+        Tests::Extents::close(entry);
+      }
+
+      level += 1;
+    }
+
+    let leaf: u64 = Tests::Extents::open(disk, 14, 4, 4, 0, &mut bytes as *mut *mut u8);
+
+    Tests::Extents::leaf(bytes, 0, 70, 1, 100);
+    Tests::Extents::leaf(bytes, 1, 72, 1, 102);
+    Tests::Extents::leaf(bytes, 2, 74, 1, 104);
+    Tests::Extents::leaf(bytes, 3, 76, 1, 106);
+    Tests::Extents::close(leaf);
+
+    (*inode).sectors = 0;
+    snapshot(inode);
+
+    let mut block: u64 = 0;
+
+    must(Ext2::Extents::mapNew(fs, inode, 500, NODE_ROOM, &mut block as *mut u64) == Ext2::Writer::TOO_LARGE,
+      "an extent that needs a tree of depth 6 was not TOO_LARGE");
+    expectSame(inode, "the refused extent changed the root");
+    expectUsed(fs, start, 0);
+    Tests::Writer::checkCounts(fs, true);
+    must(Ext2::Extents::mapNew(fs, inode, 78, NODE_ROOM, &mut block as *mut u64) == Ext2::Writer::TOO_LARGE,
+      "an extent after the last one of a full depth-5 tree was not TOO_LARGE");
+    expectSame(inode, "the second refused extent changed the root");
+    expectUsed(fs, start, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // The extent image.
+  // -------------------------------------------------------------------------
+
+  /// The pattern of file block `fileBlock` for the host gate, byte `index`.
+  function patternByte(fileBlock: u64, index: u64, salt: u64): u8 {
+    return ((fileBlock * 131 + index * 7 + 3 + salt) & 255) as u8;
+  }
+
+  /// Writes the pattern of `fileBlock` to disk block `block`.
+  function writePattern(fs: *Ext2::FileSystem, block: u64, frame: u64, fileBlock: u64, salt: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+    let mut index: u64 = 0;
+
+    while (index < BLOCK) {
+      *(bytes + index) = patternByte(fileBlock, index, salt);
+      index += 1;
+    }
+
+    must(Ext2::Writer::writeData(fs, block, frame) == Ext2::Writer::OK, "writing file data failed");
+  }
+
+  /// The leaves of a cut tree of `extents` one-block extents when every
+  /// leaf but the last holds 170.
+  function leavesOf(extents: u64): u64 {
+    return (extents + 169) / 170;
+  }
+
+  /// The tree blocks of `extents` extents added one at a time at the end of
+  /// a file, with nodes of 340 entries: none up to 4, one leaf up to 340,
+  /// then a leaf more each 170 extents, and an index node from 851.
+  function grownTree(extents: u64): u64 {
+    if (extents <= 4) {
+      return 0;
+    }
+
+    if (extents <= 340) {
+      return 1;
+    }
+
+    if (extents <= 850) {
+      return 2 + (extents - 341) / 170;
+    }
+
+    return 6 + (extents - 851) / 170;
+  }
+
+  /// The depth of such a tree.
+  function grownDepth(extents: u64): u64 {
+    return extents <= 4 ? 0 : (extents <= 850 ? 1 : 2);
+  }
+
+  /// The extent image: the inodes the writer makes, files grown and cut, the
+  /// refusals, an indirect inode. Leaves `/dir/ext/seq`, `twoa` and `twob`.
+  function checkImage(disk: u64): void {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+    let cachedBefore: u64 = Dev::Blocks::cachedCount();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("extents writer self-test: no frame");
+    }
+
+    Dev::Blocks::forget(disk);
+
+    let fs: *mut Ext2::FileSystem = &mut ExtentWriterState::fs as *mut Ext2::FileSystem;
+
+    must(Ext2::Reader::mount(disk, fs) == Ext2::Reader::OK && !(*fs).readOnly && ((*fs).featureIncompat & 0x40) != 0,
+      "the extent image did not mount read-write");
+
+    let view: *Ext2::FileSystem = fs as *Ext2::FileSystem;
+
+    must(Ext2::Writer::begin(view, 0) == Ext2::Writer::OK, "begin failed on the extent image");
+
+    let start: u64 = Tests::Writer::superblockField(view, SB_FREE_BLOCKS);
+
+    checkIndirect(view);
+    expectUsed(view, start, 0);
+    checkUnwritten(view);
+    expectUsed(view, start, 0);
+    checkCorrupt(view);
+    expectUsed(view, start, 0);
+    checkScatter(view);
+    expectUsed(view, start, 0);
+    checkCuts(view);
+    expectUsed(view, start, 0);
+    checkLeft(view, frame);
+
+    must(Ext2::Writer::syncAndMarkValid(view, 0) == Ext2::Writer::OK, "the final sync failed");
+    must(Dev::Blocks::forget(disk) == 0 && Dev::Blocks::cachedCount() == cachedBefore, "the image checks left a block referenced");
+    Mm::Pmm::freeFrame(frame);
+    must(Mm::Pmm::freeFrameCount() == freeBefore + 1, "the image checks leaked frames");
+  }
+
+  /// The first block of a run of `count` free blocks at the top of the disk,
+  /// all allocated.
+  function takeRun(fs: *Ext2::FileSystem, count: u64): u64 {
+    let mut first: u64 = (*fs).blocksCount - count;
+
+    while (first > 100) {
+      let mut free: boolean = true;
+      let mut offset: u64 = 0;
+
+      while (offset < count && free) {
+        free = !Tests::Writer::isUsed(fs, GD_BLOCK_BITMAP, first + offset);
+        offset += 1;
+      }
+
+      if (free) {
+        offset = 0;
+
+        while (offset < count) {
+          let mut block: u64 = 0;
+
+          must(Ext2::Writer::allocateNear(fs, first + offset, &mut block as *mut u64) == Ext2::Writer::OK && block == first + offset,
+            "a free block of the run was not allocated");
+          offset += 1;
+        }
+
+        return first;
+      }
+
+      first -= 1;
+    }
+
+    @panic("extents writer self-test: no run of free blocks");
+  }
+
+  /// An inode of an extent image that is indirect (no flag): `mapBlock` and
+  /// `truncate` keep its block map in `i_block`.
+  function checkIndirect(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut block: u64 = 0;
+    let mut word: u64 = 0;
+
+    newFile(fs, inode);
+    (*inode).flags = 0;
+
+    while (word < 15) {
+      (*inode).blocks[word] = 0;
+      word += 1;
+    }
+
+    must(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) == Ext2::Writer::OK, "writeInode failed");
+    must(Ext2::Writer::mapBlock(fs, inode, 0, &mut block as *mut u64) == Ext2::Writer::OK && (*inode).blocks[0] as u64 == block
+      && (*inode).flags == 0 && (*inode).sectors == 8, "an indirect inode did not keep its direct block map");
+    must(Ext2::Writer::mapBlock(fs, inode, 13, &mut block as *mut u64) == Ext2::Writer::OK && (*inode).blocks[12] != 0
+      && (*inode).sectors == 24 && (*inode).flags == 0, "an indirect inode did not keep its single indirect block");
+    expectUsed(fs, start, 3);
+    must(Ext2::Writer::truncate(fs, inode, 0) == Ext2::Writer::OK && (*inode).sectors == 0 && (*inode).blocks[0] == 0
+      && (*inode).blocks[12] == 0 && (*inode).flags == 0, "truncate of an indirect inode on an extent image failed");
+    expectUsed(fs, start, 0);
+    finish(fs, inode);
+  }
+
+  /// An unwritten extent refuses a write and a cut frees it.
+  function checkUnwritten(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let written: u64 = takeRun(fs, 2);
+    let hidden: u64 = takeRun(fs, 5);
+
+    newFile(fs, inode);
+
+    let root: *mut u8 = rootOf(inode);
+
+    Ext2::Extents::putHeader(root, 2, 4, 0);
+    Ext2::Extents::putExtent(Ext2::Extents::slotOf(root, 0), 0, 2, written);
+    Ext2::Extents::putExtent(Ext2::Extents::slotOf(root, 1), 2, UNWRITTEN_FIVE, hidden);
+    (*inode).sectors = 56;
+    expectUsed(fs, start, 7);
+
+    let view: *mut Ext2::FileSystem = &mut ExtentWriterState::fs as *mut Ext2::FileSystem;
+
+    expectMapped(view, inode, 1, written + 1, "the written part");
+    expectMapped(view, inode, 3, 0, "the unwritten part reads as a hole");
+
+    // A write into it is an I/O error and changes nothing.
+    let mut block: u64 = 0xDEAD;
+
+    snapshot(inode);
+    must(Ext2::Writer::mapBlock(fs, inode, 3, &mut block as *mut u64) == Ext2::Writer::IO && block == 0xDEAD,
+      "a write into an unwritten extent was not an I/O error");
+    must(Ext2::Writer::mapBlock(fs, inode, 2, &mut block as *mut u64) == Ext2::Writer::IO && block == 0xDEAD,
+      "a write at the first block of an unwritten extent was not an I/O error");
+    expectSame(inode, "a refused write changed the inode");
+    expectUsed(fs, start, 7);
+
+    // A block after it is a new extent: the unwritten one is not extended.
+    must(Ext2::Writer::mapBlock(fs, inode, 7, &mut block as *mut u64) == Ext2::Writer::OK && block != 0 && (*inode).sectors == 64,
+      "a hole after an unwritten extent was not mapped");
+    expectEntries(inode, 3, "a block after an unwritten extent joined it");
+    expectExtent(inode, 1, 2, UNWRITTEN_FIVE, hidden, "the unwritten extent changed");
+
+    // A cut inside it keeps the first blocks unwritten.
+    (*inode).size = 8 * BLOCK;
+    must(Ext2::Writer::truncate(fs, inode, 4 * BLOCK) == Ext2::Writer::OK && (*inode).sectors == 4 * 8, "the cut of an unwritten extent failed");
+    expectExtent(inode, 1, 2, UNWRITTEN_TWO, hidden, "the cut unwritten extent lost its flag or its start");
+    expectEntries(inode, 2, "the block after the unwritten extent stayed");
+    expectUsed(fs, start, 4);
+
+    // A cut at its start frees it whole.
+    must(Ext2::Writer::truncate(fs, inode, 2 * BLOCK) == Ext2::Writer::OK && (*inode).sectors == 2 * 8, "the cut of a whole unwritten extent failed");
+    expectEntries(inode, 1, "the unwritten extent stayed");
+    expectUsed(fs, start, 2);
+    must(Ext2::Writer::truncate(fs, inode, 0) == Ext2::Writer::OK, "the cut to nothing failed");
+    expectEmpty(inode, "the file is not empty");
+    expectUsed(fs, start, 0);
+    finish(fs, inode);
+  }
+
+  /// A tree that is corrupt on the disk: `mapBlock` and `truncate` fail
+  /// with `CORRUPT` and change nothing; mended, they work.
+  function checkCorrupt(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+
+    newFile(fs, inode);
+    growSparse(fs, inode, 0, 6, NODE_ROOM);
+    verify(fs, inode, 0, 12);
+    must(ExtentWriterState::depth == 1 && ExtentWriterState::treeBlocks == 1, "six extents are not a tree of depth 1");
+
+    let used: u64 = ExtentWriterState::mapped + ExtentWriterState::treeBlocks;
+    let root: *mut u8 = rootOf(inode);
+    let leaf: u64 = read32(root, 16);
+    let mut entry: u64 = 0;
+    let mut block: u64 = 0xDEAD;
+
+    must(Dev::Blocks::get((*fs).disk, leaf, &mut entry as *mut u64) == Dev::Blocks::OK, "the leaf did not read");
+
+    let node: *mut u8 = Dev::Blocks::data(entry);
+
+    snapshot(inode);
+
+    // A bad magic in the leaf.
+    Ext2::Writer::write16(node, 0, 0);
+    Dev::Blocks::markDirty(entry);
+    must(Ext2::Writer::mapBlock(fs, inode, 100, &mut block as *mut u64) == Ext2::Writer::CORRUPT && block == 0xDEAD,
+      "mapBlock on a tree with a bad leaf was not CORRUPT");
+    (*inode).size = 12 * BLOCK;
+    must(Ext2::Writer::truncate(fs, inode, 0) == Ext2::Writer::CORRUPT, "truncate of a tree with a bad leaf was not CORRUPT");
+    expectSame(inode, "a refused change on a corrupt tree changed the root");
+    expectUsed(fs, start, used);
+    Ext2::Writer::write16(node, 0, 0xF30A);
+
+    // A child past the file system, in the root.
+    Ext2::Writer::write32(root, 16, (*fs).blocksCount);
+    must(Ext2::Writer::mapBlock(fs, inode, 100, &mut block as *mut u64) == Ext2::Writer::CORRUPT
+      && Ext2::Writer::truncate(fs, inode, 0) == Ext2::Writer::CORRUPT, "a child past the file system was followed");
+    expectUsed(fs, start, used);
+    Ext2::Writer::write32(root, 16, leaf);
+    expectSame(inode, "the repaired root differs");
+
+    // Entries out of order in the leaf.
+    let second: u64 = read32(node, 24);
+
+    Ext2::Writer::write32(node, 24, 0);
+    must(Ext2::Writer::mapBlock(fs, inode, 100, &mut block as *mut u64) == Ext2::Writer::CORRUPT
+      && Ext2::Writer::truncate(fs, inode, 0) == Ext2::Writer::CORRUPT, "an extent out of order was followed");
+    expectUsed(fs, start, used);
+    Ext2::Writer::write32(node, 24, second);
+    Dev::Blocks::release(entry);
+
+    verify(fs, inode, 0, 12);
+    must(Ext2::Writer::mapBlock(fs, inode, 100, &mut block as *mut u64) == Ext2::Writer::OK, "the mended tree did not take a block");
+    ExtentWriterState::model[100] = block;
+    verify(fs, inode, 0, 100);
+    cutTo(fs, inode, 0, 0);
+    expectEmpty(inode, "the mended tree did not cut to nothing");
+    finish(fs, inode);
+  }
+
+  /// Blocks mapped in an order that scatters them: the model, then cut.
+  function checkScatter(fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut step: u64 = 0;
+
+    newFile(fs, inode);
+
+    while (step < 701) {
+      addBlock(fs, inode, 0, (step * 389) % 701, NODE_ROOM);
+
+      if (step % 25 == 0) {
+        verify(fs, inode, 0, 701);
+      }
+
+      step += 1;
+    }
+
+    verify(fs, inode, 0, 701);
+    expectUsed(fs, start, ExtentWriterState::mapped + ExtentWriterState::treeBlocks);
+
+    let mut steps: u64[6];
+
+    steps[0] = 600;
+    steps[1] = 350;
+    steps[2] = 100;
+    steps[3] = 4;
+    steps[4] = 1;
+    steps[5] = 0;
+    step = 0;
+
+    while (step < 6) {
+      cutTo(fs, inode, 0, steps[step]);
+      verify(fs, inode, 0, 701);
+      expectUsed(fs, start, ExtentWriterState::mapped + ExtentWriterState::treeBlocks);
+      step += 1;
+    }
+
+    expectEmpty(inode, "the scattered file did not cut to nothing");
+    finish(fs, inode);
+  }
+
+  /// Two files written block by block alternately (every block an extent
+  /// of its own, so the tree of each grows to depth 2), then each cut in
+  /// steps: the shape is that of `leavesOf`.
+  function checkCuts(fs: *Ext2::FileSystem): void {
+    let first: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut ExtentWriterState::second as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+    let mut step: u64 = 0;
+
+    newFile(fs, first);
+    newFile(fs, second);
+
+    while (step < 900) {
+      addBlock(fs, first, 0, step, NODE_ROOM);
+      addBlock(fs, second, 1, step, NODE_ROOM);
+      step += 1;
+    }
+
+    verify(fs, first, 0, 900);
+    must(ExtentWriterState::extents == 900 && ExtentWriterState::depth == 2, "900 alternate blocks are not 900 extents of a tree of depth 2");
+    verify(fs, second, 1, 900);
+
+    let mut steps: u64[11];
+
+    steps[0] = 800;
+    steps[1] = 600;
+    steps[2] = 345;
+    steps[3] = 341;
+    steps[4] = 340;
+    steps[5] = 171;
+    steps[6] = 100;
+    steps[7] = 5;
+    steps[8] = 4;
+    steps[9] = 1;
+    steps[10] = 0;
+    step = 0;
+
+    while (step < 11) {
+      cutTo(fs, first, 0, steps[step]);
+      verify(fs, first, 0, 900);
+
+      let tree: u64 = ExtentWriterState::treeBlocks;
+      let depth: u64 = ExtentWriterState::depth;
+      let extents: u64 = steps[step];
+      let leaves: u64 = leavesOf(extents);
+
+      must(ExtentWriterState::extents == extents, "the cut left another number of extents");
+
+      if (extents <= 4) {
+        must(tree == 0 && depth == 0, "a cut to 4 extents or fewer did not bring the tree back into the root");
+      } else if (leaves <= 4) {
+        must(tree == leaves && depth == 1, "a cut tree is not a root of leaves");
+      } else {
+        must(tree == leaves + 1 && depth == 2, "a cut tree is not an index node over its leaves");
+      }
+
+      step += 1;
+    }
+
+    expectEmpty(first, "a file cut to nothing did not leave an empty root");
+
+    // The other file is as it was.
+    verify(fs, second, 1, 900);
+    must(ExtentWriterState::extents == 900 && ExtentWriterState::depth == 2, "the cut of one file changed the other");
+    cutTo(fs, second, 1, 0);
+    verify(fs, second, 1, 900);
+    expectEmpty(second, "the second file did not cut to nothing");
+    expectUsed(fs, start, 0);
+    finish(fs, first);
+    finish(fs, second);
+  }
+
+  /// The files the host gate reads: `/dir/ext/seq` (200 blocks less 100 bytes
+  /// written in order: one extent), `twoa` and `twob` (1000 blocks each
+  /// written alternately: an extent a block, depth 2). Their blocks hold
+  /// the pattern of their file block, `twob`'s shifted by one.
+  function checkLeft(fs: *Ext2::FileSystem, frame: u64): void {
+    let directory: *mut Ext2::Inode = &mut ExtentWriterState::directory as *mut Ext2::Inode;
+    let extra: *mut Ext2::Inode = &mut ExtentWriterState::third as *mut Ext2::Inode;
+    let first: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut ExtentWriterState::second as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    Tests::Writer::openIn(fs, Ext2::Reader::ROOT_INODE, "dir" as *u8, 3, extra);
+
+    let startFree: u64 = Tests::Writer::superblockField(fs, SB_FREE_BLOCKS);
+
+    must(Ext2::Writer::makeDirectory(fs, extra, "ext" as *u8, 3, 0, &mut number as *mut u64) == Ext2::Writer::OK, "mkdir ext failed");
+    Tests::Writer::openIn(fs, (*extra).number, "ext" as *u8, 3, directory);
+    must(((*directory).flags & FLAG) != 0 && (*directory).sectors == 8 && (*directory).size == BLOCK, "a new directory on the extent image has no extents");
+    must(Tests::Writer::firstBlock(fs, directory, 0) != 0 && Tests::Writer::firstBlock(fs, directory, 1) == 0,
+      "the directory has no block 0 or has a block 1");
+    must(read16(rootOf(directory), 2) == 1 && read16(rootOf(directory), 6) == 0, "the root of a new directory is not one extent");
+
+    must(Ext2::Writer::createFile(fs, directory, "seq" as *u8, 3, 0, &mut number as *mut u64) == Ext2::Writer::OK, "create seq failed");
+    Tests::Writer::openIn(fs, (*directory).number, "seq" as *u8, 3, first);
+    expectEmpty(first, "a new file on the extent image does not have an empty extent root");
+
+    let mut fileBlock: u64 = 0;
+
+    while (fileBlock < 200) {
+      let block: u64 = addBlock(fs, first, 0, fileBlock, NODE_ROOM);
+
+      writePattern(fs, block, frame, fileBlock, 0);
+      fileBlock += 1;
+
+      if (fileBlock % 50 == 0) {
+        verify(fs, first, 0, fileBlock);
+      }
+    }
+
+    must(ExtentWriterState::extents <= 4 && ExtentWriterState::treeBlocks == 0 && ExtentWriterState::depth == 0,
+      "200 blocks written in order are more than 4 extents");
+    (*first).size = 200 * BLOCK - 100;
+    must(Ext2::Writer::writeInode(fs, first as *Ext2::Inode, false) == Ext2::Writer::OK, "writeInode failed");
+
+    // Two files, alternately.
+    must(Ext2::Writer::createFile(fs, directory, "twoa" as *u8, 4, 0, &mut number as *mut u64) == Ext2::Writer::OK, "create twoa failed");
+    must(Ext2::Writer::createFile(fs, directory, "twob" as *u8, 4, 0, &mut number as *mut u64) == Ext2::Writer::OK, "create twob failed");
+    Tests::Writer::openIn(fs, (*directory).number, "twoa" as *u8, 4, first);
+    Tests::Writer::openIn(fs, (*directory).number, "twob" as *u8, 4, second);
+
+    let mut step: u64 = 0;
+
+    forgetModel(0);
+
+    while (step < 1000) {
+      let a: u64 = addBlock(fs, first, 0, step, NODE_ROOM);
+      let b: u64 = addBlock(fs, second, 1, step, NODE_ROOM);
+
+      writePattern(fs, a, frame, step, 0);
+      writePattern(fs, b, frame, step, 1);
+      step += 1;
+      checkTree(fs, first, 0);
+
+      let extents: u64 = ExtentWriterState::extents;
+
+      must(extents <= step && ExtentWriterState::treeBlocks == grownTree(extents) && ExtentWriterState::depth == grownDepth(extents),
+        "the shape of a tree grown at its end is not the one the splits give");
+
+      if (step % 20 == 0) {
+        verify(fs, first, 0, step);
+        verify(fs, second, 1, step);
+      }
+    }
+
+    verify(fs, first, 0, 1000);
+    must(ExtentWriterState::extents >= 851 && ExtentWriterState::depth == 2, "twoa did not reach a tree of depth 2");
+    verify(fs, second, 1, 1000);
+    must(ExtentWriterState::extents >= 851 && ExtentWriterState::depth == 2, "twob did not reach a tree of depth 2");
+    (*first).size = 1000 * BLOCK;
+    (*second).size = 1000 * BLOCK;
+    must(Ext2::Writer::writeInode(fs, first as *Ext2::Inode, false) == Ext2::Writer::OK
+      && Ext2::Writer::writeInode(fs, second as *Ext2::Inode, false) == Ext2::Writer::OK, "writeInode failed");
+    Tests::Writer::checkCounts(fs, true);
+    must(startFree > Tests::Writer::superblockField(fs, SB_FREE_BLOCKS), "the files took no block");
+  }
+
+  /// The image of `make mixedtest`: `/big` is indirect and stays so while it
+  /// grows (into the single and the double indirect range) and is cut back to
+  /// its size; a directory and a file made next to it have extents. Leaves
+  /// `/dir/mixed/new` (20 blocks less 7 bytes of the pattern of the extent
+  /// image) for the host gate.
+  function checkMixed(disk: u64): void {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+    let freeBefore: u64 = Mm::Pmm::freeFrameCount();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("extents writer self-test: no frame");
+    }
+
+    Dev::Blocks::forget(disk);
+
+    let fs: *mut Ext2::FileSystem = &mut ExtentWriterState::fs as *mut Ext2::FileSystem;
+
+    must(Ext2::Reader::mount(disk, fs) == Ext2::Reader::OK && !(*fs).readOnly && ((*fs).featureIncompat & 0x40) != 0,
+      "the mixed image did not mount read-write with the extent feature");
+
+    let view: *Ext2::FileSystem = fs as *Ext2::FileSystem;
+
+    must(Ext2::Writer::begin(view, 0) == Ext2::Writer::OK, "begin failed on the mixed image");
+
+    let big: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let directory: *mut Ext2::Inode = &mut ExtentWriterState::directory as *mut Ext2::Inode;
+    let parent: *mut Ext2::Inode = &mut ExtentWriterState::third as *mut Ext2::Inode;
+    let file: *mut Ext2::Inode = &mut ExtentWriterState::second as *mut Ext2::Inode;
+    let start: u64 = Tests::Writer::superblockField(view, SB_FREE_BLOCKS);
+    let mut block: u64 = 0;
+    let mut number: u64 = 0;
+
+    Tests::Writer::openIn(view, Ext2::Reader::ROOT_INODE, "big" as *u8, 3, big);
+
+    let indirect: u64 = (*big).blocks[12] as u64;
+
+    must((*big).flags == 0 && (*big).sectors == 128 && indirect != 0 && (*big).size == 61440,
+      "big on the mixed image is not an indirect file of 15 blocks and an indirect block");
+
+    // The next three blocks are in the single indirect range, then one in the
+    // double indirect range.
+    let mut fileBlock: u64 = 15;
+
+    while (fileBlock < 18) {
+      must(Ext2::Writer::mapBlock(view, big, fileBlock, &mut block as *mut u64) == Ext2::Writer::OK, "mapBlock of an indirect file failed");
+      fileBlock += 1;
+    }
+
+    must((*big).flags == 0 && (*big).blocks[12] as u64 == indirect && (*big).sectors == 152, "an indirect file on the mixed image did not keep its map");
+    expectUsed(view, start, 3);
+    must(Ext2::Writer::mapBlock(view, big, 2000, &mut block as *mut u64) == Ext2::Writer::OK && (*big).blocks[13] != 0
+      && (*big).flags == 0 && (*big).sectors == 152 + 24, "a block in the double indirect range of an indirect file was not mapped with indirect blocks");
+    (*big).size = 2001 * BLOCK;
+    must(Ext2::Writer::truncate(view, big, 61440) == Ext2::Writer::OK && (*big).sectors == 128 && (*big).blocks[12] as u64 == indirect
+      && (*big).blocks[13] == 0 && (*big).flags == 0 && (*big).size == 61440, "the cut of an indirect file on the mixed image failed");
+    expectUsed(view, start, 0);
+    Tests::Writer::checkCounts(view, true);
+
+    // Next to it: a directory and a file with extents.
+    Tests::Writer::openIn(view, Ext2::Reader::ROOT_INODE, "dir" as *u8, 3, parent);
+    must((*parent).flags == 0, "/dir of the mixed image has the extents flag");
+    must(Ext2::Writer::makeDirectory(view, parent, "mixed" as *u8, 5, 0, &mut number as *mut u64) == Ext2::Writer::OK, "mkdir failed on the mixed image");
+    Tests::Writer::openIn(view, (*parent).number, "mixed" as *u8, 5, directory);
+    must(((*directory).flags & FLAG) != 0 && (*directory).sectors == 8 && Tests::Writer::firstBlock(view, directory, 0) != 0,
+      "a directory made on the mixed image has no extents");
+    must(Ext2::Writer::createFile(view, directory, "new" as *u8, 3, 0, &mut number as *mut u64) == Ext2::Writer::OK, "create failed on the mixed image");
+    Tests::Writer::openIn(view, (*directory).number, "new" as *u8, 3, file);
+    expectEmpty(file, "a file made on the mixed image has no empty extent root");
+
+    fileBlock = 0;
+
+    while (fileBlock < 20) {
+      must(Ext2::Writer::mapBlock(view, file, fileBlock, &mut block as *mut u64) == Ext2::Writer::OK, "mapBlock of an extent file failed");
+      writePattern(view, block, frame, fileBlock, 0);
+      fileBlock += 1;
+    }
+
+    (*file).size = 20 * BLOCK - 7;
+    must(Ext2::Writer::writeInode(view, file as *Ext2::Inode, false) == Ext2::Writer::OK && (*file).sectors == 160, "the new file's inode did not write");
+    Tests::Writer::checkCounts(view, true);
+
+    must(Ext2::Writer::syncAndMarkValid(view, 0) == Ext2::Writer::OK, "the final sync failed");
+    must(Dev::Blocks::forget(disk) == 0, "the mixed checks left a block referenced");
+    Mm::Pmm::freeFrame(frame);
+    must(Mm::Pmm::freeFrameCount() == freeBefore + 1, "the mixed checks leaked frames");
+  }
+}

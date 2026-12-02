@@ -21,14 +21,13 @@
 //!   incompat: FILETYPE (0x2) and EXTENTS (0x40); anything else refuses (named reason)
 //!   ro_compat: any bit but SPARSE_SUPER (0x1) leaves the mount read-only
 //!   compat: HAS_JOURNAL (0x4) leaves it read-only; other bits are ignored
-//!   EXTENTS leaves it read-only too: the kernel reads extent trees
-//!     (`Ext2::Extents`) and does not write them
+//!   EXTENTS does not: the kernel reads and writes extent trees (`Ext2::Extents`)
 //! ```
 //!
 //! `readOnlyReason` says what keeps the mount read-only (`REASON_NONE` when
 //! nothing does), and `readOnly` is true exactly then: `Ext2::Writer` writes
-//! only a mount that left it false. A journal is named before extents, and
-//! extents before another read-only compatible feature. Reasons are
+//! only a mount that left it false. A journal is named before another
+//! read-only compatible feature. Reasons are
 //! `REASON_*` codes; `describe` gives their text.
 //!
 //! ## Inodes
@@ -103,7 +102,7 @@ namespace Ext2 {
     public readOnly: boolean;
 
     /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL`,
-    /// `REASON_EXTENTS_READ_ONLY`, `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
+    /// `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
     public readOnlyReason: u64;
 
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
@@ -201,7 +200,6 @@ namespace Ext2::Reader {
   const REASON_READ_FAILED: u64 = 19;
   const REASON_JOURNAL: u64 = 20;
   const REASON_RO_COMPAT_OTHER: u64 = 21;
-  const REASON_EXTENTS_READ_ONLY: u64 = 22;
 
   /// The only accepted values.
   const MAGIC: u64 = 0xEF53;
@@ -395,9 +393,6 @@ namespace Ext2::Reader {
     if ((compat & COMPAT_HAS_JOURNAL) != 0) {
       (*fs).readOnlyReason = REASON_JOURNAL;
       (*fs).readOnly = true;
-    } else if ((incompat & INCOMPAT_EXTENTS) != 0) {
-      (*fs).readOnlyReason = REASON_EXTENTS_READ_ONLY;
-      (*fs).readOnly = true;
     } else if ((readOnlyCompat & ~RO_COMPAT_SPARSE_SUPER) != 0) {
       (*fs).readOnlyReason = REASON_RO_COMPAT_OTHER;
       (*fs).readOnly = true;
@@ -490,10 +485,6 @@ namespace Ext2::Reader {
 
     if (reason == REASON_RO_COMPAT_OTHER) {
       return "has a read-only-compatible feature other than SPARSE_SUPER";
-    }
-
-    if (reason == REASON_EXTENTS_READ_ONLY) {
-      return "has extents, which the kernel reads and does not write (incompat EXTENTS)";
     }
 
     return "unknown reason";

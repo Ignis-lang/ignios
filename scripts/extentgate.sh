@@ -3,6 +3,8 @@
 #
 # Usage: extentgate.sh build IMAGE UUID HASH-SEED DISKROOT
 #        extentgate.sh check IMAGE ELF-DIR
+#        extentgate.sh mixed-build IMAGE UUID HASH-SEED DISKROOT
+#        extentgate.sh mixed-check IMAGE ELF-DIR
 #
 # `build` makes IMAGE (64 MiB, 4 KiB blocks, 128-byte inodes, `mke2fs -t ext2
 # -O none,filetype,sparse_super,extent`, the UUID UUID) from DISKROOT, the
@@ -11,9 +13,6 @@
 # `vast`, `empty`, `hello`, `fstest`) with their blocks in extents, and then
 # adds with `debugfs -w`, after `mke2fs` so that no seeded inode number moves:
 #
-#     /dir/read-only        "read-only\n": the mark `disktest` takes as the
-#                           read-only suite (the kernel mounts the image
-#                           read-only until it writes extents)
 #     /dir/extents/frag     47 blocks less 100 bytes with 12 islands of data,
 #                           island i of 1 + i % 3 blocks from file block 4 * i:
 #                           more than 4 extents, so the root points at a leaf
@@ -46,12 +45,23 @@
 # `debugfs ex` sees it (depth, extent counts, unwritten extents), the blocks
 # `debugfs stat` counts (`Blockcount`, the numbers `disktest` expects as
 # `st_blocks`), and every file byte for byte (`debugfs cat`). The caller runs
-# `diskgate.sh check IMAGE SUMFILE` for `e2fsck -fn` and the unchanged sha256.
+# `DISK_FORMAT=extent diskgate.sh check IMAGE` for `e2fsck -fn` and the files
+# the self-tests and `disktest` left.
+
+# `mixed-build` makes the image of `make mixedtest` (D2, D9): the seeded tree
+# on an image made without the `extent` feature, then converted with `tune2fs
+# -O extent`, so every file it holds is indirect and the feature is on. The
+# kernel (`Tests::ExtentWriter::checkMixed`) grows and cuts the indirect
+# `/big`, and makes `/dir/mixed` and `/dir/mixed/new`, which must have extents.
+# `mixed-check` runs after the boot: `e2fsck -fn` returns 0, the flags
+# `debugfs stat` shows are 0 for every file that was there (`/big`, `/hello.txt`,
+# `/huge`, `/dir`) and 0x80000 for the two the kernel made, `big` is as it was
+# (128 sectors, its bytes) and `new` is one extent with the pattern.
 
 set -uo pipefail
 
 usage() {
-  echo "usage: extentgate.sh build IMAGE UUID HASH-SEED DISKROOT | check IMAGE ELF-DIR" >&2
+  echo "usage: extentgate.sh build IMAGE UUID HASH-SEED DISKROOT | check IMAGE ELF-DIR | mixed-build IMAGE UUID HASH-SEED DISKROOT | mixed-check IMAGE ELF-DIR" >&2
   exit 2
 }
 
@@ -60,7 +70,7 @@ usage() {
 action=$1
 image=$2
 
-# Writes the files of /dir/extents and /dir/read-only for the host into $1.
+# Writes the files of /dir/extents for the host into $1.
 make_files() {
   python3 -I - "$1" <<'EOF'
 import os
@@ -88,8 +98,6 @@ frag = [4 * i + j for i in range(12) for j in range(1 + i % 3)]
 make(os.path.join(root, "frag.host"), frag, 47 * BLOCK - 100)
 make(os.path.join(root, "deep.host"), range(0, 3999, 2), 3999 * BLOCK)
 make(os.path.join(root, "unwritten.host"), [2, 3, 4, 5, 10], 18 * BLOCK)
-with open(os.path.join(root, "read-only.host"), "wb") as handle:
-    handle.write(b"read-only\n")
 EOF
 }
 
@@ -119,6 +127,23 @@ for block in data:
     chunk = tagged(block)[: max(0, min(BLOCK, size - start))]
     out[start:start + len(chunk)] = chunk
 sys.stdout.buffer.write(bytes(out))
+EOF
+}
+
+# Prints the bytes of /dir/ext/$1 that `Tests::ExtentWriter` wrote: file
+# blocks `(block * 131 + i * 7 + 3 + $2) & 255` at byte i, 819100 bytes for
+# seq and 1000 blocks for twoa and twob.
+expected_ext() {
+  python3 -I - "$1" "$2" <<'EOF'
+import sys
+
+BLOCK = 4096
+name, salt = sys.argv[1], int(sys.argv[2])
+blocks, size = (200, 200 * BLOCK - 100) if name == "seq" else (1000, 1000 * BLOCK)
+data = bytearray()
+for block in range(blocks):
+    data.extend(bytes((block * 131 + i * 7 + 3 + salt) & 255 for i in range(BLOCK)))
+sys.stdout.buffer.write(bytes(data[:size]))
 EOF
 }
 
@@ -154,7 +179,6 @@ build)
   # `debugfs -f` takes the host files by path, so run it from $work.
   cat > "$work/debugfs.cmd" <<EOF
 cd /dir
-write $work/read-only.host read-only
 mkdir extents
 cd /dir/extents
 write $work/frag.host frag
@@ -245,8 +269,6 @@ check)
     cmp -s "$work/$name" "$work/$name.wanted" || fail "/dir/extents/$name differs from the layout it was built with"
   done
 
-  debugfs -R "cat /dir/read-only" "$image" 2> /dev/null | cmp -s - <(printf 'read-only\n') || fail "/dir/read-only changed"
-
   debugfs -R "cat /hello.txt" "$image" 2> /dev/null | cmp -s - <(printf 'Hello from the disk.\n') || fail "/hello.txt changed"
   debugfs -R "cat /dir/sub/note.txt" "$image" 2> /dev/null | cmp -s - <(printf 'A note two directories down.\n') || fail "/dir/sub/note.txt changed"
 
@@ -283,7 +305,104 @@ sys.exit(0 if position == size else 1)'; then
     fail "/vast changed"
   fi
 
+  # What the kernel wrote: every inode it made has the extents flag, and the
+  # extents the host sees for the files the tests grew are the ones the
+  # writer promises: files written in order are one long extent in the root,
+  # `Tests::ExtentWriter`'s `twoa` and `twob` (an extent a block) a tree of
+  # depth 2 with 851 extents or more, whose bytes are the pattern of their
+  # file block (`twob`'s shifted by one).
+  for path in /dir/ext /dir/ext/seq /dir/ext/twoa /dir/ext/twob /dir/left /dir/left/blocks /dir/left/sparse \
+    /dir/left/small /dir/kept /dir/kept/blocks /dir/mapped /dir/mapped/ssync; do
+    flags=$(debugfs -R "stat $path" "$image" 2> /dev/null | sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p' | head -1)
+    [ "$flags" = 0x80000 ] || fail "$path has flags '$flags', not the extents flag alone"
+  done
+
+  written() {
+    lines=$(extent_lines "$1")
+    depth=$(printf '%s\n' "$lines" | awk '{ level = $1; sub("/", "", level); if (level + 0 > max) max = level + 0 } END { print max + 0 }')
+    leaves=$(printf '%s\n' "$lines" | awk '{ level = $1; sub("/", "", level); if (level + 0 == $2 + 0) count++ } END { print count + 0 }')
+    echo "extent gate: $1: depth $depth, $leaves extents"
+  }
+
+  for path in /dir/ext/seq /dir/left/blocks /dir/kept/blocks; do
+    written "$path"
+    [ "$depth" = 0 ] && [ "$leaves" -le 4 ] || fail "$path, written in order, is not at most 4 extents in the root"
+  done
+  written /dir/kept/blocks
+  [ "$leaves" = 1 ] || fail "/dir/kept/blocks (14 blocks written in order) is not one extent"
+  written /dir/left/blocks
+  [ "$leaves" = 1 ] || fail "/dir/left/blocks (1101 blocks written in order) is not one extent"
+
+  for path in /dir/ext/twoa /dir/ext/twob; do
+    written "$path"
+    [ "$depth" = 2 ] && [ "$leaves" -ge 851 ] || fail "$path is not a tree of depth 2 with 851 extents or more"
+    blocks=$(sectors "$path")
+    # 1000 data blocks, an index node and the leaves of at most 340 extents.
+    [ "$blocks" -gt 8008 ] && [ "$blocks" -le 8128 ] || fail "the Blockcount of $path is $blocks"
+  done
+  expected_ext twoa 0 > "$work/twoa.wanted"
+  expected_ext twob 1 > "$work/twob.wanted"
+  expected_ext seq 0 > "$work/seq.wanted"
+  for name in seq twoa twob; do
+    debugfs -R "cat /dir/ext/$name" "$image" > "$work/ext.$name" 2> /dev/null
+    cmp -s "$work/ext.$name" "$work/$name.wanted" || fail "/dir/ext/$name differs from the pattern the kernel wrote"
+  done
+  [ "$(sectors /dir/ext/seq)" = 1600 ] || fail "the Blockcount of /dir/ext/seq is not 1600"
+
   echo "extent gate: $image holds the tree it was built with"
+  ;;
+mixed-build)
+  [ $# -eq 5 ] || usage
+  rm -f "$image"
+  E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,filetype,sparse_super -U "$3" \
+    -E root_owner=0:0,hash_seed="$4" -d "$5" -F "$image" 64M || exit 1
+  E2FSPROGS_FAKE_TIME=0 tune2fs -O extent "$image" > /dev/null || exit 1
+  features=$(dumpe2fs -h "$image" 2> /dev/null | sed -n 's/^Filesystem features: *//p')
+  [ "$features" = "filetype extent sparse_super" ] || fail "the features of $image are '$features'"
+  e2fsck -fn "$image" > /dev/null 2>&1 || fail "e2fsck -fn $image failed after the conversion"
+  for path in /big /hello.txt /huge /dir /dir/sub/note.txt; do
+    flags=$(debugfs -R "stat $path" "$image" 2> /dev/null | sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p' | head -1)
+    [ "$flags" = 0x0 ] || fail "$path has flags '$flags' after the conversion, it must stay indirect"
+  done
+  echo "extent gate: built $image, indirect files with the extent feature"
+  ;;
+mixed-check)
+  [ $# -eq 3 ] || usage
+  elfs=$3
+  work=$(mktemp -d) || exit 1
+  trap 'rm -rf "$work"' EXIT
+
+  e2fsck -fn "$image" > /dev/null 2>&1 || { e2fsck -fn "$image" >&2; fail "e2fsck -fn $image failed"; }
+  echo "extent gate: e2fsck -fn returns 0"
+  for path in /big /hello.txt /huge /vast /dir /dir/sub/note.txt; do
+    flags=$(debugfs -R "stat $path" "$image" 2> /dev/null | sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p' | head -1)
+    echo "extent gate: flags of $path: $flags"
+    [ "$flags" = 0x0 ] || fail "$path was indirect and has flags '$flags'"
+  done
+  for path in /dir/mixed /dir/mixed/new; do
+    flags=$(debugfs -R "stat $path" "$image" 2> /dev/null | sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p' | head -1)
+    echo "extent gate: flags of $path: $flags"
+    [ "$flags" = 0x80000 ] || fail "$path was made by the kernel and has flags '$flags', not the extents flag"
+  done
+
+  [ "$(sectors /big)" = 128 ] || fail "the Blockcount of /big is not 128 after the kernel grew and cut it"
+  [ "$(sectors /huge)" = 10264 ] || fail "the Blockcount of /huge changed"
+  for file in big:61440 huge:5242880; do
+    name=${file%%:*}
+    size=${file##*:}
+    python3 -I -c "import sys; p = bytes(((i * 7 + 3) & 255) for i in range(256)); sys.stdout.buffer.write((p * ($size // 256 + 1))[:$size])" \
+      > "$work/$name.wanted"
+    debugfs -R "cat /$name" "$image" 2> /dev/null | cmp -s - "$work/$name.wanted" || fail "/$name changed"
+  done
+  debugfs -R "cat /hello.txt" "$image" 2> /dev/null | cmp -s - <(printf 'Hello from the disk.\n') || fail "/hello.txt changed"
+
+  lines=$(extent_lines /dir/mixed/new)
+  [ "$(printf '%s\n' "$lines" | wc -l)" = 1 ] && [ "$(printf '%s\n' "$lines" | grep -c '^ *0/ 0 ')" = 1 ] || fail "/dir/mixed/new is not one extent in the root"
+  [ "$(sectors /dir/mixed/new)" = 160 ] || fail "the Blockcount of /dir/mixed/new is not 160"
+  expected_ext seq 0 > "$work/seq.wanted"
+  head -c $((20 * 4096 - 7)) "$work/seq.wanted" > "$work/new.wanted"
+  debugfs -R "cat /dir/mixed/new" "$image" 2> /dev/null | cmp -s - "$work/new.wanted" || fail "/dir/mixed/new differs from the pattern"
+  echo "extent gate: $image holds indirect files and extent files side by side"
   ;;
 *)
   usage

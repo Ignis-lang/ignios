@@ -19,7 +19,7 @@
 //! ## Read-Write Mount
 //!
 //! `Ext2::Reader::mount` leaves `readOnly` false when `readOnlyReason` is
-//! `REASON_NONE`; `has_journal`, `extent` or an unknown read-only-compatible
+//! `REASON_NONE`; `has_journal` or an unknown read-only-compatible
 //! feature keeps the mount read-only. Every function here that changes the disk but
 //! `begin`'s checks trusts the caller to have mounted read-write; `begin`
 //! refuses a read-only mount with `READ_ONLY`.
@@ -47,6 +47,7 @@
 //! ```text
 //!   allocateBlock(fs, goal, &block)   first clear bit of the goal's group, then the
 //!                                     next groups (wrapping); NO_SPACE when none
+//!   allocateNear(fs, goal, &block)    block `goal` itself when it is free, else as allocateBlock
 //!   freeBlock(fs, block)              clears the bit, drops the block from the cache
 //!   allocateInode(fs, near, directory, &number)
 //!                                     first clear bit from `s_first_ino`, starting at
@@ -72,7 +73,10 @@
 //! generation, ACL fields). With `fresh` it zeroes the slot first: a new
 //! inode has no stale owner or blocks. `newInode` fills a record for a new
 //! inode (mode, one link, size 0, no blocks, times `now`, uid and gid 0 on
-//! disk). `destroyInode` truncates to 0, sets the link count to 0 and
+//! disk); on a file system with the `extent` feature the inode has the extents
+//! flag and an empty extent root (`Ext2::Extents::start`), on one without it a
+//! clear `i_block`. `startBlock` makes a block the first block of a new inode
+//! (the first direct block, or the one extent of an extent inode). `destroyInode` truncates to 0, sets the link count to 0 and
 //! `i_dtime` (`now`, but never below `s_inodes_count`: a smaller value reads as
 //! an orphan list link to e2fsck, so a kernel with no clock gets the count),
 //! releases the extended attribute block and frees the bit.
@@ -113,9 +117,19 @@
 //! `i_blocks` counts 512-byte sectors of data and indirect blocks: 8 per
 //! 4 KiB block.
 //!
-//! Both functions work on the indirect map only. An inode with the extents
-//! flag (`Ext2::Extents::usesExtents`) is refused with `READ_ONLY` before
-//! anything changes: its `i_block` is not an array of block numbers.
+//! The block map is the indirect scheme above for an inode without the extents
+//! flag, and an extent tree for one with it (`Ext2::Extents::usesExtents`): the
+//! inode, not the mount, chooses, so an image that has the `extent` feature can
+//! hold both kinds, and an indirect inode on it keeps its map and stays
+//! writable. For an extent inode `mapBlock` is `Ext2::Extents::mapNew` (the
+//! block is allocated next to its neighbours in the file, joins the extent
+//! before or after it when it can, else is a new extent, splitting leaves and
+//! index nodes and growing the tree as `Ext2::Extents` says; a write into an
+//! unwritten extent is `IO` and changes nothing) and `truncate` is
+//! `Ext2::Extents::freeFrom` (data blocks and tree blocks, a tree shrunk back
+//! to its root). The tree blocks count 8 sectors in `i_blocks` like any other;
+//! the root in the inode counts none. A tree the walk finds corrupt is
+//! `CORRUPT` and nothing changes.
 //!
 //! ## Order
 //!
@@ -142,7 +156,7 @@
 //!
 //! `OK`, `IO`, `CORRUPT`, `BAD_INODE` and `TOO_LARGE` are the
 //! `Ext2::Reader` codes with their values; the writer adds `NO_SPACE` (no
-//! free block or inode), `READ_ONLY` and `NO_MEMORY` (no frame for the
+//! free block or inode), `READ_ONLY` (`begin` of a read-only mount) and `NO_MEMORY` (no frame for the
 //! tail of a truncated block).
 
 import Boot from "@boot";
@@ -172,8 +186,7 @@ namespace Ext2::Writer {
   /// No free block or inode.
   const NO_SPACE: u64 = 10;
 
-  /// `begin` of a mount that must not be written, and `mapBlock` or
-  /// `truncate` of an inode with the extents flag.
+  /// `begin` of a mount that must not be written.
   const READ_ONLY: u64 = 11;
 
   /// No frame for the tail of a truncated block.
@@ -344,6 +357,27 @@ namespace Ext2::Writer {
     return NO_SPACE;
   }
 
+  /// Puts in `*block` the block `goal` when it is free (marked used and
+  /// counted), else a block as `allocateBlock` does. A goal that is the
+  /// superblock, the group descriptor table or past the file system is just
+  /// a group to search. `NO_SPACE` when none is free.
+  function allocateNear(fs: *Ext2::FileSystem, goal: u64, block: *mut u64): u64 {
+    if (goal > (*fs).groupTableBlock && goal < (*fs).blocksCount) {
+      let taken: u64 = allocateExact(fs, goal);
+
+      if (taken == OK) {
+        *block = goal;
+        return OK;
+      }
+
+      if (taken != NO_SPACE) {
+        return taken;
+      }
+    }
+
+    return allocateBlock(fs, goal, block);
+  }
+
   /// Frees `block`: clears its bit, counts it and drops it from the cache.
   /// `CORRUPT` for a block that is out of range, is the superblock or the
   /// group descriptor table, or is already free.
@@ -471,8 +505,11 @@ namespace Ext2::Writer {
   }
 
   /// Fills `*inode` for a new inode `number` of type and permissions `mode`:
-  /// one link, size 0, no blocks, all three times `now`.
-  function newInode(inode: *mut Ext2::Inode, number: u64, mode: u64, now: u64): void {
+  /// one link, size 0, no blocks, all three times `now`. On a file system
+  /// with the `extent` feature the inode has the extents flag and an empty
+  /// extent root (`Ext2::Extents::start`); without it, a clear `i_block` and
+  /// no flag.
+  function newInode(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, number: u64, mode: u64, now: u64): void {
     (*inode).number = number;
     (*inode).mode = mode;
     (*inode).size = 0;
@@ -490,6 +527,21 @@ namespace Ext2::Writer {
     while (slot < 15) {
       (*inode).blocks[slot] = 0;
       slot += 1;
+    }
+
+    if (((*fs).featureIncompat & Ext2::Extents::INCOMPAT_EXTENTS) != 0) {
+      Ext2::Extents::start(inode);
+    }
+  }
+
+  /// Makes `block` the first block of the new, empty inode `*inode` (file
+  /// block 0): `i_block[0]` of an indirect inode, the one extent of an
+  /// extent inode. The caller sets `i_blocks`.
+  function startBlock(inode: *mut Ext2::Inode, block: u64): void {
+    if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
+      Ext2::Extents::startAt(inode, block);
+    } else {
+      (*inode).blocks[0] = block as u32;
     }
   }
 
@@ -683,11 +735,13 @@ namespace Ext2::Writer {
   /// allocating it (and the indirect blocks it needs) when it is a hole.
   /// Changes `*inode` and writes it when it allocated anything; on failure
   /// nothing stays allocated. `TOO_LARGE` past the double indirect range,
-  /// `NO_SPACE`, `CORRUPT`, `IO`; `READ_ONLY` for an inode with the extents
-  /// flag, which changes nothing.
+  /// `NO_SPACE`, `CORRUPT`, `IO`. An inode with the extents flag is mapped by
+  /// `Ext2::Extents::mapNew`: its limits are its own (`TOO_LARGE` at
+  /// `Ext2::Reader::FILE_BLOCK_LIMIT`), and a write into an unwritten extent
+  /// is `IO`.
   function mapBlock(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64, block: *mut u64): u64 {
     if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
-      return READ_ONLY;
+      return Ext2::Extents::mapNew(fs, inode, fileBlock, Ext2::Extents::BLOCK_ENTRIES, block);
     }
 
     if (fileBlock >= Ext2::Reader::TRIPLE_START) {
@@ -742,22 +796,25 @@ namespace Ext2::Writer {
   /// a size of 0 meets a block map left over) and the indirect blocks that
   /// become empty, and when it lowers the size zeroes the bytes of the new
   /// last block past `size` on the disk. Raising it adds holes. `TOO_LARGE`
-  /// past the block map; `READ_ONLY` for an inode with the extents flag,
-  /// which changes nothing.
+  /// past the block map. An inode with the extents flag is cut by
+  /// `Ext2::Extents::freeFrom` (the extent tree, its nodes included).
   /// The inode is written also after a failure, with the blocks freed so
   /// far.
   function truncate(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): u64 {
-    if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
-      return READ_ONLY;
-    }
-
     if (size > Ext2::Reader::MAX_FILE_SIZE) {
       return TOO_LARGE;
     }
 
     let keep: u64 = (size + Ext2::Reader::BLOCK_SIZE - 1) / Ext2::Reader::BLOCK_SIZE;
     let mut freed: u64 = 0;
-    let mut result: u64 = freeFrom(fs, inode, keep, &mut freed as *mut u64);
+    let mut result: u64 = OK;
+
+    if (Ext2::Extents::usesExtents(inode as *Ext2::Inode)) {
+      result = Ext2::Extents::freeFrom(fs, inode, keep, &mut freed as *mut u64);
+    } else {
+      result = freeFrom(fs, inode, keep, &mut freed as *mut u64);
+    }
+
     let released: u64 = freed * SECTORS_PER_BLOCK;
 
     (*inode).sectors = (*inode).sectors > released ? (*inode).sectors - released : 0;
@@ -1162,6 +1219,42 @@ namespace Ext2::Writer {
         setBit(bytes, bit);
         Dev::Blocks::markDirty(entry);
         *block = group * (*fs).blocksPerGroup + bit;
+      }
+    }
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Allocates block `goal`, which is inside the file system, when its bit
+  /// is clear; `NO_SPACE` when it is set (nothing changes).
+  function allocateExact(fs: *Ext2::FileSystem, goal: u64): u64 {
+    let group: u64 = goal / (*fs).blocksPerGroup;
+    let bit: u64 = goal % (*fs).blocksPerGroup;
+    let mut bitmapBlock: u64 = 0;
+    let found: u64 = bitmapOf(fs, group, GD_BLOCK_BITMAP, &mut bitmapBlock as *mut u64);
+
+    if (found != OK) {
+      return found;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = load(fs, bitmapBlock, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    let bytes: *mut u8 = Dev::Blocks::data(entry);
+    let mut result: u64 = NO_SPACE;
+
+    if (!bitIsSet(bytes as *u8, bit)) {
+      result = adjust(fs, group, GD_FREE_BLOCKS, SB_FREE_BLOCKS, 1, false);
+
+      if (result == OK) {
+        setBit(bytes, bit);
+        Dev::Blocks::markDirty(entry);
       }
     }
 

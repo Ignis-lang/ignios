@@ -15,10 +15,10 @@
 //! A file system the reader accepts without reservation is mounted
 //! read-write: `Ext2::Writer::begin` marks it in use on the disk before
 //! anything else changes, and the VFS then creates, writes, truncates and
-//! removes under `/disk` (see `Fs::Vfs`). One that has a journal, extents (the
-//! kernel reads extent trees and does not write them) or an unknown
-//! read-only compatible feature is mounted read-only, and every change under it is
-//! `READ_ONLY`.
+//! removes under `/disk` (see `Fs::Vfs`); one with the `extent` feature is
+//! mounted so and its files and directories are written through their
+//! extent trees. One that has a journal or an unknown read-only compatible
+//! feature is mounted read-only, and every change under it is `READ_ONLY`.
 //!
 //! ```text
 //!   vfs: mounted ext2 at /disk, N blocks, read-write
@@ -29,7 +29,7 @@
 //! ```
 //!
 //! `REASON` is `Ext2::Reader::describe` of the refusal, or of what keeps a mount
-//! read-only (a journal, extents, an unknown read-only compatible feature), or why `/disk`
+//! read-only (a journal, an unknown read-only compatible feature), or why `/disk`
 //! could not be used (`input/output error` when the disk could not be marked
 //! in use). Without a mount, `/disk` does not exist unless the initramfs has
 //! it. The mount point cannot be removed (`BUSY`). The disk is marked clean

@@ -107,6 +107,12 @@
 //! `bg_used_dirs_count`, and an inode written and read back in the last
 //! group.
 //!
+//! On the image of `make extenttest` (extents) the parts that look at the
+//! indirect layout (the file through the double indirect range, the freed
+//! indirect block, the full disk) are left out, and the inode, attribute and
+//! directory parts run on extent inodes; `Tests::ExtentWriter` has the
+//! counterparts of the block map parts.
+//!
 //! It panics on the first violation. Without a data disk (`make DISK=0`) or
 //! with one that is not the seeded image (`Tests::Seeded`, decision D10) it
 //! says so and passes.
@@ -116,6 +122,7 @@
 //!   writer: self-test skipped, no data disk
 //!   writer: self-test skipped, the data disk is not the seeded image
 //!   writer: self-test skipped, the data disk mounts read-only
+//!   writer: self-test ok, allocators, directory records, create, mkdir, unlink, rmdir on extent inodes, /dir/kept left
 //! ```
 
 import Arch from "@arch";
@@ -260,7 +267,11 @@ namespace Tests::Writer {
 
     Arch::Cpu::disableInterrupts();
 
-    Drivers::Console::writeLine("writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left");
+    if (Tests::Seeded::isExtent(disk)) {
+      Drivers::Console::writeLine("writer: self-test ok, allocators, directory records, create, mkdir, unlink, rmdir on extent inodes, /dir/kept left");
+    } else {
+      Drivers::Console::writeLine("writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left");
+    }
   }
 
   /// The checks on the seeded data disk.
@@ -308,14 +319,23 @@ namespace Tests::Writer {
     checkAllocators(view);
     checkCounts(view, true);
     checkInodeFields(view);
-    checkFile(view, frame);
-    checkCounts(view, true);
-    checkReuse(view, frame);
-    checkCounts(view, true);
+
+    // The block map checks are those of the indirect layout; on the extent
+    // image `Tests::ExtentWriter` has the counterparts.
+    if (!Tests::Seeded::isExtent(disk)) {
+      checkFile(view, frame);
+      checkCounts(view, true);
+      checkReuse(view, frame);
+      checkCounts(view, true);
+    }
+
     checkAttributes(view);
     checkCounts(view, true);
-    checkNoSpace(view);
-    checkCounts(view, true);
+
+    if (!Tests::Seeded::isExtent(disk)) {
+      checkNoSpace(view);
+      checkCounts(view, true);
+    }
 
     if (superblockField(view, SB_FREE_BLOCKS) != startBlocks || superblockField(view, SB_FREE_INODES) != startInodes) {
       @panic("writer self-test: the free counts did not come back to their start");
@@ -469,7 +489,7 @@ namespace Tests::Writer {
       @panic("writer self-test: allocateInode failed");
     }
 
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
 
     pokeSlot16(fs, number, 2, 0x1234);
     pokeSlot16(fs, number, 24, 0x5678);
@@ -541,7 +561,7 @@ namespace Tests::Writer {
     }
 
     // The slot goes back to zeros, then the inode is destroyed.
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
 
     if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK
       || Ext2::Writer::destroyInode(fs, inode, false, 0) != Ext2::Writer::OK) {
@@ -561,7 +581,7 @@ namespace Tests::Writer {
       @panic("writer self-test: allocateInode failed");
     }
 
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
 
     if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
       @panic("writer self-test: writeInode failed");
@@ -721,7 +741,7 @@ namespace Tests::Writer {
       @panic("writer self-test: allocateInode failed");
     }
 
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
 
     if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
       @panic("writer self-test: writeInode failed");
@@ -842,6 +862,23 @@ namespace Tests::Writer {
     checkData(fs, inode, frame, fileBlock, 0);
   }
 
+  /// The disk block of file block `fileBlock` of `*inode` through the reader,
+  /// 0 for a hole (the block map is not `i_block[]` on an extent image).
+  function firstBlock(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64): u64 {
+    let mut block: u64 = 0;
+
+    if (Ext2::Reader::blockOf(fs, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) != Ext2::Reader::OK) {
+      @panic("writer self-test: blockOf failed");
+    }
+
+    return block;
+  }
+
+  /// Indirect blocks a file of 14 blocks has: 1, and none with extents.
+  function indirectBlocks(fs: *Ext2::FileSystem): u64 {
+    return ((*fs).featureIncompat & Ext2::Extents::INCOMPAT_EXTENTS) != 0 ? 0 : 1;
+  }
+
   /// The reader maps `fileBlock` to block 0.
   function expectHole(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, fileBlock: u64): void {
     let mut block: u64 = 1;
@@ -912,7 +949,7 @@ namespace Tests::Writer {
       @panic("writer self-test: allocateInode failed");
     }
 
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
 
     if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
       @panic("writer self-test: writeInode failed");
@@ -1184,7 +1221,7 @@ namespace Tests::Writer {
     let inode: *mut Ext2::Inode = &mut WriterTestState::inode as *mut Ext2::Inode;
     let readBack: *mut Ext2::Inode = &mut WriterTestState::readBack as *mut Ext2::Inode;
 
-    Ext2::Writer::newInode(inode, 100, FILE_MODE, 7);
+    Ext2::Writer::newInode(view, inode, 100, FILE_MODE, 7);
 
     if (Ext2::Writer::writeInode(view, inode as *Ext2::Inode, true) != Ext2::Writer::OK
       || Ext2::Reader::readInode(view, 100, readBack) != Ext2::Reader::OK || (*readBack).mode != FILE_MODE
@@ -1593,7 +1630,7 @@ namespace Tests::Writer {
     openIn(fs, (*dir).number, "kept" as *u8, 4, kept);
 
     if (number != (*kept).number || (*kept).mode != DIRECTORY_MODE || (*kept).linksCount != 2 || (*kept).size != 4096
-      || (*kept).sectors != 8 || (*kept).blocks[0] == 0 || (*kept).blocks[1] != 0 || (*kept).deleteTime != 0) {
+      || (*kept).sectors != 8 || firstBlock(fs, kept, 0) == 0 || firstBlock(fs, kept, 1) != 0 || (*kept).deleteTime != 0) {
       @panic("writer self-test: mkdir made an inode that is not an empty directory of one block, 2 links");
     }
 
@@ -1605,7 +1642,7 @@ namespace Tests::Writer {
     if (entryCount(fs, kept) != 2 || (*dir).linksCount != startLinks + 1 || diskLinks(fs, (*dir).number) != startLinks + 1
       || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories + 1
       || superblockField(fs, SB_FREE_BLOCKS) != startBlocks - 1 || superblockField(fs, SB_FREE_INODES) != startInodes - 1
-      || !isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, (*kept).blocks[0] as u64)) {
+      || !isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, firstBlock(fs, kept, 0))) {
       @panic("writer self-test: mkdir did not count the directory, its block, the parent link or its records");
     }
 
@@ -1623,7 +1660,7 @@ namespace Tests::Writer {
     openIn(fs, (*kept).number, "hello.txt" as *u8, 9, child);
 
     if (number != (*child).number || (*child).mode != FILE_MODE || (*child).linksCount != 1 || (*child).size != 0
-      || (*child).sectors != 0 || (*child).blocks[0] != 0 || !isUsed(fs, GD_INODE_BITMAP, number - 1)
+      || (*child).sectors != 0 || firstBlock(fs, child, 0) != 0 || !isUsed(fs, GD_INODE_BITMAP, number - 1)
       || superblockField(fs, SB_FREE_BLOCKS) != used || superblockField(fs, SB_FREE_INODES) != startInodes - 2
       || descriptor16(fs, 0, GD_USED_DIRECTORIES) != startDirectories + 1) {
       @panic("writer self-test: create did not make an empty regular file of one link");
@@ -1735,7 +1772,7 @@ namespace Tests::Writer {
     (*child).size = 5000;
     expectStatus(Ext2::Writer::writeInode(fs, child as *Ext2::Inode, false), Ext2::Writer::OK);
 
-    let block: u64 = (*child).blocks[0] as u64;
+    let block: u64 = firstBlock(fs, child, 0);
 
     if (!isUsed(fs, GD_BLOCK_BITMAP, block) || (*child).sectors != 16) {
       @panic("writer self-test: the file under unlink has no data blocks");
@@ -1768,7 +1805,7 @@ namespace Tests::Writer {
     expectRecord(fs, kept, "twin" as *u8, 4, (*child).number, Ext2::Reader::FILE_TYPE_FILE);
 
     if (Ext2::Reader::readInode(fs, (*child).number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 1
-      || (*readBack).deleteTime != 0 || (*readBack).size != 5000 || (*readBack).blocks[0] as u64 != block
+      || (*readBack).deleteTime != 0 || (*readBack).size != 5000 || firstBlock(fs, readBack, 0) != block
       || !isUsed(fs, GD_INODE_BITMAP, (*child).number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)) {
       @panic("writer self-test: unlink of one of two names freed the inode or its blocks");
     }
@@ -1779,7 +1816,7 @@ namespace Tests::Writer {
 
     if (Ext2::Reader::readInode(fs, (*child).number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 0
       || (*readBack).deleteTime < (*fs).inodesCount || (*readBack).size != 0 || (*readBack).sectors != 0
-      || (*readBack).blocks[0] != 0 || (*readBack).blocks[1] != 0
+      || firstBlock(fs, readBack, 0) != 0 || firstBlock(fs, readBack, 1) != 0
       || isUsed(fs, GD_INODE_BITMAP, (*child).number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block)) {
       @panic("writer self-test: unlink of the last name did not free the blocks and the inode");
     }
@@ -1812,7 +1849,7 @@ namespace Tests::Writer {
     expectStatus(Ext2::Writer::createFile(fs, work, "f" as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::OK);
     expectStatus(Ext2::Writer::makeDirectory(fs, work, "g" as *u8, 1, 0, &mut file as *mut u64), Ext2::Writer::OK);
 
-    let block: u64 = (*work).blocks[0] as u64;
+    let block: u64 = firstBlock(fs, work, 0);
 
     snapshot(fs, kept);
     refused(fs, kept, Ext2::Writer::removeDirectory(fs, kept, "work" as *u8, 4, 0), Ext2::Writer::NOT_EMPTY);
@@ -1838,7 +1875,7 @@ namespace Tests::Writer {
     expectAbsent(fs, kept, "work" as *u8, 4);
 
     if (Ext2::Reader::readInode(fs, number, readBack) != Ext2::Reader::OK || (*readBack).linksCount != 0
-      || (*readBack).deleteTime < (*fs).inodesCount || (*readBack).blocks[0] != 0
+      || (*readBack).deleteTime < (*fs).inodesCount || firstBlock(fs, readBack, 0) != 0
       || isUsed(fs, GD_INODE_BITMAP, number - 1) || isUsed(fs, GD_BLOCK_BITMAP, block)) {
       @panic("writer self-test: rmdir did not free the inode and the block of the directory");
     }
@@ -1911,7 +1948,7 @@ namespace Tests::Writer {
 
     let links: u64 = diskLinks(fs, number);
     let sectors: u64 = peekSlot(fs, number, 28, 4);
-    let own: u64 = (*child).blocks[0] as u64;
+    let own: u64 = firstBlock(fs, child, 0);
 
     snapshot(fs, kept);
 
@@ -1926,7 +1963,7 @@ namespace Tests::Writer {
     if (!isUsed(fs, GD_INODE_BITMAP, number - 1) || !isUsed(fs, GD_BLOCK_BITMAP, block)
       || (directory && !isUsed(fs, GD_BLOCK_BITMAP, own)) || diskLinks(fs, number) != links
       || peekSlot(fs, number, 28, 4) != sectors || peekSlot(fs, number, 104, 4) != wrong
-      || peekSlot(fs, number, 4, 4) != (*child).size || (*child).blocks[0] as u64 != own) {
+      || peekSlot(fs, number, 4, 4) != (*child).size || firstBlock(fs, child, 0) != own) {
       @panic("writer self-test: a refused unlink or rmdir changed the inode, a bit or a block");
     }
 
@@ -2106,7 +2143,7 @@ namespace Tests::Writer {
       @panic("writer self-test: allocateInode failed");
     }
 
-    Ext2::Writer::newInode(inode, number, FILE_MODE, 0);
+    Ext2::Writer::newInode(fs, inode, number, FILE_MODE, 0);
     (*inode).sectors = Ext2::Writer::SECTORS_PER_BLOCK;
 
     if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true) != Ext2::Writer::OK) {
@@ -2182,7 +2219,7 @@ namespace Tests::Writer {
       @panic("writer self-test: a refused create took the htree flag off");
     }
 
-    (*work).flags = 0;
+    (*work).flags = (*work).flags & ~INDEX_FLAG;
     expectStatus(Ext2::Writer::writeInode(fs, work as *Ext2::Inode, false), Ext2::Writer::OK);
     expectStatus(Ext2::Writer::removeDirectory(fs, kept, "indexed" as *u8, 7, 0), Ext2::Writer::OK);
   }
@@ -2416,8 +2453,8 @@ namespace Tests::Writer {
     (*child).size = bytesIn(13) + 100;
     expectStatus(Ext2::Writer::writeInode(fs, child as *Ext2::Inode, false), Ext2::Writer::OK);
 
-    if ((*child).sectors != 15 * 8) {
-      @panic("writer self-test: the 14 blocks and the indirect block do not count 120 sectors");
+    if ((*child).sectors != (14 + indirectBlocks(fs)) * 8) {
+      @panic("writer self-test: the 14 blocks and the indirect block (none with extents) do not count their sectors");
     }
 
     expectStatus(Ext2::Writer::makeDirectory(fs, kept, "sub" as *u8, 3, 0, &mut number as *mut u64), Ext2::Writer::OK);

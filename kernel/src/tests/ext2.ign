@@ -8,8 +8,8 @@
 //! The data disk is found by its serial `data` and only read. The test:
 //!
 //! - mounts it: read-write (no read-only reason; read-only for a journal on
-//!   the image of `make journaltest`, and for extents on the image of
-//!   `make extenttest`, which holds the same files), 4 KiB blocks;
+//!   the image of `make journaltest`; the image of `make extenttest`, which
+//!   holds the same files with extents, mounts read-write), 4 KiB blocks;
 //! - lists the root (inode 2): exactly `.`, `..`, `lost+found`, `hello.txt`,
 //!   `dir`, `big`, `huge`, `empty`, `vast` and the programs `hello` and
 //!   `fstest`, each once, with its file type;
@@ -23,7 +23,7 @@
 //!   `NOT_FOUND`, that inode 0 and one past the count are `BAD_INODE`, and
 //!   that a file block past the double indirect range is `TOO_LARGE`;
 //! - runs `checkSuperblock` on in-memory copies of the superblock with a bad
-//!   magic, an extents feature (mounted read-only, with its reason, and
+//!   magic, an extents feature (mounted read-write, and
 //!   still refused with a 64-bit, flexible-group or meta-group feature), a
 //!   journal and an unknown read-only feature;
 //! - checks that the free frame count is back to its start and that no
@@ -103,14 +103,12 @@ namespace Tests::Ext2 {
 
     // The seeded image mounts read-write; the image with a journal that
     // `make journaltest` boots has the same files and mounts read-only, for
-    // that reason alone, and so does the one `make extenttest` boots, made
-    // with extents.
+    // that reason alone; the one `make extenttest` boots, made with extents,
+    // mounts read-write like the seeded one.
     let journaled: boolean = (*fs).readOnlyReason == Ext2::Reader::REASON_JOURNAL;
-    let extended: boolean = Tests::Seeded::isExtent(disk);
 
-    if ((*fs).readOnly != (journaled || extended) || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
-      || ((*fs).readOnlyReason != Ext2::Reader::REASON_NONE && !journaled && !extended)
-      || (extended && (*fs).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY)) {
+    if ((*fs).readOnly != journaled || (*fs).blockSize != 4096 || (*fs).inodeSize != 128 || (*fs).groupCount != 1
+      || ((*fs).readOnlyReason != Ext2::Reader::REASON_NONE && !journaled)) {
       @panic("ext2 self-test: the mounted record is wrong");
     }
 
@@ -383,8 +381,8 @@ namespace Tests::Ext2 {
   }
 
   /// Copies the superblock to `frame` and checks altered copies: a bad magic
-  /// is refused with its reason, the extents feature mounts read-only with
-  /// its reason (and the 64-bit, flexible-group and meta-group features are
+  /// is refused with its reason, the extents feature mounts read-write
+  /// (and the 64-bit, flexible-group and meta-group features are
   /// still refused with theirs, extents or not), a journal and an unknown
   /// read-only-compatible feature mount read-only with a reason.
   function checkSuperblocks(disk: u64, frame: u64): void {
@@ -419,13 +417,12 @@ namespace Tests::Ext2 {
     *(superblock + 92) = *(superblock + 92) & 0xFB;
     *(superblock + 96) = *(superblock + 96) | 0x40;
 
-    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly
-      || (*checked).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY || (*checked).featureIncompat != (*(superblock + 96) as u64)
-      || !textEquals(Ext2::Reader::describe((*checked).readOnlyReason), "has extents, which the kernel reads and does not write (incompat EXTENTS)")) {
-      @panic("ext2 self-test: the extents feature did not leave the mount read-only with its reason");
+    if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || (*checked).readOnly
+      || (*checked).readOnlyReason != Ext2::Reader::REASON_NONE || (*checked).featureIncompat != (*(superblock + 96) as u64)) {
+      @panic("ext2 self-test: the extents feature did not leave the mount read-write");
     }
 
-    // A journal is named before extents.
+    // A journal keeps it read-only whatever else is on.
     *(superblock + 92) = *(superblock + 92) | 0x4;
 
     if (Ext2::Reader::checkSuperblock(superblock as *u8, diskBlocks, checked) != Ext2::Reader::OK || !(*checked).readOnly

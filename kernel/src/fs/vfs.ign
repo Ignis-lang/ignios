@@ -141,7 +141,7 @@
 //! `NO_CLOCK` (0), and a new file is rw-r--r--, a directory rwxr-xr-x
 //! whatever mode is asked.
 //!
-//! On a read-only mount (a journal, extents, an unknown read-only feature) every
+//! On a read-only mount (a journal, an unknown read-only feature) every
 //! change of an `EXT2` node is `READ_ONLY`: `create` of a new name
 //! in a disk directory (an existing name is `EXISTS` first, as on Linux),
 //! `remove`, `write` and `truncate` of a disk node, and in

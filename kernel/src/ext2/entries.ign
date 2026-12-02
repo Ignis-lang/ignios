@@ -252,7 +252,7 @@ namespace Ext2::Writer {
 
     let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
 
-    Ext2::Writer::newInode(inode, allocated, FILE_MODE, now);
+    Ext2::Writer::newInode(fs, inode, allocated, FILE_MODE, now);
 
     let written: u64 = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true);
 
@@ -315,11 +315,11 @@ namespace Ext2::Writer {
 
     let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
 
-    Ext2::Writer::newInode(inode, allocated, DIRECTORY_MODE, now);
+    Ext2::Writer::newInode(fs, inode, allocated, DIRECTORY_MODE, now);
     (*inode).linksCount = 2;
     (*inode).size = Ext2::Reader::BLOCK_SIZE;
     (*inode).sectors = Ext2::Writer::SECTORS_PER_BLOCK;
-    (*inode).blocks[0] = block as u32;
+    Ext2::Writer::startBlock(inode, block);
 
     let written: u64 = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, true);
 

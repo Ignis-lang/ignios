@@ -67,6 +67,7 @@
 //!   ├─ Tests::Ext2 ........................ ext2 reader on the data disk  ext2/
 //!   ├─ Tests::Extents ..................... extent trees: lookups, corruption ext2/
 //!   ├─ Tests::Writer ...................... ext2 writer: allocators, files ext2/
+//!   ├─ Tests::ExtentWriter ................ extent trees written, cut         ext2/
 //!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-write fs/
 //!   ├─ Tests::Eviction .................... disk pages evicted from the cache fs/
 //!   ├─ Tests::DiskProgram::runImages ...... program images of /disk, lazily loaded tests/
@@ -243,6 +244,7 @@ function kmain(): void {
   Tests::Ext2::run();
   Tests::Extents::run();
   Tests::Writer::run();
+  Tests::ExtentWriter::run();
 
   // The initramfs tree stays the root; the data disk, when there is one,
   // becomes /disk. Reads sleep on the driver's interrupt, as above.

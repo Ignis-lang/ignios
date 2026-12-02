@@ -13,7 +13,7 @@
 //! `Tests::User::runDisk` calls `run` after `disktest` and its disk fault
 //! checks, and `main.ign` calls `runImages` right after `Tests::Eviction`.
 //! Both skip when the data disk is not the seeded image; what needs to create
-//! a file skips on a read-only mount (`make journaltest`, `make extenttest`).
+//! a file skips on a read-only mount (`make journaltest`).
 //!
 //! | Check          | What it proves                                                         |
 //! |----------------|------------------------------------------------------------------------|

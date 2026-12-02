@@ -10,18 +10,21 @@
 //! | `Ext2::FileSystem` | `reader.ign`    | a mounted file system: disk, sizes, group table, flags, reason   |
 //! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the kernel models                         |
 //! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
-//! | `Ext2::Extents`    | `extents.ign`   | `usesExtents`, `find`, `map`: the extent tree of an inode with the extents flag, read at any depth up to 5 (`Ext2::ExtentPath`) |
+//! | `Ext2::Extents`    | `extents.ign`   | `usesExtents`, `find`, `map`: the extent tree of an inode with the extents flag, read at any depth up to 5 (`Ext2::ExtentPath`); `mapNew`, `insert`, `freeFrom`: the tree written (joined, split, grown, cut back) behind `Ext2::Writer::mapBlock` and `truncate` |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
 //! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync`, block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
 //! | `Ext2::Writer`     | `entries.ign`   | `addEntry`, `removeEntry`, `createFile`, `makeDirectory`, `unlinkFile`, `removeDirectory` over directory inodes |
 //!
 //! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype` and
 //! `extent` incompatible features are accepted. A mount is read-write
-//! (`readOnly` false) unless `readOnlyReason` is a journal, extents or an
-//! unknown read-only compatible feature; `Ext2::Writer` changes only such a
+//! (`readOnly` false) unless `readOnlyReason` is a journal or an unknown
+//! read-only compatible feature; `Ext2::Writer` changes only such a
 //! mount, and the VFS (`Fs::Vfs`) sends every change under `/disk` through
-//! it. An inode with the extents flag is read through its extent tree, which
-//! `blockOf` hands to `Ext2::Extents`; the writer refuses such an inode.
+//! it. An inode with the extents flag keeps its blocks in an extent tree, which
+//! `blockOf` and, for a change, `mapBlock`, `truncate` and the creation of an
+//! inode hand to `Ext2::Extents`; on a file system with the `extent` feature
+//! every inode the kernel creates has the flag, and an inode without it (one
+//! the image had) keeps its indirect map and stays writable.
 //!
 //! ## Block Paths
 //!

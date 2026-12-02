@@ -21,8 +21,8 @@
 //!   ends exactly on it), a block number with its high 16 bits set, a file
 //!   block range past 32 bits, an inode with the flag on a file system
 //!   without the feature, and a bad entry the lookup does not reach. An
-//!   inode without the flag is read as an indirect one, and `mapBlock` and
-//!   `truncate` refuse the inode with the flag and change nothing;
+//!   inode without the flag is read as an indirect one (the write side is
+//!   `Tests::ExtentWriter`);
 //! - trees on the scratch disk (skipped without it): a depth-1 tree of three
 //!   leaves checked at and around the boundaries of every extent and leaf,
 //!   chains of depth 1 to 5 (the walk reads exactly `depth` blocks), depth
@@ -121,7 +121,6 @@ namespace Tests::Extents {
     checkRoot(fs, inode);
     checkRootCorruption(fs, inode);
     checkDispatch(fs, inode);
-    checkWriterRefusals(fs, inode);
 
     let wasEnabled: boolean = Arch::Cpu::interruptsEnabled();
     let scratch: u64 = Tests::Ext2::findDisk(SCRATCH_SERIAL);
@@ -441,27 +440,6 @@ namespace Tests::Extents {
 
     must(Ext2::Reader::blockOf(fs as *Ext2::FileSystem, inode as *Ext2::Inode, fileBlock, &mut block as *mut u64) == status
       && block == wanted, what);
-  }
-
-  /// `mapBlock` and `truncate` refuse an inode with the flag and change
-  /// neither it nor the disk (T2 writes extents; until then nothing may
-  /// treat their words as block pointers).
-  function checkWriterRefusals(fs: *mut Ext2::FileSystem, inode: *mut Ext2::Inode): void {
-    useFileSystem(fs, 0, SMALL);
-    twoExtents(inode);
-
-    let mut block: u64 = 0xDEAD;
-    let words: u64 = (*inode).blocks[0] as u64 + (*inode).blocks[1] as u64 + (*inode).blocks[3] as u64 + (*inode).blocks[4] as u64;
-
-    must(Ext2::Writer::mapBlock(fs as *Ext2::FileSystem, inode, 0, &mut block as *mut u64) == Ext2::Writer::READ_ONLY && block == 0xDEAD,
-      "mapBlock of a block of an extent inode was not refused");
-    must(Ext2::Writer::mapBlock(fs as *Ext2::FileSystem, inode, 50, &mut block as *mut u64) == Ext2::Writer::READ_ONLY && block == 0xDEAD,
-      "mapBlock of a hole of an extent inode was not refused");
-    must(Ext2::Writer::truncate(fs as *Ext2::FileSystem, inode, 0) == Ext2::Writer::READ_ONLY,
-      "truncate of an extent inode was not refused");
-    must((*inode).size == 100 * BLOCK && (*inode).sectors == 800 && (*inode).flags == FLAG
-      && (*inode).blocks[0] as u64 + (*inode).blocks[1] as u64 + (*inode).blocks[3] as u64 + (*inode).blocks[4] as u64 == words,
-      "a refused change touched the inode");
   }
 
   // -------------------------------------------------------------------------
@@ -933,8 +911,8 @@ namespace Tests::Extents {
     }
 
     if (Ext2::Reader::mount(disk, fs) != Ext2::Reader::OK || ((*fs).featureIncompat & 0x40) == 0
-      || (*fs).readOnlyReason != Ext2::Reader::REASON_EXTENTS_READ_ONLY) {
-      @panic("extents self-test: the extent image did not mount read-only for its extents");
+      || (*fs).readOnly || (*fs).readOnlyReason != Ext2::Reader::REASON_NONE) {
+      @panic("extents self-test: the extent image did not mount read-write");
     }
 
     checkRootShapes(fs, inode);

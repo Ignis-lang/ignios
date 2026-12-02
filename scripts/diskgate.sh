@@ -49,6 +49,14 @@
 # `fstest` the built ELF files (storage S6). Directory records whose inode
 # number is 0 (removed names) are not listed.
 #
+# On the image of `make extenttest` (the environment variable DISK_FORMAT is
+# `extent`) the tree has the directories `/dir/extents` (the image's own) and
+# `/dir/ext` (left by `Tests::ExtentWriter`, checked by `extentgate.sh`) and no tree block of the
+# files the tests wrote counts in `i_blocks` unless a leaf is needed: the
+# Blockcounts of the seeded files and of `/dir/left` are the extent ones (`big`
+# 120, `huge` 10240, `vast` 16, `blocks` 8808, `sparse` 8), the same numbers
+# `disktest` expects.
+#
 # The built ELF files are in the directory of the environment variable
 # ELF_DIR, `build/user` by default (`NAME.elf` for the program NAME).
 # `check-persist` also requires `/dir/copied`, the copy of `hello.elf` that
@@ -78,6 +86,7 @@ usage() {
 
 action=$1
 image=$2
+format=${DISK_FORMAT:-indirect}
 elfs=${ELF_DIR:-$(dirname "$0")/../build/user}
 
 # Exits 1 unless the file PATH of the image is the file LOCAL byte for byte.
@@ -150,8 +159,14 @@ tree() {
 
 	# The numbers `disktest` expects of `fstat` (D22): 1104 blocks for the
 	# file of 1101 data blocks and its three indirect ones, 2 for the sparse one.
-	expect "the Blockcount of $dir/blocks" "$(sectors "$dir/blocks")" 8832
-	expect "the Blockcount of $dir/sparse" "$(sectors "$dir/sparse")" 16
+	# On an extent image there are no indirect blocks: 1101 and 1.
+	if [ "$format" = extent ]; then
+		expect "the Blockcount of $dir/blocks" "$(sectors "$dir/blocks")" 8808
+		expect "the Blockcount of $dir/sparse" "$(sectors "$dir/sparse")" 8
+	else
+		expect "the Blockcount of $dir/blocks" "$(sectors "$dir/blocks")" 8832
+		expect "the Blockcount of $dir/sparse" "$(sectors "$dir/sparse")" 16
+	fi
 
 	expect "the size of $dir/empty" "$(debugfs -R "stat $dir/empty" "$image" 2> /dev/null | sed -n 's/.*Size: \([0-9]*\).*/\1/p' | head -1)" 0
 }
@@ -182,7 +197,9 @@ seeded() {
 	same_bytes /fstest "$elfs/fstest.elf"
 
 	# The `i_blocks` that `disktest` expects of `fstat` (D22).
-	for file in hello.txt:8 empty:0 big:128 huge:10264 vast:40; do
+	wanted="hello.txt:8 empty:0 big:128 huge:10264 vast:40"
+	[ "$format" = extent ] && wanted="hello.txt:8 empty:0 big:120 huge:10240 vast:16"
+	for file in $wanted; do
 		expect "the Blockcount of /${file%%:*}" "$(sectors "/${file%%:*}")" "${file##*:}"
 	done
 
@@ -264,8 +281,13 @@ content() {
 		same_mapped /dir/mapkept 1
 		expect "the links of /dir" "$(links /dir)" 7
 	else
-		expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 mapped\n040755 sub')"
-		expect "the links of /dir" "$(links /dir)" 6
+		if [ "$format" = extent ]; then
+			expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 ext\n040755 extents\n040755 kept\n040755 left\n040755 mapped\n040755 sub')"
+			expect "the links of /dir" "$(links /dir)" 8
+		else
+			expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 kept\n040755 left\n040755 mapped\n040755 sub')"
+			expect "the links of /dir" "$(links /dir)" 6
+		fi
 	fi
 
 	expect "the listing of /dir/mapped" "$(listing /dir/mapped)" \

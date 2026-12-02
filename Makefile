@@ -25,7 +25,10 @@
 # that carry extended attributes, which the kernel changes and `e2fsck -fn`
 # accepts), `make extenttest` (the seeded tree on an image made with the
 # `extent` feature, trees of depth 1 and 2, holes and unwritten extents; the
-# kernel mounts it read-only and reads it through its extent trees), `make clean`. Every boot target attaches the
+# kernel mounts it read-write, the read-write suites run on it and the host
+# checks the extents it wrote), `make mixedtest` (an indirect image converted
+# with `tune2fs -O extent`: indirect files that grow and extent files next to
+# them), `make clean`. Every boot target attaches the
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
 # build/disk.img; `DISK=0` boots without either, `DISK=2` adds a third disk
 # that must not change. After a boot with the data disk, the disk gate checks
@@ -208,19 +211,28 @@ COMPAT_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(COMPAT_IMAGE),forma
 FOREIGN_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(FOREIGN_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
-# `extenttest` (storage S7, D9 and D10): the seeded tree on an image made with
-# `-O extent`, plus /dir/read-only (the mark of disktest's read-only suite),
-# /dir/extents/ (a file with 13 extents, so a root that points at a leaf
-# block; one with 2000, a tree of depth 2; one with unwritten extents) and
-# the mark /dir/extents that gives disktest the block counts of this format.
-# scripts/extentgate.sh builds and checks it. The kernel mounts it read-only
-# until it writes extents, so the disk must stay byte for byte unchanged
-# (`diskgate.sh`), and `Tests::Seeded::EXTENT_HIGH` must match EXTENT_UUID, or
-# the self-tests that need the image skip and the target fails.
+# `extenttest` (storage S7, D9): the seeded tree on an image made with
+# `-O extent`, plus /dir/extents/ (a file with 13 extents, so a root that
+# points at a leaf block; one with 2000, a tree of depth 2; one with unwritten
+# extents), whose presence is the mark that gives disktest the block counts of
+# this format. scripts/extentgate.sh builds and checks it. The kernel mounts it
+# read-write and writes extent trees, so only the file system's consistency
+# (`diskgate.sh`: `e2fsck -fn` and the files the tests left) and the host's
+# view of the extents are checked, and `Tests::Seeded::EXTENT_HIGH` must match
+# EXTENT_UUID, or the self-tests that need the image skip and the target fails.
 EXTENT_IMAGE := $(BUILD)/extent.img
-EXTENT_SUM := $(BUILD)/extent.sha256
 EXTENT_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a64
 EXTENT_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(EXTENT_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
+# `mixedtest` (storage S7, D2): an image made without `extent` and converted
+# with `tune2fs -O extent` (scripts/extentgate.sh mixed-build), whose files
+# are indirect: the kernel appends to and cuts an indirect file there and
+# makes files with extents next to it, `Tests::ExtentWriter::checkMixed`.
+# `Tests::Seeded::MIXED_HIGH` must match MIXED_UUID.
+MIXED_IMAGE := $(BUILD)/mixed.img
+MIXED_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a65
+MIXED_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(MIXED_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
 # The automated runs add -no-reboot: QEMU exits instead of resetting, so a
@@ -233,7 +245,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest extenttest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest extenttest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -407,6 +419,7 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^blocks: self-test skipped, no scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^ext2: self-test skipped, no data disk' $(SERIAL_LOG) \
 			&& grep -q '^extents: self-test ok, roots, holes, unwritten extents and every corruption of a root answered with a status, no trees on the scratch disk' $(SERIAL_LOG) \
+			&& grep -q '^extents: writer self-test ok, joins and splits in memory, no trees on the scratch disk' $(SERIAL_LOG) \
 			&& grep -q '^writer: self-test skipped, no data disk' $(SERIAL_LOG) \
 			&& grep -q '^vfs: no data disk, nothing mounted at /disk' $(SERIAL_LOG) \
 			&& grep -q '^eviction: self-test skipped, nothing mounted at /disk' $(SERIAL_LOG) \
@@ -431,6 +444,8 @@ run-headless: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 			&& grep -q '^ext2: self-test ok, 11 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG) \
 			&& grep -q '^extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status' $(SERIAL_LOG) \
 			&& ! grep -q '^extents: image self-test' $(SERIAL_LOG) \
+			&& grep -q '^extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back' $(SERIAL_LOG) \
+			&& ! grep -q '^extents: image writer self-test' $(SERIAL_LOG) \
 			&& grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left' $(SERIAL_LOG) \
 			&& grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG) \
 			&& grep -q '^mount: self-test ok' $(SERIAL_LOG) \
@@ -562,39 +577,60 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	! grep -q 'read-write' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
 
-# Boots the image of scripts/extentgate.sh (storage S7, D9, D10): the seeded
-# tree built with extents, which the kernel mounts read-only (it reads extent
-# trees and does not write them yet). The same suites as `journaltest` run in
-# their read-only forms, plus `Tests::Extents` on the image and the checks of
-# disktest on the extent files; the disk must be byte for byte unchanged and
-# pass `e2fsck -fn`, and the host must see the trees, block counts and bytes
-# the image was built with (`extentgate.sh check`).
+# Boots the image of scripts/extentgate.sh (storage S7, D9): the seeded tree
+# built with extents, which the kernel mounts read-write and whose inodes it
+# changes through their extent trees. The suites of `run-headless` run on it
+# with the counts of that format (`Tests::ExtentWriter` is the writer test of
+# the format; `disktest` takes its `st_blocks` from the mark /dir/extents).
+# The host then requires `e2fsck -fn` to return 0, the files the tests left
+# (`diskgate.sh` with DISK_FORMAT=extent), the files the image was built with
+# unchanged and the extents the host sees for the files the tests grew
+# (`extentgate.sh check`).
 extenttest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	rm -f $(EXTENT_IMAGE) $(SERIAL_LOG)
 	scripts/extentgate.sh build $(EXTENT_IMAGE) $(EXTENT_UUID) $(DATA_HASH_SEED) $(DISKROOT)
 	dumpe2fs -h $(EXTENT_IMAGE) 2> /dev/null | grep '^Filesystem features:'
-	scripts/diskgate.sh record $(EXTENT_IMAGE) $(EXTENT_SUM)
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(EXTENT_DISK) -no-reboot -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
 	cat $(SERIAL_LOG)
-	scripts/diskgate.sh check $(EXTENT_IMAGE) $(EXTENT_SUM)
+	DISK_FORMAT=extent ELF_DIR=$(BUILD)/user scripts/diskgate.sh check $(EXTENT_IMAGE)
 	scripts/extentgate.sh check $(EXTENT_IMAGE) $(BUILD)/user
-	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG)
-	grep -q '^vfs: /disk is read-only, the file system has extents, which the kernel reads and does not write (incompat EXTENTS)' $(SERIAL_LOG)
+	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG)
+	! grep -q '^vfs: /disk is read-only' $(SERIAL_LOG)
 	grep -q '^blocks: self-test ok, ' $(SERIAL_LOG)
 	grep -q '^ext2: self-test ok, 11 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG)
 	grep -q '^extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status' $(SERIAL_LOG)
 	grep -q '^extents: image self-test ok, depth 1 and depth 2 trees, holes and unwritten extents read back from the extent image' $(SERIAL_LOG)
-	grep -q '^writer: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
+	grep -q '^extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back' $(SERIAL_LOG)
+	grep -q '^extents: image writer self-test ok, extent inodes created, grown to depth 2 and cut back, unwritten extents, corrupt trees refused, an indirect inode kept' $(SERIAL_LOG)
+	grep -q '^writer: self-test ok, allocators, directory records, create, mkdir, unlink, rmdir on extent inodes, /dir/kept left' $(SERIAL_LOG)
+	grep -q '^mount: self-test ok' $(SERIAL_LOG)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
-	grep -q '^mount: self-test ok, .*create, remove, write, truncate and writable opens refused' $(SERIAL_LOG)
-	grep -q '^disk program: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^disk mapping: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^user: writable shared mappings of disk files skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
+	grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG)
+	grep -q '^disk mapping: self-test ok, a page is not writable before its first store' $(SERIAL_LOG)
+	grep -q '^user: writable shared mappings of disk files reach the disk: stores in the direct, single and double indirect ranges' $(SERIAL_LOG)
+	grep -q '^user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk' $(SERIAL_LOG)
 	grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG)
-	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
-	! grep -q 'read-write' $(SERIAL_LOG)
+	grep -q '^user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before' $(SERIAL_LOG)
+	grep -q '^> ' $(SERIAL_LOG)
+
+# Boots the image of `scripts/extentgate.sh mixed-build` (storage S7, D2): the
+# seeded tree, indirect, on a file system with the `extent` feature. The
+# kernel appends to and cuts the indirect `/big` and makes `/dir/mixed` and
+# `/dir/mixed/new` with extents; the host requires `e2fsck -fn` to return 0,
+# the flag on the new inodes only, and the files as they should be.
+mixedtest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(MIXED_IMAGE) $(SERIAL_LOG)
+	scripts/extentgate.sh mixed-build $(MIXED_IMAGE) $(MIXED_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(MIXED_DISK) -no-reboot -display none \
+		-serial file:$(SERIAL_LOG) || test $$? -eq 124
+	cat $(SERIAL_LOG)
+	scripts/extentgate.sh mixed-check $(MIXED_IMAGE) $(BUILD)/user
+	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG)
+	grep -q '^extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back' $(SERIAL_LOG)
+	grep -q '^extents: mixed image self-test ok, an indirect file grown into the double indirect range and cut back, files and a directory with extents made next to it' $(SERIAL_LOG)
+	! grep -q '^extents: image writer self-test' $(SERIAL_LOG)
+	grep -q '^writer: self-test skipped, the data disk is not the seeded image' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
 
 # Boots the image of scripts/compatgate.sh (D14, D15): the kernel mounts it

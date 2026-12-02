@@ -23,6 +23,12 @@
 //! it too, since the tests that expect the seeded files run there, and
 //! `isExtent` tells it apart.
 //!
+//! The image of `make mixedtest` (storage S7: an image made indirect and then
+//! converted with `tune2fs -O extent`, so its files are indirect and the
+//! files the kernel creates have extents) has `MIXED_UUID`, `...5a65`, and
+//! `isMixed` tells it; `isSeeded` is false for it, so every self-test that
+//! expects the seeded files skips and `Tests::ExtentWriter::runMixed` runs.
+//!
 //! The compatibility image has a UUID of its own, `COMPAT_UUID` of the
 //! Makefile, `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a62` (the last byte is the
 //! only difference), which `scripts/compatgate.sh build` is given.
@@ -52,6 +58,10 @@ namespace Tests::Seeded {
   const COMPAT_HIGH: u64 = 0x625A4F3E2D1B7F9C;
   const EXTENT_HIGH: u64 = 0x645A4F3E2D1B7F9C;
 
+  /// The image of `make mixedtest` (`MIXED_UUID`): the seeded image made
+  /// indirect and converted with `tune2fs -O extent`.
+  const MIXED_HIGH: u64 = 0x655A4F3E2D1B7F9C;
+
   /// True when `disk` holds the UUID of the seeded image or of the image
   /// made with extents: the files of the seeded tree are there.
   function isSeeded(disk: u64): boolean {
@@ -61,6 +71,13 @@ namespace Tests::Seeded {
   /// True when `disk` holds the UUID of the image made with extents.
   function isExtent(disk: u64): boolean {
     return hasUuid(disk, UUID_LOW, EXTENT_HIGH);
+  }
+
+  /// True when `disk` holds the UUID of the image with indirect files that
+  /// has the `extent` feature. It is not `isSeeded`: only `Tests::ExtentWriter`
+  /// runs on it.
+  function isMixed(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, MIXED_HIGH);
   }
 
   /// True when `disk` holds the UUID of the compatibility image.
