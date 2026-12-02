@@ -41,6 +41,10 @@
 //!   as they were, and with the block repaired the same call works); a file
 //!   with two names loses the first although its block is corrupt and is
 //!   refused at the last;
+//! - unlinks a file whose block map cannot be freed (a block number past the
+//!   disk, or a root of an extent tree without its magic): the call is
+//!   `CORRUPT`, the name is gone and the inode is ended like any other (link
+//!   count 0, `i_dtime`, bit freed), with its block left allocated;
 //! - frees an indirect block that the cache holds dirty, allocates it again as
 //!   a data block written straight to the disk and syncs: the data survives;
 //! - fills the block bitmap by hand but for the last two free blocks and
@@ -1568,6 +1572,7 @@ namespace Tests::Writer {
     checkAliases(fs, kept, frame);
     checkRemove(fs, kept);
     checkCorruptNames(fs, kept);
+    checkCorruptMap(fs, kept);
     checkIndexFlag(fs, kept);
     checkWide(fs, kept);
     checkFull(fs, kept);
@@ -1911,6 +1916,55 @@ namespace Tests::Writer {
 
     if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks || superblockField(fs, SB_FREE_INODES) != startInodes) {
       @panic("writer self-test: the free counts did not come back after the corrupt attribute blocks");
+    }
+
+    checkCounts(fs, true);
+  }
+
+  /// `unlinkFile` of a file `lost` in `*kept` whose block map cannot be freed:
+  /// `i_block[0]` past the disk for an indirect inode, a root without its
+  /// magic for an inode with extents. The record is removed before the map
+  /// is read, so the call is `CORRUPT` with the name gone, and the inode is
+  /// ended all the same: link count 0, `i_dtime` set, its bit free and
+  /// counted. The data block stays allocated (lost space); the test frees it
+  /// by hand and the free counts are back.
+  function checkCorruptMap(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
+    let startInodes: u64 = superblockField(fs, SB_FREE_INODES);
+    let mut number: u64 = 0;
+    let mut block: u64 = 0;
+
+    expectStatus(Ext2::Writer::createFile(fs, kept, "lost" as *u8, 4, 0, &mut number as *mut u64), Ext2::Writer::OK);
+
+    if (Ext2::Reader::readInode(fs, number, child) != Ext2::Reader::OK) {
+      @panic("writer self-test: the new file did not read back");
+    }
+
+    expectStatus(Ext2::Writer::mapBlock(fs, child, 0, &mut block as *mut u64), Ext2::Writer::OK);
+
+    if (Ext2::Extents::usesExtents(child as *Ext2::Inode)) {
+      pokeSlot16(fs, number, 40, 0);
+    } else {
+      pokeSlot32(fs, number, 40, (*fs).blocksCount);
+    }
+
+    expectStatus(Ext2::Writer::unlinkFile(fs, kept, "lost" as *u8, 4, 0), Ext2::Writer::CORRUPT);
+    expectAbsent(fs, kept, "lost" as *u8, 4);
+
+    if (isUsed(fs, GD_INODE_BITMAP, number - 1) || diskLinks(fs, number) != 0 || peekSlot(fs, number, 20, 4) == 0
+      || superblockField(fs, SB_FREE_INODES) != startInodes) {
+      @panic("writer self-test: unlink of a file with a corrupt block map left its inode allocated or without i_dtime");
+    }
+
+    if (!isUsed(fs, GD_BLOCK_BITMAP, block) || superblockField(fs, SB_FREE_BLOCKS) != startBlocks - 1) {
+      @panic("writer self-test: unlink of a file with a corrupt block map freed a block it could not have read");
+    }
+
+    expectStatus(Ext2::Writer::freeBlock(fs, block), Ext2::Writer::OK);
+
+    if (superblockField(fs, SB_FREE_BLOCKS) != startBlocks) {
+      @panic("writer self-test: the free block count did not come back after the corrupt block map");
     }
 
     checkCounts(fs, true);

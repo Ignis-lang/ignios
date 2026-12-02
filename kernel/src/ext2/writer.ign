@@ -611,8 +611,14 @@ namespace Ext2::Writer {
   /// list. Writes the inode, releases its extended attribute block when it
   /// has one (`releaseAttributes`) and frees its bit (`directory` for a
   /// directory). An attribute block that is not one (`CORRUPT`) is found
-  /// before anything is freed and leaves the inode as it was; any other
-  /// failure leaves the inode allocated.
+  /// before anything is freed and leaves the inode as it was. A block map
+  /// that cannot be freed whole (`truncate` fails: a corrupt map or tree, a
+  /// block that does not read) does not stop the rest: the callers removed the
+  /// directory record first, so the inode is ended all the same and the blocks
+  /// `truncate` could not free stay allocated, which is lost space and never
+  /// an inode without a name that still looks alive. The status is then the
+  /// one of `truncate`. A failure to write the inode or to release the
+  /// attribute block leaves the inode allocated.
   function destroyInode(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64): u64 {
     let attributes: u64 = (*inode).fileAcl;
 
@@ -625,10 +631,6 @@ namespace Ext2::Writer {
     }
 
     let truncated: u64 = truncate(fs, inode, 0);
-
-    if (truncated != OK) {
-      return truncated;
-    }
 
     (*inode).linksCount = 0;
     (*inode).deleteTime = (*fs).inodesCount > now ? (*fs).inodesCount : now;
@@ -651,7 +653,9 @@ namespace Ext2::Writer {
       }
     }
 
-    return freeInode(fs, (*inode).number, directory);
+    let freed: u64 = freeInode(fs, (*inode).number, directory);
+
+    return truncated != OK ? truncated : freed;
   }
 
   /// `OK` when `block` is an extended attribute block that can be released:

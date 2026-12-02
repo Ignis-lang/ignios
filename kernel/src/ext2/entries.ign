@@ -359,8 +359,11 @@ namespace Ext2::Writer {
   /// directory is `UNSUPPORTED`. When the last link goes, the inode's
   /// extended attribute block is checked before the record is removed
   /// (`Ext2::Writer::checkAttributes`): a corrupt one is `CORRUPT` and
-  /// nothing changes. `NOT_FOUND`, `BAD_NAME`, `NAME_TOO_LONG`,
-  /// `NOT_DIRECTORY`, `CORRUPT`, `IO`.
+  /// nothing changes. A block map that cannot be freed is found after the
+  /// record is removed: the call fails (`CORRUPT`, `IO`) with the name gone
+  /// and the inode ended, and the blocks not freed are lost space
+  /// (`Ext2::Writer::destroyInode`). `NOT_FOUND`, `BAD_NAME`,
+  /// `NAME_TOO_LONG`, `NOT_DIRECTORY`, `CORRUPT`, `IO`.
   function unlinkFile(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, now: u64): u64 {
     let inode: *mut Ext2::Inode = &mut EntryState::inode as *mut Ext2::Inode;
     let found: u64 = find(fs, directory, name, length, inode);
