@@ -59,6 +59,10 @@
 #
 # The built ELF files are in the directory of the environment variable
 # ELF_DIR, `build/user` by default (`NAME.elf` for the program NAME).
+# With `DISK_FORMAT=extent` `check-persist` takes the listing of that image
+# (`/dir/ext` and `/dir/extents` too, 9 links in `/dir`) and requires the
+# inodes the first boot of `scripts/twoboottest.sh` made (`/dir/persist`, its
+# `blocks`, `/dir/copied` and `/dir/mapkept`) to have the extents flag 0x80000.
 # `check-persist` also requires `/dir/copied`, the copy of `hello.elf` that
 # `scripts/twoboottest.sh` has the first boot's shell write, byte for byte.
 # `check-copy` is `check` for the boot of `scripts/shelltest.sh`, which leaves
@@ -114,6 +118,12 @@ links() {
 # Prints `Blockcount` (`i_blocks`, 512-byte units) of PATH in the image.
 sectors() {
 	debugfs -R "stat $1" "$image" 2> /dev/null | sed -n 's/.*Blockcount: \([0-9]*\).*/\1/p' | head -1
+}
+
+# Prints `Flags` (`i_flags`) of PATH in the image, `0x80000` for an inode
+# with an extent tree.
+flags() {
+	debugfs -R "stat $1" "$image" 2> /dev/null | sed -n 's/.*Flags: \(0x[0-9a-f]*\).*/\1/p' | head -1
 }
 
 # expect WHAT ACTUAL WANTED: exits 1 unless the two strings are equal.
@@ -275,11 +285,22 @@ content() {
 	filler=$(printf '%196s' '' | tr ' ' x)
 
 	if [ "$persist" = present ]; then
-		expect "the listing of /dir" "$(listing /dir)" \
-			"$(printf '040755 kept\n040755 left\n040755 mapped\n040755 persist\n040755 sub\n100644 copied %s\n100644 mapkept 4501604' "$(wc -c < "$elfs/hello.elf")")"
+		if [ "$format" = extent ]; then
+			expect "the listing of /dir" "$(listing /dir)" \
+				"$(printf '040755 ext\n040755 extents\n040755 kept\n040755 left\n040755 mapped\n040755 persist\n040755 sub\n100644 copied %s\n100644 mapkept 4501604' "$(wc -c < "$elfs/hello.elf")")"
+			expect "the links of /dir" "$(links /dir)" 9
+
+			for path in /dir/persist /dir/persist/blocks /dir/copied /dir/mapkept; do
+				expect "the flags of $path" "$(flags "$path")" 0x80000
+			done
+		else
+			expect "the listing of /dir" "$(listing /dir)" \
+				"$(printf '040755 kept\n040755 left\n040755 mapped\n040755 persist\n040755 sub\n100644 copied %s\n100644 mapkept 4501604' "$(wc -c < "$elfs/hello.elf")")"
+			expect "the links of /dir" "$(links /dir)" 7
+		fi
+
 		same_bytes /dir/copied "$elfs/hello.elf"
 		same_mapped /dir/mapkept 1
-		expect "the links of /dir" "$(links /dir)" 7
 	else
 		if [ "$format" = extent ]; then
 			expect "the listing of /dir" "$(listing /dir)" "$(printf '040755 ext\n040755 extents\n040755 kept\n040755 left\n040755 mapped\n040755 sub')"

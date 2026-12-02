@@ -60,9 +60,10 @@
 //!
 //! ## Directory Operations
 //!
-//! `checkTree` finds `/dir`, removes a `/dir/kept` that a previous boot left
-//! (a reboot runs the self-tests again, and that removal is a test of unlink
-//! and rmdir), then, reading back through `Ext2::Directory` (`lookup`,
+//! `checkTree` finds `/dir`, reads back the files of a `/dir/kept` that a
+//! previous boot left (text of `hello.txt` and `deep.txt`, the 14 blocks of
+//! `blocks`; a difference panics) and removes it (a reboot runs the
+//! self-tests again, and that removal is a test of unlink and rmdir), then, reading back through `Ext2::Directory` (`lookup`,
 //! `next`) and the counts after every call:
 //!
 //! - `checkMake`: mkdir `kept` (inode 040755, 2 links, one block, `.` and
@@ -1564,7 +1565,7 @@ namespace Tests::Writer {
     let kept: *mut Ext2::Inode = &mut WriterTestState::kept as *mut Ext2::Inode;
 
     openIn(fs, Ext2::Reader::ROOT_INODE, "dir" as *u8, 3, dir);
-    dropKept(fs, dir, kept);
+    dropKept(fs, dir, kept, frame);
     checkCounts(fs, true);
 
     checkMake(fs, dir, kept);
@@ -1581,8 +1582,10 @@ namespace Tests::Writer {
   }
 
   /// A previous boot left `/dir/kept` (a reboot runs the self-tests again):
-  /// removes it with the operations under test.
-  function dropKept(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, kept: *mut Ext2::Inode): void {
+  /// reads back `hello.txt`, `blocks` and `sub/deep.txt` from the disk, which
+  /// must be as `leaveSubtree` wrote them, and removes it all with the
+  /// operations under test.
+  function dropKept(fs: *Ext2::FileSystem, dir: *mut Ext2::Inode, kept: *mut Ext2::Inode, frame: u64): void {
     let mut number: u64 = 0;
 
     if (Ext2::Directory::lookup(fs, dir as *Ext2::Inode, "kept" as *u8, 4, &mut number as *mut u64) != Ext2::Reader::OK) {
@@ -1590,6 +1593,7 @@ namespace Tests::Writer {
     }
 
     openIn(fs, (*dir).number, "kept" as *u8, 4, kept);
+    readBackKept(fs, kept, frame);
     dropFile(fs, kept, "hello.txt" as *u8, 9);
     dropFile(fs, kept, "blocks" as *u8, 6);
 
@@ -1619,6 +1623,32 @@ namespace Tests::Writer {
     }
 
     expectStatus(Ext2::Writer::removeDirectory(fs, dir, "kept" as *u8, 4, 0), Ext2::Writer::OK);
+  }
+
+  /// The files `leaveSubtree` wrote to `/dir/kept` of a previous boot read
+  /// back with the same text and pattern.
+  function readBackKept(fs: *Ext2::FileSystem, kept: *mut Ext2::Inode, frame: u64): void {
+    let child: *mut Ext2::Inode = &mut WriterTestState::child as *mut Ext2::Inode;
+    let sub: *mut Ext2::Inode = &mut WriterTestState::work as *mut Ext2::Inode;
+    let mut fileBlock: u64 = 0;
+
+    openIn(fs, (*kept).number, "hello.txt" as *u8, 9, child);
+    checkText(fs, child, frame, KEPT_TEXT, KEPT_LENGTH);
+
+    openIn(fs, (*kept).number, "blocks" as *u8, 6, child);
+
+    if ((*child).size != bytesIn(13) + 100) {
+      @panic("writer self-test: /dir/kept/blocks of the previous boot has another size");
+    }
+
+    while (fileBlock < 14) {
+      checkData(fs, child, frame, fileBlock, fileBlock == 13 ? 100 : 4096);
+      fileBlock += 1;
+    }
+
+    openIn(fs, (*kept).number, "sub" as *u8, 3, sub);
+    openIn(fs, (*sub).number, "deep.txt" as *u8, 8, child);
+    checkText(fs, child, frame, DEEP_TEXT, DEEP_LENGTH);
   }
 
   /// mkdir, create and the refusals that name an existing entry, a

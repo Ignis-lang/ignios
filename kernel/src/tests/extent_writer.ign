@@ -51,7 +51,11 @@
 //!   it; a tree that is corrupt on the disk makes `mapBlock` and `truncate`
 //!   fail with nothing changed; an indirect inode (no flag) on the image keeps
 //!   its indirect map. It leaves `/dir/ext/seq`, `twoa` and `twob` for the
-//!   host gate.
+//!   host gate. A boot that finds `/dir/ext` (the second of `make
+//!   extenttwobootest`) first reads the three files back from the disk, their
+//!   size, the depth of their tree and every byte of the pattern, panics on a
+//!   difference and then removes them and the directory with `unlinkFile` and
+//!   `removeDirectory`.
 //!
 //! The image `make mixedtest` boots (an indirect image converted with
 //! `tune2fs -O extent`) gets `runMixed`: an indirect file grows and is cut
@@ -1129,6 +1133,8 @@ namespace Tests::ExtentWriter {
 
     must(Ext2::Writer::begin(view, 0) == Ext2::Writer::OK, "begin failed on the extent image");
 
+    dropLeft(view, frame);
+
     let start: u64 = Tests::Writer::superblockField(view, SB_FREE_BLOCKS);
 
     checkIndirect(view);
@@ -1440,6 +1446,62 @@ namespace Tests::ExtentWriter {
     expectUsed(fs, start, 0);
     finish(fs, first);
     finish(fs, second);
+  }
+
+  /// A previous boot left `/dir/ext` (a reboot runs the self-tests again):
+  /// reads back its three files from the disk, bytes and tree shape, and
+  /// removes them and the directory with the operations under test. A file
+  /// that differs from what `checkLeft` wrote panics before anything is removed.
+  function dropLeft(fs: *Ext2::FileSystem, frame: u64): void {
+    let parent: *mut Ext2::Inode = &mut ExtentWriterState::third as *mut Ext2::Inode;
+    let directory: *mut Ext2::Inode = &mut ExtentWriterState::directory as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    Tests::Writer::openIn(fs, Ext2::Reader::ROOT_INODE, "dir" as *u8, 3, parent);
+
+    if (Ext2::Directory::lookup(fs, parent as *Ext2::Inode, "ext" as *u8, 3, &mut number as *mut u64) != Ext2::Reader::OK) {
+      return;
+    }
+
+    Tests::Writer::openIn(fs, (*parent).number, "ext" as *u8, 3, directory);
+    readBackLeft(fs, directory, "seq" as *u8, 3, 200 * BLOCK - 100, 0, 0, frame);
+    readBackLeft(fs, directory, "twoa" as *u8, 4, 1000 * BLOCK, 2, 0, frame);
+    readBackLeft(fs, directory, "twob" as *u8, 4, 1000 * BLOCK, 2, 1, frame);
+
+    must(Ext2::Writer::unlinkFile(fs, directory, "seq" as *u8, 3, 0) == Ext2::Writer::OK, "the leftover seq was not removed");
+    must(Ext2::Writer::unlinkFile(fs, directory, "twoa" as *u8, 4, 0) == Ext2::Writer::OK, "the leftover twoa was not removed");
+    must(Ext2::Writer::unlinkFile(fs, directory, "twob" as *u8, 4, 0) == Ext2::Writer::OK, "the leftover twob was not removed");
+    must(Ext2::Writer::removeDirectory(fs, parent, "ext" as *u8, 3, 0) == Ext2::Writer::OK, "the leftover directory ext was not removed");
+  }
+
+  /// The file `name` of `directory`, left by a previous boot, has the flag,
+  /// `size` bytes, a root of depth `depth` and every block as the pattern of
+  /// `salt` says (the bytes past the size read as zeros).
+  function readBackLeft(fs: *Ext2::FileSystem, directory: *mut Ext2::Inode, name: *u8, length: u64, size: u64, depth: u64, salt: u64, frame: u64): void {
+    let file: *mut Ext2::Inode = &mut ExtentWriterState::inode as *mut Ext2::Inode;
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let blocks: u64 = (size + BLOCK - 1) / BLOCK;
+    let mut fileBlock: u64 = 0;
+
+    Tests::Writer::openIn(fs, (*directory).number, name, length, file);
+    must(((*file).flags & FLAG) != 0 && (*file).size == size, "a file left by the previous boot has another size or no extents");
+    must(read16(rootOf(file), 6) == depth, "a file left by the previous boot has a tree of another depth");
+
+    while (fileBlock < blocks) {
+      let valid: u64 = size - fileBlock * BLOCK < BLOCK ? size - fileBlock * BLOCK : BLOCK;
+      let mut index: u64 = 0;
+
+      must(Ext2::Reader::readFileBlock(fs, file as *Ext2::Inode, fileBlock, frame) == Ext2::Reader::OK, "a block of a file left by the previous boot did not read");
+
+      while (index < BLOCK) {
+        let wanted: u8 = index < valid ? patternByte(fileBlock, index, salt) : 0;
+
+        must(*(bytes + index) == wanted, "a file written through extent trees by the previous boot reads back with other bytes");
+        index += 1;
+      }
+
+      fileBlock += 1;
+    }
   }
 
   /// The files the host gate reads: `/dir/ext/seq` (200 blocks less 100 bytes

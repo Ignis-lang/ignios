@@ -26,7 +26,9 @@
 # accepts), `make extenttest` (the seeded tree on an image made with the
 # `extent` feature, trees of depth 1 and 2, holes and unwritten extents; the
 # kernel mounts it read-write, the read-write suites run on it and the host
-# checks the extents it wrote), `make mixedtest` (an indirect image converted
+# checks the extents it wrote), `make extenttwobootest` (boots that image
+# twice: what the first boot wrote through extent trees is read back by the
+# second), `make mixedtest` (an indirect image converted
 # with `tune2fs -O extent`: indirect files that grow and extent files next to
 # them), `make clean`. Every boot target attaches the
 # 1 MiB scratch disk build/scratch.img and the 64 MiB ext2 data disk
@@ -245,7 +247,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest extenttest mixedtest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -576,6 +578,28 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
 	! grep -q 'read-write' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
+
+# Boots the extent image twice, without rebuilding it between the boots
+# (storage S7, D9): `scripts/twoboottest.sh` with DISK_FORMAT=extent, so
+# `disktest persist`, the shell copy of `hello` and `mmtest shared persist`
+# run across the boots on extent inodes. The self-tests of the second boot
+# start from what the first left: `Tests::ExtentWriter` and `Tests::Writer`
+# read back `/dir/ext` and `/dir/kept` (the depth 2 trees among them) from the
+# disk, panic on a differing byte, and remove and write them again. After each
+# boot `e2fsck -fn` returns 0, the superblock is clean and the extent checks of
+# `extenttest` hold.
+extenttwobootest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(EXTENT_IMAGE) $(SERIAL_LOG) $(SERIAL_LOG).first
+	scripts/extentgate.sh build $(EXTENT_IMAGE) $(EXTENT_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	DISK_FORMAT=extent ELF_DIR=$(BUILD)/user scripts/twoboottest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) $(EXTENT_IMAGE) -- \
+		$(QEMU) $(QEMU_BASE) $(EXTENT_DISK) -display none -serial file:$(SERIAL_LOG)
+	cat $(SERIAL_LOG).first $(SERIAL_LOG) | grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write'
+	for log in $(SERIAL_LOG).first $(SERIAL_LOG); do \
+		grep -q '^extents: image self-test ok, depth 1 and depth 2 trees, holes and unwritten extents read back from the extent image' $$log || exit 1; \
+		grep -q '^extents: image writer self-test ok, extent inodes created, grown to depth 2 and cut back, unwritten extents, corrupt trees refused, an indirect inode kept' $$log || exit 1; \
+		grep -q '^writer: self-test ok, allocators, directory records, create, mkdir, unlink, rmdir on extent inodes, /dir/kept left' $$log || exit 1; \
+		grep -q '^user: disktest passed' $$log || exit 1; \
+	done
 
 # Boots the image of scripts/extentgate.sh (storage S7, D9): the seeded tree
 # built with extents, which the kernel mounts read-write and whose inodes it

@@ -25,6 +25,15 @@
 # what the first left, which includes a superblock marked clean by the sync
 # of `shutdown` (Tests::Writer refuses an image that is not).
 #
+# On the extent image of `make extenttwobootest` (the environment variable
+# DISK_FORMAT is `extent`, which the disk gate reads too) the same two boots
+# run on inodes with extent trees and, after each one, `scripts/extentgate.sh
+# check` also requires the features, the trees and the files the image was
+# built with and the extents of `/dir/ext` (the files the self-tests leave).
+# The second boot of the self-tests starts from what the first left: it reads
+# back `/dir/ext` and `/dir/kept` from the disk, panics on a differing byte,
+# removes them and writes them again.
+#
 # Usage: scripts/twoboottest.sh <serial-log> <timeout-seconds> <data-image> -- <qemu command...>
 #
 # The QEMU command must log COM1 to <serial-log>, must not claim stdio (this
@@ -46,6 +55,15 @@ image=$3
 shift 4
 
 gate=$(dirname "$0")/diskgate.sh
+extent_gate=$(dirname "$0")/extentgate.sh
+elfs=${ELF_DIR:-$(dirname "$0")/../build/user}
+
+# The checks of the extent image, after a boot, when there is one.
+check_extents() {
+  if [ "${DISK_FORMAT:-indirect}" = extent ]; then
+    "$extent_gate" check "$image" "$elfs"
+  fi
+}
 
 # Waits until <serial-log> has at least $2 lines that match $1.
 wait_for_count() {
@@ -168,6 +186,7 @@ qemu_command=("$@")
 boot_once first '^disktest: the tree for the next boot is written and synced'
 "$gate" check-persist "$image"
 "$gate" clean "$image"
+check_extents
 mv "$serial_log" "$serial_log.first"
 
 boot_once second '^disktest: the tree of the previous boot was on the disk, every byte matched'
@@ -184,5 +203,6 @@ fi
 
 "$gate" check "$image"
 "$gate" clean "$image"
+check_extents
 
 echo "twoboottest: ok, the second boot found the tree the first wrote, byte for byte, and removed it, and ran the program the first boot copied with the shell; e2fsck -fn returned 0 and the superblock was clean after each"
