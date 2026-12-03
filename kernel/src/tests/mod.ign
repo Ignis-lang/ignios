@@ -28,6 +28,7 @@
 //! | `Tests::ExtentWriter` | `extent_writer.ign` | the extent tree writer: joins, splits and growth to depth 5 against a model, cuts, `NO_SPACE` rolled back, unwritten extents, corrupt trees refused, on roots in memory, the scratch disk and the extent image |
 //! | `Tests::Journal`      | `journal.ign`       | the jbd2 reader and replay: big-endian fields, tags, the revoke table, sequence numbers, the journal superblock and every refusal on blocks in memory; replays of small journals on the scratch disk (wrap, escape, revoke, an unfinished transaction, defects found before anything is written) |
 //! | `Tests::Commit`       | `commit.ign`        | the transactions of `Ext2::Journal`: the commit stopped after step 1 and after step 2 as the replay reads it, escape, several descriptor blocks, blocks freed in the transaction, the held disk, a transaction that does not fit; on a journaled mount the data on the disk and the metadata in the journal after step 1, the blocks in place and the journal empty after the commit, no room is `IO` and writes nothing |
+//! | `Tests::CommitCrash`  | `crash.ign`         | the stops of `make commitcrashtest` (a commit stopped after each step, and in the middle of the in-place writes, and what the next boot finds) and the workload of `make commitkilltest` that the host kills |
 //! | `Tests::Orphans`      | `orphans.ign`       | the operations larger than a transaction and the orphan list on a journaled mount: the bound of a VFS operation, no `FULL` after the first dirty block, the stages of a truncation and a removal on the list, several transactions for one operation, the mount's pass on a clean, a stopped and a corrupt list; the crash image of `make orphancrashtest` |
 //! | `Tests::Writer`       | `writer.ign`        | the ext2 writer: allocators, inode fields, a file grown through the double indirect range and truncated to 0, `NO_SPACE`, a 4-group layout, directory records, create, mkdir, unlink, rmdir, the subtree `/dir/kept` the host gate checks |
 //! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
@@ -61,6 +62,7 @@ import _ from "./address_space";
 import _ from "./blocks";
 import _ from "./commit";
 import _ from "./context";
+import _ from "./crash";
 import _ from "./cpu_local";
 import _ from "./disk_mapping";
 import _ from "./disk_program";

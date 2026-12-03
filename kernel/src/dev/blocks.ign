@@ -57,6 +57,9 @@
 //! write-back of a full cache) and offers it. With no dirty block and
 //! nothing unflushed it sends nothing and returns `OK`. `discard` drops a
 //! block without writing it, for a block the file system has freed.
+//! `armSyncStop(disk, n)` is a test hook: the next `sync` of the disk returns
+//! `STOPPED` after it has written `n` blocks, with no FLUSH, which the commit
+//! crash tests use to stop in the middle of the in-place writes.
 //!
 //! ## Held Disks
 //!
@@ -117,6 +120,10 @@ record BlocksState {
   static mut held: u8[4];
   static mut heldLimit: u64[4];
 
+  /// Per disk: the number of blocks the next `sync` writes before it stops
+  /// (`armSyncStop`), 0 when no stop is armed.
+  static mut syncStop: u64[4];
+
   /// The `clock` value of the entry's last `get`.
   static mut lastUse: u64[256];
 
@@ -160,6 +167,9 @@ namespace Dev::Blocks {
   const FULL: u64 = 6;
   const NO_MEMORY: u64 = 7;
   const OUT_OF_RANGE: u64 = 8;
+
+  /// What `sync` returns when the stop of `armSyncStop` ended it.
+  const STOPPED: u64 = 9;
 
   /// No entry (the result of `findEntry` and `victim` when there is none).
   const NO_ENTRY: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -355,6 +365,7 @@ namespace Dev::Blocks {
     Sched::Mutex::lock(lockOf());
 
     let mut result: u64 = OK;
+    let mut written: u64 = 0;
 
     while (result == OK) {
       let next: u64 = lowestDirty(disk);
@@ -363,7 +374,14 @@ namespace Dev::Blocks {
         break;
       }
 
+      if (BlocksState::syncStop[disk] != 0 && written == BlocksState::syncStop[disk]) {
+        BlocksState::syncStop[disk] = 0;
+        result = STOPPED;
+        break;
+      }
+
       result = writeEntry(next);
+      written += 1;
     }
 
     if (result == OK && BlocksState::unflushed[disk] != 0) {
@@ -653,6 +671,14 @@ namespace Dev::Blocks {
     }
 
     return best;
+  }
+
+  /// Test hook: the next `sync` of `disk` returns `STOPPED` after it has
+  /// written `blocks` blocks, with the rest still dirty and no FLUSH sent, as a
+  /// machine stopped in the middle of the writes leaves the disk; it does
+  /// nothing when the sync has fewer blocks to write. 0 turns it off.
+  function armSyncStop(disk: u64, blocks: u64): void {
+    BlocksState::syncStop[disk] = blocks;
   }
 
   /// Writes entry `entry` to its disk and clears its mark; a failure keeps

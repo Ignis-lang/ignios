@@ -34,7 +34,10 @@
 //! The image of `make commitreplaytest` (storage S8) is the journaled indirect
 //! image with the UUID `CRASH_UUID` (`...5a68`); `isCrash` tells it. It is not
 //! `isSeeded`: no seeded self-test runs on it, and `Tests::Commit::runCrash`
-//! changes it and stops the machine after step 2 of a commit.
+//! changes it and stops the machine after step 2 of a commit. `make
+//! commitcrashtest` and `make commitkilltest` use the same image, and
+//! `Tests::CommitCrash` stops it at the other points of a commit or runs a
+//! workload on it for the host to kill.
 //!
 //! The images of `make orphancrashtest` (storage S8, T3) are the journaled
 //! indirect image and the journaled one with extents with the UUID

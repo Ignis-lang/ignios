@@ -223,7 +223,10 @@
 //!
 //! `armStop` makes `commit` return `STOPPED` right after a step, leaving the
 //! journal and the disk as that step left them, for the self-tests and for
-//! the boot that lets the host replay a committed transaction itself.
+//! the boot that lets the host replay a committed transaction itself. Its
+//! step 5 (`STOP_IN_PLACE`) is not a step of the list above: it stops in the
+//! middle of step 3, after half of the blocks are in place and before the
+//! FLUSH, so the journal holds a transaction whose blocks are partly written.
 //! `armStopAfter` is `armStop` for the commit that follows some others, and
 //! `setTagLimit` lowers the number of tags per descriptor block so that a
 //! self-test on a small disk can write several of them.
@@ -437,6 +440,9 @@ namespace Ext2::Journal {
 
   /// `commit` stopped by the test hook `armStop`.
   const STOPPED: u64 = 19;
+
+  /// The stop of `armStop` in the middle of the in-place writes.
+  const STOP_IN_PLACE: u64 = 5;
 
   /// `s_uuid` of the journal superblock.
   const SB_UUID: u64 = 48;
@@ -1391,8 +1397,9 @@ namespace Ext2::Journal {
   }
 
   /// Test hook: the next commits return `STOPPED` right after step `step` (1 to
-  /// 4), leaving the journal and the disk as that step left them; 0 turns it
-  /// off.
+  /// 4), leaving the journal and the disk as that step left them, or, with
+  /// `STOP_IN_PLACE`, after half of the blocks of step 3 are in place; 0 turns
+  /// it off.
   function armStop(disk: u64, step: u64): void {
     (*slotOf(disk)).stopAfter = step;
     (*slotOf(disk)).stoppedAt = 0;
@@ -1710,7 +1717,11 @@ namespace Ext2::Journal {
       return STOPPED;
     }
 
-    result = Dev::Blocks::sync(disk) == Dev::Blocks::OK ? OK : IO;
+    result = writeInPlace(slot, disk, count);
+
+    if (result == STOPPED) {
+      return STOPPED;
+    }
 
     if (result != OK) {
       (*slot).aborted = true;
@@ -1753,6 +1764,24 @@ namespace Ext2::Journal {
     }
 
     return setRecover(fs, false, second);
+  }
+
+  /// Step 3 of the module header: the `count` blocks in place and a FLUSH. With
+  /// the test hook set to `STOP_IN_PLACE` it writes half of them, sends no
+  /// FLUSH and returns `STOPPED`.
+  function writeInPlace(slot: *mut Ext2::JournalSlot, disk: u64, count: u64): u64 {
+    if ((*slot).stopAfter == STOP_IN_PLACE) {
+      Dev::Blocks::armSyncStop(disk, count / 2);
+    }
+
+    let result: u64 = Dev::Blocks::sync(disk);
+
+    if (result == Dev::Blocks::STOPPED) {
+      (*slot).stoppedAt = STOP_IN_PLACE;
+      return STOPPED;
+    }
+
+    return result == Dev::Blocks::OK ? OK : IO;
   }
 
   /// True, and `stoppedAt` set, when the test hook asks to stop after `step`.

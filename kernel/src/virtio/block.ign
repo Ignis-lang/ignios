@@ -123,7 +123,10 @@
 //! the writes fail (`IOERR`), so reads, FLUSH and the block cache's hits keep
 //! working. `writeCount` and `lastWriteSector` count the completed writes and name the last one, so a
 //! test can tell in which order the disk saw blocks written by different
-//! paths (file data pages and the block cache).
+//! paths (file data pages and the block cache). `traceStart` records the
+//! writes and FLUSHes of one disk, in the order they complete, up to 256
+//! (`traceCount`, `traceIsFlush`, `traceSector`; `traceStop`), which the
+//! commit self-test reads to see where the journal asks for a FLUSH.
 //!
 //! ## Results
 //!
@@ -227,6 +230,14 @@ record VirtioBlockState {
   static mut writes: u64[4];
   static mut lastWrite: u64[4];
 
+  /// The trace of `traceStart`: the disk it follows (`NO_TRACE` for none),
+  /// how many requests it holds and, for each, whether it was a FLUSH (1) or a
+  /// write (0) and the first sector.
+  static mut traceDisk: u64 = 0xFFFFFFFFFFFFFFFF;
+  static mut traceLength: u64 = 0;
+  static mut traceFlush: u8[256];
+  static mut traceSectors: u64[256];
+
   /// Entries to `handleInterrupt`, shared or not.
   static mut vectorEntries: u64 = 0;
 }
@@ -243,6 +254,10 @@ namespace Virtio::Block {
   const T_IN: u32 = 0;
   const T_OUT: u32 = 1;
   const T_FLUSH: u32 = 4;
+
+  /// Requests a trace holds, and the value of `traceDisk` while it is off.
+  const TRACE_CAPACITY: u64 = 256;
+  const NO_TRACE: u64 = 0xFFFFFFFFFFFFFFFF;
   const T_GET_ID: u32 = 8;
 
   /// Length of a GET_ID answer.
@@ -411,6 +426,10 @@ namespace Virtio::Block {
     if (kind == T_OUT && result == OK) {
       VirtioBlockState::writes[disk] += 1;
       VirtioBlockState::lastWrite[disk] = sector;
+    }
+
+    if (result == OK && (kind == T_OUT || kind == T_FLUSH)) {
+      traceRequest(disk, kind == T_FLUSH, sector);
     }
 
     Sched::Mutex::unlock(lock);
@@ -719,6 +738,48 @@ namespace Virtio::Block {
   /// the self-tests that use it run, it tells which block the disk saw last.
   function lastWriteSector(disk: u64): u64 {
     return VirtioBlockState::lastWrite[disk];
+  }
+
+  /// Test hook: starts recording the writes and FLUSHes of `disk` that
+  /// complete, in order, up to `TRACE_CAPACITY` of them, dropping what an
+  /// earlier trace held. Call it with no request in flight.
+  function traceStart(disk: u64): void {
+    VirtioBlockState::traceDisk = disk;
+    VirtioBlockState::traceLength = 0;
+  }
+
+  /// Test hook: stops recording; what was recorded stays readable.
+  function traceStop(): void {
+    VirtioBlockState::traceDisk = NO_TRACE;
+  }
+
+  /// Test observation: the requests the trace holds.
+  function traceCount(): u64 {
+    return VirtioBlockState::traceLength;
+  }
+
+  /// Test observation: true when request `index` of the trace is a FLUSH.
+  function traceIsFlush(index: u64): boolean {
+    return index < VirtioBlockState::traceLength && VirtioBlockState::traceFlush[index] != 0;
+  }
+
+  /// Test observation: the first sector of write `index` of the trace.
+  function traceSector(index: u64): u64 {
+    return index < VirtioBlockState::traceLength ? VirtioBlockState::traceSectors[index] : 0;
+  }
+
+  /// Adds a completed request to the trace when `disk` is the traced one and
+  /// the trace has room. Under the disk's mutex.
+  function traceRequest(disk: u64, flush: boolean, sector: u64): void {
+    let at: u64 = VirtioBlockState::traceLength;
+
+    if (VirtioBlockState::traceDisk != disk || at >= TRACE_CAPACITY) {
+      return;
+    }
+
+    VirtioBlockState::traceFlush[at] = flush ? 1 : 0;
+    VirtioBlockState::traceSectors[at] = sector;
+    VirtioBlockState::traceLength = at + 1;
   }
 
   /// The GSI of a disk in interrupt mode.

@@ -38,7 +38,17 @@
 //!   block of the held disk (the write-back of a full cache skips them), and
 //!   `Ext2::Writer::load` answers `IO` for it with nothing written in place;
 //! - a commit that cannot fit in the journal is `NO_SPACE` and writes nothing,
-//!   and a commit with nothing dirty writes nothing.
+//!   and a commit with nothing dirty writes nothing;
+//! - the requests of a commit of 3 blocks, recorded by the trace of
+//!   `Virtio::Block` (`traceStart`): RECOVER in block 0, the descriptor block and
+//!   its blocks, the journal superblock, FLUSH, the commit block, FLUSH, the
+//!   blocks in place in ascending order, FLUSH, the journal marked empty, FLUSH,
+//!   RECOVER cleared, and nothing else (the FLUSHes are left out on a disk that
+//!   has none);
+//! - the stop in the middle of step 3 (`Ext2::Journal::STOP_IN_PLACE`): of 4
+//!   dirty blocks the 2 lowest are in place, the other 2 are still dirty and
+//!   untouched on the disk, the journal holds the committed transaction, no
+//!   FLUSH follows the writes, and the replay of that log writes all 4.
 //!
 //! `runMounted` (after the mount self-tests) checks a journaled mount of the
 //! data disk through the VFS: a file created and written, then a sync stopped
@@ -55,10 +65,12 @@
 //! of all that after step 2, prints how many blocks the journal holds and halts
 //! the machine; the host copies the image, replays the copy with `e2fsck -fy`
 //! and boots the image again. The second boot finds the file and checks the
-//! other changes, which the replay of the mount has put in place.
+//! other changes, which the replay of the mount has put in place. When the image
+//! has a `/case` file, or the kernel was started with a second disk of serial
+//! `kill`, `runCrash` leaves the image to `Tests::CommitCrash` (`crash.ign`).
 //!
 //! ```text
-//!   commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit
+//!   commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit, the writes and FLUSHes of a commit in order, the stop in the middle of the in-place writes
 //!   commit: self-test skipped, no scratch disk
 //!   commit: mounted self-test ok, data on the disk and metadata in the journal after step 1, in place and the journal empty after the commit, no room is IO and writes nothing
 //!   commit: mounted self-test skipped, nothing mounted at /disk
@@ -158,6 +170,8 @@ namespace Tests::Commit {
     checkSteps();
     checkEscape();
     checkDescriptors();
+    checkRequestOrder();
+    checkInPlaceStop();
     checkFrozen();
     checkHeldDisk();
     checkNoFit();
@@ -170,7 +184,7 @@ namespace Tests::Commit {
     Mm::Pmm::freeFrame(frame);
     Mm::Pmm::freeFrame(other);
 
-    Drivers::Console::writeLine("commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit");
+    Drivers::Console::writeLine("commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit, the writes and FLUSHes of a commit in order, the stop in the middle of the in-place writes");
   }
 
   // -------------------------------------------------------------------------
@@ -648,6 +662,105 @@ namespace Tests::Commit {
       && Ext2::Journal::loggedCount(disk) == 8, "the commit did not count three descriptor blocks and 8 blocks");
   }
 
+  /// The requests of a commit of 3 blocks, as the disk sees them: RECOVER in
+  /// block 0, the descriptor block and its 3 blocks, the journal superblock,
+  /// FLUSH, the commit block, FLUSH, the 3 blocks in place in ascending order,
+  /// FLUSH, the journal superblock marked empty, FLUSH, and block 0 with
+  /// RECOVER cleared (a disk with no FLUSH sees the same writes).
+  function checkRequestOrder(): void {
+    let disk: u64 = CommitTestState::disk;
+    let fs: *mut Ext2::FileSystem = fsOf();
+    let flushes: boolean = Virtio::Block::hasFlush(disk);
+    let mut at: u64 = 0;
+
+    beginCase();
+    dirtyTarget(0, 1, false);
+    dirtyTarget(1, 2, false);
+    dirtyTarget(2, 3, false);
+
+    Virtio::Block::traceStart(disk);
+    must(Ext2::Journal::commit(fs as *Ext2::FileSystem) == Ext2::Journal::OK, "the commit of the request order check failed");
+    Virtio::Block::traceStop();
+
+    expectWrite(&mut at as *mut u64, 0, "RECOVER is not the first write of a commit");
+
+    let mut logged: u64 = 1;
+
+    while (logged < 5) {
+      expectWrite(&mut at as *mut u64, journalBlock(logged), "the descriptor block and its blocks are not written first, in log order");
+      logged += 1;
+    }
+
+    expectWrite(&mut at as *mut u64, JOURNAL_BASE, "the journal superblock does not follow the logged blocks");
+    expectFlush(&mut at as *mut u64, flushes, "no FLUSH between the logged blocks and the commit block");
+    expectWrite(&mut at as *mut u64, journalBlock(5), "the commit block is not written after that FLUSH");
+    expectFlush(&mut at as *mut u64, flushes, "no FLUSH between the commit block and the blocks in place");
+    expectWrite(&mut at as *mut u64, TARGET_BASE, "the first block is not written in place after the commit block's FLUSH");
+    expectWrite(&mut at as *mut u64, TARGET_BASE + 1, "the second block is not written in place next");
+    expectWrite(&mut at as *mut u64, TARGET_BASE + 2, "the third block is not written in place next");
+    expectFlush(&mut at as *mut u64, flushes, "no FLUSH after the blocks in place");
+    expectWrite(&mut at as *mut u64, JOURNAL_BASE, "the journal is not marked empty after the blocks are in place");
+    expectFlush(&mut at as *mut u64, flushes, "no FLUSH after the journal is marked empty");
+    expectWrite(&mut at as *mut u64, 0, "RECOVER is not cleared last");
+
+    must(at == Virtio::Block::traceCount(), "the commit sent a request the order check does not know");
+  }
+
+  /// Request `*at` of the trace is a write of block `block`; moves on.
+  function expectWrite(at: *mut u64, block: u64, why: str): void {
+    must(*at < Virtio::Block::traceCount() && !Virtio::Block::traceIsFlush(*at) && Virtio::Block::traceSector(*at) == block * 8, why);
+    *at += 1;
+  }
+
+  /// Request `*at` of the trace is a FLUSH, when the disk has one; moves on.
+  function expectFlush(at: *mut u64, flushes: boolean, why: str): void {
+    if (!flushes) {
+      return;
+    }
+
+    must(*at < Virtio::Block::traceCount() && Virtio::Block::traceIsFlush(*at), why);
+    *at += 1;
+  }
+
+  /// The stop in the middle of step 3: 4 dirty blocks, 2 of them in place, the
+  /// journal with the committed transaction, no FLUSH after the second write,
+  /// and the replay of that log writes all 4.
+  function checkInPlaceStop(): void {
+    let disk: u64 = CommitTestState::disk;
+    let fs: *mut Ext2::FileSystem = fsOf();
+    let mut index: u64 = 0;
+
+    beginCase();
+
+    while (index < 4) {
+      dirtyTarget(index, 20 + index, false);
+      index += 1;
+    }
+
+    Virtio::Block::traceStart(disk);
+    Ext2::Journal::armStop(disk, Ext2::Journal::STOP_IN_PLACE);
+    must(Ext2::Journal::commit(fs as *Ext2::FileSystem) == Ext2::Journal::STOPPED && Ext2::Journal::stoppedAt(disk) == Ext2::Journal::STOP_IN_PLACE,
+      "the commit did not stop in the middle of the in-place writes");
+    Virtio::Block::traceStop();
+
+    must(blockIs(TARGET_BASE, 20, false) && blockIs(TARGET_BASE + 1, 21, false), "the first half of the blocks is not in place");
+    must(blockIs(TARGET_BASE + 2, MARK, false) && blockIs(TARGET_BASE + 3, MARK, false), "the second half of the blocks is in place");
+    must(Dev::Blocks::dirtyCount(disk) == 2, "the blocks not written are not still dirty");
+    must(isLogBlock(6, Ext2::Journal::BLOCK_COMMIT, JOURNAL_SEQUENCE) && recoverSet() && journalStart() == JOURNAL_FIRST,
+      "the journal does not hold the committed transaction after the stop");
+    must(!Virtio::Block::traceIsFlush(Virtio::Block::traceCount() - 1), "a FLUSH followed the writes of the stopped step");
+
+    must(replayJournal() == Ext2::Journal::OK && replayed(1, 4), "the replay did not accept the transaction of the stop");
+    index = 0;
+
+    while (index < 4) {
+      must(blockIs(TARGET_BASE + index, 20 + index, false), "the replay did not leave a block in place");
+      index += 1;
+    }
+
+    Ext2::Journal::armStop(disk, 0);
+  }
+
   /// The blocks freed in the running transaction.
   function checkFrozen(): void {
     let disk: u64 = CommitTestState::disk;
@@ -1030,6 +1143,10 @@ namespace Tests::Commit {
 
     if (!(*((*root).fileSystem as *Ext2::FileSystem)).journaled) {
       Drivers::Console::writeLine("commit: crash self-test skipped, the data disk mounts without a journal");
+      return;
+    }
+
+    if (Tests::CommitCrash::run(root, (*root).fileSystem as *Ext2::FileSystem)) {
       return;
     }
 

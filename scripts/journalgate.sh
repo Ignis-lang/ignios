@@ -11,6 +11,20 @@
 #        journalgate.sh boot SERIAL-LOG TIMEOUT-SECONDS -- QEMU-COMMAND...
 #        journalgate.sh check CASE IMAGE SERIAL-LOG
 #
+# Usage of the crash actions (storage S8, T4):
+#        journalgate.sh commitcrashbuild IMAGE UUID HASH-SEED DISKROOT STEP:TAGS:WORKLOAD
+#        journalgate.sh commitcrashstate IMAGE SERIAL-LOG STEP:TAGS:WORKLOAD
+#        journalgate.sh commitcrashcheck IMAGE CRASHED BEFORE SERIAL-LOG STEP:TAGS:WORKLOAD
+#        journalgate.sh killboot SERIAL-LOG SECONDS DELAY -- QEMU-COMMAND...
+#        journalgate.sh killoracle IMAGE ORACLE
+#        journalgate.sh killcheck IMAGE ORACLE SERIAL-LOG
+#
+# `commitcrash*` serve `make commitcrashtest` (the commit stopped after STEP,
+# 1 to 4 as `Ext2::Journal::armStop` or 5 for the middle of the in-place writes,
+# with TAGS tags to a descriptor block and a WORKLOAD of `plain` or `escape`, a
+# block that starts with the jbd2 magic) and `kill*` serve `make commitkilltest`
+# (QEMU killed DELAY seconds after the workload starts).
+#
 # `rwbuild` and `rwcheck` serve `make journaltest`, `journaltwobootest` and
 # `journalextenttest`; `crashstate` and `crashcheck` serve `make
 # commitreplaytest` (see the comments of those functions); `orphancases`, and
@@ -157,7 +171,7 @@
 set -uo pipefail
 
 usage() {
-  echo "usage: journalgate.sh cases | orphancases | orphancrashbuild IMAGE UUID HASH-SEED DISKROOT CASE | orphancrashstate IMAGE SERIAL-LOG CASE | orphancrashcheck IMAGE CRASHED SERIAL-LOG CASE | rwbuild IMAGE UUID HASH-SEED DISKROOT | rwcheck IMAGE | crashstate IMAGE SERIAL-LOG | crashcheck IMAGE CRASHED BEFORE SERIAL-LOG | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
+  echo "usage: journalgate.sh cases | orphancases | commitcrashbuild IMAGE UUID HASH-SEED DISKROOT SPEC | commitcrashstate IMAGE SERIAL-LOG SPEC | commitcrashcheck IMAGE CRASHED BEFORE SERIAL-LOG SPEC | killboot SERIAL-LOG SECONDS DELAY -- QEMU... | killoracle IMAGE ORACLE | killcheck IMAGE ORACLE SERIAL-LOG | orphancrashbuild IMAGE UUID HASH-SEED DISKROOT CASE | orphancrashstate IMAGE SERIAL-LOG CASE | orphancrashcheck IMAGE CRASHED SERIAL-LOG CASE | rwbuild IMAGE UUID HASH-SEED DISKROOT | rwcheck IMAGE | crashstate IMAGE SERIAL-LOG | crashcheck IMAGE CRASHED BEFORE SERIAL-LOG | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
   exit 2
 }
 
@@ -1040,6 +1054,78 @@ def check_replayed(name, path, lines):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def logged_tags(path):
+    """The tags of the transaction in the journal of the image, in the order
+    `logdump` lists them: (file system block, journal block, flags)."""
+    dump = run(["debugfs", "-R", "logdump -a", path], check=False)
+    found = re.findall(r"FS block (\d+) logged at journal block (\d+) \(flags 0x([0-9a-f]+)\)", dump)
+    return [(int(block), int(journal), int(flags, 16)) for block, journal, flags in found], dump
+
+
+def journal_copy(path, journal, flags):
+    """What the replay would write for the logged block at journal block
+    `journal`: its bytes with the magic put back when the tag says ESCAPE."""
+    mapped = run(["debugfs", "-R", "bmap <8> %d" % journal, path], check=False).strip().splitlines()[-1]
+    if not mapped.isdigit():
+        fail("the journal block %d of %s is not mapped: %s" % (journal, path, mapped))
+    copy = bytearray(Image(path).read(int(mapped)))
+    if flags & 1:
+        copy[0:4] = struct.pack(">I", MAGIC)
+    return bytes(copy)
+
+
+def check_stop_state(path, step, logged, tags_per_descriptor, workload):
+    """The image a stop after STEP left (5 is the middle of the in-place
+    writes): the journal is what the step leaves and the blocks of the
+    transaction are in place as far as the step got. Block 0 is not looked at
+    for that, since step 1 writes RECOVER to it straight."""
+    header = run(["dumpe2fs", "-h", path], check=False)
+    if "needs_recovery" not in header:
+        fail("the image does not say needs_recovery after a stop at step %d" % step)
+    tags, dump = logged_tags(path)
+
+    if step == 4:
+        if tags or "Journal starts at block 0" not in dump:
+            fail("the journal is not empty after a stop at step 4")
+        print("journal gate: a stop at step 4 leaves an empty journal and RECOVER set")
+        return
+
+    if len(tags) != logged:
+        fail("logdump sees %d logged blocks, the kernel printed %d:\n%s" % (len(tags), logged, dump))
+    if re.search(r"error|corrupt|invalid|bad", dump, re.I):
+        fail("logdump complains about the journal the kernel wrote:\n%s" % dump)
+    has_commit = "type 2 (commit block)" in dump
+    if has_commit == (step == 1):
+        fail("a stop at step %d leaves %s commit block" % (step, "a" if has_commit else "no"))
+
+    descriptors = dump.count("type 1 (descriptor block)")
+    if tags_per_descriptor and descriptors != -(-logged // tags_per_descriptor):
+        fail("%d blocks at %d tags to a descriptor block should take %d descriptor blocks, logdump sees %d"
+             % (logged, tags_per_descriptor, -(-logged // tags_per_descriptor), descriptors))
+    if not tags_per_descriptor and descriptors != 1:
+        fail("logdump sees %d descriptor blocks for %d blocks" % (descriptors, logged))
+
+    escaped = [block for block, _, flags in tags if flags & 1]
+    if (workload == "escape") != (escaped == [0]):
+        fail("the escaped blocks are %r for the workload %s (only block 0 holds the magic)" % (escaped, workload))
+
+    image = Image(path)
+    in_place = [image.read(block) == journal_copy(path, journal, flags) for block, journal, flags in tags]
+
+    if step in (1, 2):
+        if all(in_place[1:]):
+            fail("every block of the transaction is already in place after a stop at step %d" % step)
+    elif step == 3:
+        if not all(in_place[1:]):
+            fail("a block of the transaction is not in place after a stop at step 3")
+    elif step == 5:
+        half = len(tags) // 2
+        if half < 2 or not all(in_place[1:half]) or all(in_place[half:]):
+            fail("a stop in the middle of the in-place writes leaves %r of the blocks in place" % in_place)
+    print("journal gate: a stop at step %d leaves %d blocks in %d descriptor blocks, %s commit block, %d of them in place"
+          % (step, logged, descriptors, "a" if has_commit else "no", sum(in_place)))
+
+
 def main(argv):
     action = argv[1]
     if action == "cases":
@@ -1053,6 +1139,8 @@ def main(argv):
             if ours[key] != theirs[key]:
                 fail("the kernel's image and the one e2fsck -fy makes differ in the %s" % key)
         print("journal gate: the kernel's image and the one e2fsck -fy makes have the same free counts, bitmaps and files")
+    elif action == "stopstate":
+        check_stop_state(argv[2], int(argv[3]), int(argv[4]), int(argv[5]), argv[6])
     elif action == "build":
         name, image, uuid, seed, root = argv[2:7]
         if name not in ALL and name not in ORPHAN_CASES:
@@ -1234,6 +1322,40 @@ crashstate() {
   echo "journal gate: logdump reads the transaction the kernel committed: $logged blocks and a commit block"
 }
 
+# The kernel's image and the oracle's (`e2fsck -fy` of a copy of the crashed
+# image) are the same block for block, but the journal's own blocks (listed one
+# per line in JOURNAL-BLOCKS) and the superblock fields the mount changes.
+blockdiff() {
+  python3 -I - "$1" "$2" "$3" <<'PYTHON'
+import sys
+
+BLOCK = 4096
+SUPERBLOCK = 1024
+allowed = [(SUPERBLOCK + 44, SUPERBLOCK + 53), (SUPERBLOCK + 58, SUPERBLOCK + 59), (SUPERBLOCK + 64, SUPERBLOCK + 67)]
+journal = {int(line) for line in open(sys.argv[3]) if line.strip()}
+differences = []
+
+with open(sys.argv[1], "rb") as kernel, open(sys.argv[2], "rb") as oracle:
+    index = 0
+    while True:
+        one = kernel.read(BLOCK)
+        two = oracle.read(BLOCK)
+        if not one and not two:
+            break
+        if one != two and index not in journal:
+            bad = [i for i in range(max(len(one), len(two)))
+                   if one[i:i + 1] != two[i:i + 1] and not (index == 0 and any(lo <= i <= hi for lo, hi in allowed))]
+            if bad:
+                differences.append((index, bad[0], len(bad)))
+        index += 1
+
+if differences:
+    print("journal gate: the kernel's replay differs from the one e2fsck -fy makes in (block, first byte, bytes): %r" % differences[:8], file=sys.stderr)
+    sys.exit(1)
+print("journal gate: the kernel's replay and e2fsck -fy leave the same blocks, but the journal's and the superblock fields of the mount")
+PYTHON
+}
+
 # After the second boot: IMAGE (the kernel replayed the journal at mount and
 # went on) is what `e2fsck -fy` makes of a copy of CRASHED (the image as the
 # first boot left it), block for block, except the journal's own blocks (the
@@ -1270,34 +1392,7 @@ crashcheck() {
 
   debugfs -R 'blocks <8>' "$image" 2> /dev/null | tr ' ' '\n' | grep '^[0-9][0-9]*$' > "$work/journal.blocks"
 
-  python3 -I - "$image" "$work/oracle.img" "$work/journal.blocks" <<'PYTHON' || return 1
-import sys
-
-BLOCK = 4096
-SUPERBLOCK = 1024
-allowed = [(SUPERBLOCK + 44, SUPERBLOCK + 53), (SUPERBLOCK + 58, SUPERBLOCK + 59), (SUPERBLOCK + 64, SUPERBLOCK + 67)]
-journal = {int(line) for line in open(sys.argv[3]) if line.strip()}
-differences = []
-
-with open(sys.argv[1], "rb") as kernel, open(sys.argv[2], "rb") as oracle:
-    index = 0
-    while True:
-        one = kernel.read(BLOCK)
-        two = oracle.read(BLOCK)
-        if not one and not two:
-            break
-        if one != two and index not in journal:
-            bad = [i for i in range(max(len(one), len(two)))
-                   if one[i:i + 1] != two[i:i + 1] and not (index == 0 and any(lo <= i <= hi for lo, hi in allowed))]
-            if bad:
-                differences.append((index, bad[0], len(bad)))
-        index += 1
-
-if differences:
-    print("journal gate: the kernel's replay differs from the one e2fsck -fy makes in (block, first byte, bytes): %r" % differences[:8], file=sys.stderr)
-    sys.exit(1)
-print("journal gate: the kernel's replay and e2fsck -fy leave the same blocks, but the journal's and the superblock fields of the mount")
-PYTHON
+  blockdiff "$image" "$work/oracle.img" "$work/journal.blocks" || return 1
 
   rwcheck "$image" > /dev/null || { rwcheck "$image"; return 1; }
 
@@ -1476,12 +1571,291 @@ orphancrashcheck() {
   echo "journal gate: the kernel finished what the stop left, as e2fsck -fy does"
 }
 
+# The image of one case of `make commitcrashtest` (storage S8, T4): the journaled
+# image of `rwbuild` with the file /case, `STEP TAGS`, which tells the kernel
+# where to stop the commit of the changes of `make commitreplaytest` (STEP 1 to
+# 4 as `Ext2::Journal::armStop`, 5 for the middle of the in-place writes) and
+# how many tags a descriptor block holds (0 for the default). SPEC is
+# `STEP:TAGS:WORKLOAD`; with WORKLOAD `escape` the first four bytes of block 0
+# (the boot sector, which no file system code reads) are the jbd2 magic, so the
+# transaction logs one block that needs the ESCAPE flag.
+commitcrashbuild() {
+  local image=$1 uuid=$2 seed=$3 root=$4 spec=$5 step tags workload work
+
+  IFS=: read -r step tags workload <<< "$spec"
+
+  case $step:$tags:$workload in
+  [1-5]:[0-9]*:plain | [1-5]:[0-9]*:escape) ;;
+  *)
+    echo "journal gate: the case '$spec' is not STEP:TAGS:WORKLOAD (STEP 1 to 5, TAGS a number, WORKLOAD plain or escape)" >&2
+    return 1
+    ;;
+  esac
+
+  rwbuild "$image" "$uuid" "$seed" "$root" || return 1
+
+  if [ "$workload" = escape ]; then
+    printf '\300\073\071\230' | dd of="$image" bs=1 seek=0 conv=notrunc status=none || return 1
+  fi
+
+  work=$(mktemp -d) || return 1
+  printf '%s %s\n' "$step" "$tags" > "$work/case"
+  debugfs -w -R "write $work/case case" "$image" > /dev/null 2>&1 || {
+    echo "journal gate: debugfs could not write /case in $image" >&2
+    return 1
+  }
+  rm -rf "$work"
+
+  e2fsck -fn "$image" > /dev/null 2>&1 || {
+    echo "journal gate: e2fsck -fn $image failed after the build" >&2
+    return 1
+  }
+}
+
+# The number of blocks the first boot of a case says its transaction has.
+crashlogged() {
+  tr -d '\r' < "$1" | sed -n "s/^commit: crash stop at step $2, \([0-9]*\) blocks in the transaction\$/\1/p"
+}
+
+# After the first boot of one case: the journal and the blocks in place are
+# what the stop leaves (see `check_stop_state`).
+commitcrashstate() {
+  local image=$1 log=$2 spec=$3 step tags workload logged
+
+  IFS=: read -r step tags workload <<< "$spec"
+  logged=$(crashlogged "$log" "$step")
+
+  if [ -z "$logged" ]; then
+    echo "journal gate: no 'crash stop at step $step' line in $log" >&2
+    return 1
+  fi
+
+  py stopstate "$image" "$step" "$logged" "$tags" "$workload"
+}
+
+# After the second boot of one case: the mount replayed what the step left (one
+# transaction of the blocks the first boot named when the commit block was
+# written, none otherwise), the kernel's image is what `e2fsck -fy` makes of a
+# copy of the crashed one, the journal is empty, RECOVER clear and `e2fsck -fn`
+# returns 0, and the files are the committed ones after a stop at step 2 or
+# later and the old ones after a stop at step 1.
+commitcrashcheck() {
+  local image=$1 crashed=$2 before=$3 log=$4 spec=$5 step tags workload logged work status expected
+
+  IFS=: read -r step tags workload <<< "$spec"
+  logged=$(crashlogged "$log.crash" "$step")
+  work=$(mktemp -d) || return 1
+
+  if [ "$step" = 1 ]; then
+    expected='commit: crash image after step 1 has none of the changes'
+  else
+    expected="commit: crash image after step $step has the changes of the committed transaction"
+  fi
+
+  if ! tr -d '\r' < "$log" | grep -q "^$expected\$"; then
+    echo "journal gate: the second boot did not print '$expected':" >&2
+    grep '^ext2:\|^commit:\|^vfs:' "$log" >&2
+    return 1
+  fi
+
+  case $step in
+  2 | 3 | 5)
+    if ! tr -d '\r' < "$log" | grep -q "^ext2: journal recovered, 1 transactions, $logged blocks written, 0 blocks revoked\$"; then
+      echo "journal gate: the second boot did not replay one transaction of $logged blocks:" >&2
+      grep '^ext2:\|^commit:\|^vfs:' "$log" >&2
+      return 1
+    fi
+    ;;
+  *)
+    if tr -d '\r' < "$log" | grep -q '^ext2: journal recovered, [1-9][0-9]* transactions'; then
+      echo "journal gate: the second boot replayed a transaction after a stop at step $step:" >&2
+      grep '^ext2:' "$log" >&2
+      return 1
+    fi
+    ;;
+  esac
+
+  cp "$crashed" "$work/oracle.img"
+  e2fsck -fy "$work/oracle.img" > "$work/oracle.log" 2>&1
+  status=$?
+
+  if [ "$status" -gt 1 ] || grep -q 'Fix?' "$work/oracle.log"; then
+    echo "journal gate: e2fsck -fy on the crashed image returned $status and repaired more than the journal:" >&2
+    cat "$work/oracle.log" >&2
+    return 1
+  fi
+
+  debugfs -R 'blocks <8>' "$image" 2> /dev/null | tr ' ' '\n' | grep '^[0-9][0-9]*$' > "$work/journal.blocks"
+  blockdiff "$image" "$work/oracle.img" "$work/journal.blocks" || return 1
+
+  rwcheck "$image" > /dev/null || { rwcheck "$image"; return 1; }
+
+  commitfiles "$image" "$before" "$step" "$work" || return 1
+
+  rm -rf "$work"
+  echo "journal gate: the stop at step $step is recovered: the replay of the kernel equals the replay of e2fsck, e2fsck -fn returns 0 and the files are those of the $([ "$step" = 1 ] && echo old || echo committed) state"
+}
+
+# The files of the crash image after the second boot of a stop at STEP: the
+# marker of the first boot, and either the old state (STEP 1) or the changes of
+# `Tests::Commit::makeChanges`.
+commitfiles() {
+  local image=$1 before=$2 step=$3 work=$4
+
+  debugfs -R 'stat /dir/jstarted' "$image" 2> /dev/null | grep -q 'Type: regular' \
+    || { echo "journal gate: /dir/jstarted, which the first boot committed, is gone" >&2; return 1; }
+
+  debugfs -R 'cat /big' "$before" 2> /dev/null > "$work/big.before"
+  debugfs -R 'cat /big' "$image" 2> /dev/null > "$work/big.after"
+
+  if [ "$step" = 1 ]; then
+    cmp -s "$work/big.before" "$work/big.after" || { echo "journal gate: /big changed after a stop at step 1" >&2; return 1; }
+    debugfs -R 'stat /empty' "$image" 2> /dev/null | grep -q 'Type: regular' || { echo "journal gate: /empty is gone after a stop at step 1" >&2; return 1; }
+
+    if debugfs -R 'stat /dir/crashed' "$image" 2>&1 | grep -q 'Type:' || debugfs -R 'stat /dir/crashdir' "$image" 2>&1 | grep -q 'Type:'; then
+      echo "journal gate: the file or the directory of an uncommitted transaction is there" >&2
+      return 1
+    fi
+
+    return 0
+  fi
+
+  debugfs -R 'cat /dir/crashed' "$image" 2> /dev/null > "$work/crashed.bytes"
+  python3 -I - "$work/crashed.bytes" <<'PYTHON' || { echo "journal gate: /dir/crashed is not what the first boot wrote" >&2; return 1; }
+import sys
+
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if data == bytes((i * 3 + 1) & 255 for i in range(8192)) else 1)
+PYTHON
+
+  debugfs -R 'stat /dir/crashdir' "$image" 2> /dev/null | grep -q 'Type: directory' \
+    || { echo "journal gate: /dir/crashdir is not a directory" >&2; return 1; }
+
+  if debugfs -R 'stat /empty' "$image" 2>&1 | grep -q 'Type:'; then
+    echo "journal gate: /empty was not removed" >&2
+    return 1
+  fi
+
+  head -c 8192 "$work/big.before" > "$work/big.head"
+
+  if [ "$(wc -c < "$work/big.after")" -ne 8192 ] || ! cmp -s "$work/big.head" "$work/big.after"; then
+    echo "journal gate: /big is not the first 8192 bytes of what it was" >&2
+    return 1
+  fi
+}
+
+# Runs QEMU (the command after `--`) until the workload of the kill loop prints
+# its first line, waits DELAY seconds more and kills it with SIGKILL: SERIAL-LOG
+# SECONDS DELAY -- QEMU...
+killboot() {
+  local log=$1 seconds=$2 delay=$3
+
+  shift 3
+  [ "${1:-}" = "--" ] || usage
+  shift
+
+  rm -f "$log"
+  "$@" &
+  local pid=$!
+  local waited=0
+
+  while kill -0 "$pid" 2> /dev/null && [ "$waited" -lt $((seconds * 2)) ]; do
+    if grep -q '^commit: kill workload started' "$log" 2> /dev/null; then
+      break
+    fi
+
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+
+  if ! grep -q '^commit: kill workload started' "$log" 2> /dev/null; then
+    kill -KILL "$pid" 2> /dev/null
+    wait "$pid" 2> /dev/null
+    echo "journal gate: the workload did not start within $seconds seconds (see $log)" >&2
+    return 1
+  fi
+
+  sleep "$delay"
+  kill -KILL "$pid" 2> /dev/null
+  wait "$pid" 2> /dev/null
+
+  echo "journal gate: killed QEMU $delay seconds after the workload started: $(grep -c '^commit: kill workload round' "$log") round marks, $(du -k "$log" | cut -f1) KiB of log"
+  return 0
+}
+
+# What the kill left, before any boot: `e2fsck -fy` of a copy replays the
+# journal and finishes the orphan list and repairs nothing else (it prints no
+# `Fix?` and returns 0 or 1). The copy is ORACLE.
+killoracle() {
+  local image=$1 oracle=$2 status
+
+  cp "$image" "$oracle" || return 1
+  e2fsck -fy "$oracle" > "$oracle.log" 2>&1
+  status=$?
+
+  if [ "$status" -gt 1 ] || grep -q 'Fix?' "$oracle.log"; then
+    echo "journal gate: e2fsck -fy on the killed image returned $status and repaired more than the journal and the orphans:" >&2
+    cat "$oracle.log" >&2
+    return 1
+  fi
+
+  echo "journal gate: e2fsck -fy on the killed image repaired nothing besides the journal ($(grep -c 'orphaned inode' "$oracle.log") orphans finished)"
+}
+
+# After the boot that follows a kill: the kernel mounted read-write, read every
+# file of the workload, left an empty journal, a clean RECOVER and `e2fsck -fn`
+# 0, and the free counts, bitmaps and files are those of the oracle.
+killcheck() {
+  local image=$1 oracle=$2 log=$3
+
+  if ! tr -d '\r' < "$log" | grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write$' \
+    || ! tr -d '\r' < "$log" | grep -q '^commit: kill image read, [0-9]* files$'; then
+    echo "journal gate: the boot after the kill did not mount read-write and read the workload's files:" >&2
+    grep '^ext2:\|^commit:\|^vfs:\|panic' "$log" >&2
+    return 1
+  fi
+
+  if tr -d '\r' < "$log" | grep -q '^ext2: orphan list not finished\|panic'; then
+    echo "journal gate: the boot after the kill reports a failure:" >&2
+    grep '^ext2:\|panic' "$log" >&2
+    return 1
+  fi
+
+  rwcheck "$image" > /dev/null || { rwcheck "$image"; return 1; }
+  py statediff "$image" "$oracle" || return 1
+  echo "journal gate: the boot after the kill recovered the image: e2fsck -fn returns 0 and it equals what e2fsck -fy makes"
+}
+
 case $1 in
 cases)
   py cases
   ;;
 orphancases)
   py orphancases
+  ;;
+commitcrashbuild)
+  [ $# -eq 6 ] || usage
+  commitcrashbuild "$2" "$3" "$4" "$5" "$6"
+  ;;
+commitcrashstate)
+  [ $# -eq 4 ] || usage
+  commitcrashstate "$2" "$3" "$4"
+  ;;
+commitcrashcheck)
+  [ $# -eq 6 ] || usage
+  commitcrashcheck "$2" "$3" "$4" "$5" "$6"
+  ;;
+killboot)
+  shift
+  killboot "$@"
+  ;;
+killoracle)
+  [ $# -eq 3 ] || usage
+  killoracle "$2" "$3"
+  ;;
+killcheck)
+  [ $# -eq 4 ] || usage
+  killcheck "$2" "$3" "$4"
   ;;
 orphancrashbuild)
   [ $# -eq 6 ] || usage

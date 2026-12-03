@@ -1,0 +1,359 @@
+//!
+//! # Commit Crash Self-Test
+//!
+//! The two ways the host stops a journaled mount (storage phase S8, task T4),
+//! for `make commitcrashtest` and `make commitkilltest`. Neither runs on any
+//! disk but the image of `make commitreplaytest` (`Tests::Seeded::isCrash`);
+//! `Tests::Commit::runCrash` calls `run` first.
+//!
+//! ## Stop points
+//!
+//! `commitcrashtest` puts a file `/case` in the image, `STEP TAGS`: the stop
+//! point (1 to 4 for the stops of `Ext2::Journal::armStop`, 5 for the middle of
+//! the in-place writes) and the number of tags to a descriptor block (0 for the
+//! default). The first boot makes `/dir/jstarted` and commits it, makes the
+//! changes of `Tests::Commit::makeChanges`, arms the stop and syncs, prints the
+//! number of blocks in the transaction and halts:
+//!
+//! ```text
+//!   commit: crash stop at step S, N blocks in the transaction
+//! ```
+//!
+//! The second boot finds `/dir/jstarted` and checks what the mount left: after
+//! a stop before the commit block (step 1) none of the changes is there, after
+//! any later stop all of them are.
+//!
+//! ```text
+//!   commit: crash image after step S has none of the changes
+//!   commit: crash image after step S has the changes of the committed transaction
+//! ```
+//!
+//! ## Kill loop
+//!
+//! `commitkilltest` boots the image with a second virtio disk whose serial is
+//! `kill`, which makes the kernel start a workload that never ends: in `/kill`
+//! it creates, writes, cuts and removes files (a removal takes several
+//! transactions: the steps of `setStepBlocks` are 3 blocks) and makes and removes
+//! directories, committing every second round. The host kills QEMU at a chosen
+//! moment of it and boots the image again without the second disk; the mount
+//! replays the journal and finishes the orphan list, and the kernel reads every
+//! file of the workload back:
+//!
+//! ```text
+//!   commit: kill workload started
+//!   commit: kill workload round N
+//!   commit: kill image read, F files
+//! ```
+
+import Arch from "@arch";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Fs from "@fs";
+import Virtio from "@virtio";
+import _ from "./commit";
+import _ from "./ext2";
+import _ from "./orphans";
+
+/// The buffers of the workload.
+record CommitCrashState {
+  static mut page: u8[4096];
+  static mut name: u8[8];
+  static mut caseText: u8[64];
+}
+
+namespace Tests::CommitCrash {
+  const BLOCK: u64 = 4096;
+
+  /// The file that names the stop, the marker the first boot leaves, and the
+  /// directory of the kill loop.
+  const CASE: str = "case";
+  const STARTED: str = "jstarted";
+  const KILL_DIRECTORY: str = "kill";
+
+  /// The names of the workload: `k00` to `k11` for files, `d00` to `d11` for
+  /// directories.
+  const SLOTS: u64 = 12;
+
+  /// Blocks a removal frees in one transaction in the workload.
+  const STEP_BLOCKS: u64 = 3;
+
+  /// The stop points a case names.
+  const FIRST_STEP: u64 = 1;
+  const LAST_STEP: u64 = 5;
+
+  /// Runs the case or the loop the image asks for and answers true, or answers
+  /// false when the image asks for neither (`commitreplaytest`). `root` is the
+  /// root of `/disk`, `fs` its file system, which is journaled.
+  function run(root: *mut Fs::Node, fs: *Ext2::FileSystem): boolean {
+    let mut caseNode: *mut Fs::Node = null;
+    let mut killDir: *mut Fs::Node = null;
+    let killDisk: boolean = Tests::Ext2::findDisk("kill") != Virtio::Block::count();
+
+    Arch::Cpu::enableInterrupts();
+    Fs::Vfs::lock();
+
+    let hasCase: boolean = Fs::Vfs::lookup(root, CASE as *u8, 4, &mut caseNode as *mut *mut Fs::Node) == Fs::Vfs::OK;
+    let hasKill: boolean = Fs::Vfs::lookup(root, KILL_DIRECTORY as *u8, 4, &mut killDir as *mut *mut Fs::Node) == Fs::Vfs::OK;
+
+    if (hasCase) {
+      runCase(root, fs, caseNode);
+    } else if (killDisk) {
+      if (!hasKill) {
+        killDir = null;
+      }
+
+      runWorkload(root, fs, killDir);
+    } else if (hasKill) {
+      readWorkload(killDir);
+    } else {
+      Fs::Vfs::unlock();
+      Arch::Cpu::disableInterrupts();
+
+      return false;
+    }
+
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Stop points.
+  // -------------------------------------------------------------------------
+
+  /// The case file `caseNode` names: the first boot stops, the second checks.
+  function runCase(root: *mut Fs::Node, fs: *Ext2::FileSystem, caseNode: *mut Fs::Node): void {
+    let buffer: *mut u8 = &mut CommitCrashState::caseText[0] as *mut u8;
+    let mut copied: u64 = 0;
+    let mut at: u64 = 0;
+    let mut dir: *mut Fs::Node = null;
+    let mut found: *mut Fs::Node = null;
+
+    must(Fs::Vfs::read(caseNode, 0, buffer, 63, &mut copied as *mut u64) == Fs::Vfs::OK && copied > 0, "the case file did not read");
+    *(buffer + copied) = 0;
+
+    let step: u64 = Tests::Orphans::parseNumber(buffer as *u8, &mut at as *mut u64);
+    let tags: u64 = Tests::Orphans::parseNumber(buffer as *u8, &mut at as *mut u64);
+
+    must(step >= FIRST_STEP && step <= LAST_STEP, "the case names a stop that is not 1 to 5");
+    must(Fs::Vfs::lookup(root, "dir" as *u8, 3, &mut dir as *mut *mut Fs::Node) == Fs::Vfs::OK, "the image has no /dir");
+
+    if (Fs::Vfs::lookup(dir, STARTED as *u8, 8, &mut found as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+      checkAfter(root, dir, step);
+      return;
+    }
+
+    stopAt(fs, root, dir, step, tags);
+  }
+
+  /// The first boot: marks the start, makes the changes of the crash image,
+  /// stops their commit after `step` and halts.
+  function stopAt(fs: *Ext2::FileSystem, root: *mut Fs::Node, dir: *mut Fs::Node, step: u64, tags: u64): void {
+    let disk: u64 = (*fs).disk;
+    let mut marker: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(dir, STARTED as *u8, 8, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut marker as *mut *mut Fs::Node) == Fs::Vfs::OK
+      && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the marker of the first boot was not made");
+
+    Tests::Commit::makeChanges(root, dir);
+
+    if (tags != 0) {
+      Ext2::Journal::setTagLimit(disk, tags);
+    }
+
+    let blocks: u64 = Dev::Blocks::dirtyCount(disk);
+
+    Ext2::Journal::armStop(disk, step);
+    must(Fs::Vfs::syncAll() != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == step, "the sync did not stop where the case says");
+
+    Drivers::Console::write("commit: crash stop at step ");
+    Drivers::Console::writeDecimal(step);
+    Drivers::Console::write(", ");
+    Drivers::Console::writeDecimal(blocks);
+    Drivers::Console::writeLine(" blocks in the transaction");
+    Arch::Cpu::haltForever();
+  }
+
+  /// The second boot, after the mount: the changes are not there after a stop
+  /// before the commit block, and are after any later one.
+  function checkAfter(root: *mut Fs::Node, dir: *mut Fs::Node, step: u64): void {
+    let mut found: *mut Fs::Node = null;
+
+    if (step == FIRST_STEP) {
+      must(Fs::Vfs::lookup(dir, Tests::Commit::CRASHED as *u8, 7, &mut found as *mut *mut Fs::Node) == Fs::Vfs::NOT_FOUND, "the file of an uncommitted transaction is there");
+      must(Fs::Vfs::lookup(dir, Tests::Commit::CRASHDIR as *u8, 8, &mut found as *mut *mut Fs::Node) == Fs::Vfs::NOT_FOUND, "the directory of an uncommitted transaction is there");
+      must(Fs::Vfs::lookup(root, "empty" as *u8, 5, &mut found as *mut *mut Fs::Node) == Fs::Vfs::OK, "/empty is gone after an uncommitted removal");
+      must(Fs::Vfs::lookup(root, "big" as *u8, 3, &mut found as *mut *mut Fs::Node) == Fs::Vfs::OK && (*found).size != Tests::Commit::CRASH_BYTES,
+        "/big is cut after an uncommitted truncation");
+
+      Drivers::Console::write("commit: crash image after step ");
+      Drivers::Console::writeDecimal(step);
+      Drivers::Console::writeLine(" has none of the changes");
+      return;
+    }
+
+    must(Fs::Vfs::lookup(dir, Tests::Commit::CRASHED as *u8, 7, &mut found as *mut *mut Fs::Node) == Fs::Vfs::OK, "the file of the committed transaction is not there");
+    Tests::Commit::checkReplayed(root, dir, found);
+
+    Drivers::Console::write("commit: crash image after step ");
+    Drivers::Console::writeDecimal(step);
+    Drivers::Console::writeLine(" has the changes of the committed transaction");
+  }
+
+  // -------------------------------------------------------------------------
+  // Kill loop.
+  // -------------------------------------------------------------------------
+
+  /// The first boot of a round: the workload, for ever. `existing` is `/kill`
+  /// when an earlier round made it.
+  function runWorkload(root: *mut Fs::Node, fs: *Ext2::FileSystem, existing: *mut Fs::Node): void {
+    let mut dir: *mut Fs::Node = existing;
+    let mut round: u64 = 0;
+
+    if (dir == null) {
+      must(Fs::Vfs::create(root, KILL_DIRECTORY as *u8, 4, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut dir as *mut *mut Fs::Node) == Fs::Vfs::OK
+        && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the directory of the workload was not made");
+    }
+
+    Ext2::Journal::setStepBlocks((*fs).disk, STEP_BLOCKS);
+    Drivers::Console::writeLine("commit: kill workload started");
+
+    while (true) {
+      workloadRound(dir, round);
+
+      if (round % 16 == 0) {
+        Drivers::Console::write("commit: kill workload round ");
+        Drivers::Console::writeDecimal(round);
+        Drivers::Console::writeLine("");
+      }
+
+      round += 1;
+    }
+  }
+
+  /// One round: the file of the round's slot is removed when it is there and
+  /// made (1 to 11 pages) when it is not, a neighbour is cut to a page, a
+  /// directory is made or removed, and every second round is committed.
+  function workloadRound(dir: *mut Fs::Node, round: u64): void {
+    let slot: u64 = round % SLOTS;
+    let mut node: *mut Fs::Node = null;
+
+    setName(107, slot);
+
+    if (Fs::Vfs::lookup(dir, nameOf(), 3, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+      must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the workload could not remove a file");
+    } else {
+      makeFile(dir, slot);
+    }
+
+    setName(107, (slot + 5) % SLOTS);
+
+    if (round % 3 == 0 && Fs::Vfs::lookup(dir, nameOf(), 3, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+      must(Fs::Vfs::truncate(node, BLOCK) == Fs::Vfs::OK, "the workload could not cut a file");
+    }
+
+    if (round % 4 == 1) {
+      toggleDirectory(dir, slot);
+    }
+
+    if (round % 2 == 0) {
+      must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the workload could not commit");
+    }
+  }
+
+  /// `/kill/kNN`, `1 + slot * 5 % 11` pages of a pattern.
+  function makeFile(dir: *mut Fs::Node, slot: u64): void {
+    let pages: u64 = 1 + slot * 5 % 11;
+    let page: *mut u8 = &mut CommitCrashState::page[0] as *mut u8;
+    let mut node: *mut Fs::Node = null;
+    let mut index: u64 = 0;
+
+    must(Fs::Vfs::create(dir, nameOf(), 3, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK,
+      "the workload could not create a file");
+
+    while (index < BLOCK) {
+      *(page + index) = ((index + slot) & 255) as u8;
+      index += 1;
+    }
+
+    index = 0;
+
+    while (index < pages) {
+      must(Fs::Vfs::write(node, index * BLOCK, page as *u8, BLOCK) == Fs::Vfs::OK, "the workload could not write a page");
+      index += 1;
+    }
+  }
+
+  /// Makes `/kill/dNN` or, when it is there, removes it.
+  function toggleDirectory(dir: *mut Fs::Node, slot: u64): void {
+    let mut node: *mut Fs::Node = null;
+
+    setName(100, slot);
+
+    if (Fs::Vfs::lookup(dir, nameOf(), 3, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+      must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the workload could not remove a directory");
+      return;
+    }
+
+    must(Fs::Vfs::create(dir, nameOf(), 3, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK,
+      "the workload could not make a directory");
+  }
+
+  /// The name buffer.
+  function nameOf(): *u8 {
+    let text: *mut u8 = &mut CommitCrashState::name[0] as *mut u8;
+
+    return text as *u8;
+  }
+
+  /// The name `letter` and the two digits of `number` in the name buffer.
+  function setName(letter: u64, number: u64): void {
+    CommitCrashState::name[0] = letter as u8;
+    CommitCrashState::name[1] = (48 + number / 10) as u8;
+    CommitCrashState::name[2] = (48 + number % 10) as u8;
+  }
+
+  /// The boot after a kill, once the mount is done: every file of the workload
+  /// reads, to its end, without an error.
+  function readWorkload(dir: *mut Fs::Node): void {
+    let page: *mut u8 = &mut CommitCrashState::page[0] as *mut u8;
+    let mut slot: u64 = 0;
+    let mut files: u64 = 0;
+
+    while (slot < SLOTS) {
+      let mut node: *mut Fs::Node = null;
+
+      setName(107, slot);
+
+      if (Fs::Vfs::lookup(dir, nameOf(), 3, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+        let mut offset: u64 = 0;
+        let mut copied: u64 = 1;
+
+        while (copied > 0) {
+          must(Fs::Vfs::read(node, offset, page, BLOCK, &mut copied as *mut u64) == Fs::Vfs::OK, "a file of the workload did not read");
+          offset += copied;
+        }
+
+        must(offset == (*node).size, "a file of the workload reads less than its size");
+        files += 1;
+      }
+
+      slot += 1;
+    }
+
+    Drivers::Console::write("commit: kill image read, ");
+    Drivers::Console::writeDecimal(files);
+    Drivers::Console::writeLine(" files");
+  }
+
+  /// Prints `what` and panics unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("commit crash self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("commit crash self-test: a check failed");
+    }
+  }
+}

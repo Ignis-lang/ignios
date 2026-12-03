@@ -27,7 +27,13 @@
 # with a journal and extents), `make journaltwobootest` (boots the journaled
 # image twice), `make commitreplaytest` (a transaction the kernel committed
 # and did not checkpoint, which the host's `e2fsck -fy` and the kernel's next
-# mount replay to the same blocks), `make replaytest` (images with a pending
+# mount replay to the same blocks), `make commitcrashtest` (the machine stopped
+# at each point of a commit, in the middle of the in-place writes too, and
+# booted again: a transaction with a commit block is replayed, `e2fsck -fn`
+# returns 0 and the files are those of the committed transactions),
+# `make commitkilltest` (QEMU killed from outside at varied moments of a
+# workload that writes on the journaled disk, then booted again),
+# `make replaytest` (images with a pending
 # jbd2 journal: the kernel replays them at mount, and `e2fsck -fn` accepts what
 # it leaves), `make orphantest` (images whose orphan list the host made: the
 # mount finishes it, or refuses it, and `e2fsck -fy` on a copy is the oracle),
@@ -221,6 +227,21 @@ CRASH_IMAGE := $(BUILD)/crash.img
 CRASH_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(CRASH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
+# `commitcrashtest` and `commitkilltest` (storage S8, T4) use the same image and
+# UUID. COMMIT_CRASH_CASES are `STEP:TAGS:WORKLOAD` for `journalgate.sh
+# commitcrashbuild`: the stop (1 to 4 the steps of a commit, 5 the middle of the
+# in-place writes), the tags to a descriptor block (0 the default) and `escape`
+# for a transaction that logs a block starting with the jbd2 magic. The kill loop
+# starts the kernel with a second disk, whose serial is `kill`, which makes it run
+# a workload for ever; the host kills QEMU KILL_DELAY seconds after the workload
+# says it started, with a delay that is a fixed function of the round number
+# (0.15 to 3.25 s), for KILL_ROUNDS rounds on one image.
+COMMIT_CRASH_CASES ?= 1:0:plain 2:0:plain 5:0:plain 3:0:plain 4:0:plain 2:0:escape 5:0:escape 2:3:plain 3:3:plain
+KILL_ROUNDS ?= 6
+KILL_IMAGE := $(BUILD)/kill.img
+KILL_DISK := -drive if=none,id=kill,file=$(KILL_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=kill,disable-legacy=on,serial=kill
+
 # `replaytest` (storage S8, T1): scripts/journalgate.sh builds one image per
 # case (a pending journal with committed, revoked, escaped, wrapped and
 # uncommitted transactions, and the journals the kernel must refuse), boots
@@ -310,7 +331,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest journalextenttest journaltwobootest commitreplaytest replaytest orphantest orphancrashtest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest journalextenttest journaltwobootest commitreplaytest commitcrashtest commitkilltest replaytest orphantest orphancrashtest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -729,6 +750,67 @@ commitreplaytest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 		|| { cat $(SERIAL_LOG); exit 1; }
 	scripts/journalgate.sh crashcheck $(CRASH_IMAGE) $(CRASH_IMAGE).crashed $(CRASH_IMAGE).before $(SERIAL_LOG) \
 		|| { cat $(SERIAL_LOG); exit 1; }
+
+# Stops the machine at each point of a commit and boots again (storage S8, T4,
+# S4 of the proposal): for each of COMMIT_CRASH_CASES the first boot commits a
+# marker, makes the changes of `commitreplaytest`, stops their commit after the
+# logged blocks (1), after the commit block (2), in the middle of the in-place
+# writes (5), after them (3) or after the journal is marked empty (4) and halts;
+# the host checks the journal and the blocks in place that stop leaves, the
+# second boot's mount replays it (a transaction with a commit block, none
+# without) and the gate requires the kernel's image to be what `e2fsck -fy`
+# makes of a copy of the crashed one, the journal empty, `e2fsck -fn` 0 and the
+# files of the committed transaction (or the old ones after a stop at step 1).
+commitcrashtest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	for spec in $(COMMIT_CRASH_CASES); do \
+		rm -f $(CRASH_IMAGE) $(CRASH_IMAGE).before $(CRASH_IMAGE).crashed $(SERIAL_LOG) $(SERIAL_LOG).crash; \
+		scripts/journalgate.sh commitcrashbuild $(CRASH_IMAGE) $(CRASH_UUID) $(DATA_HASH_SEED) $(DISKROOT) $$spec || exit 1; \
+		cp $(CRASH_IMAGE) $(CRASH_IMAGE).before; \
+		BOOT_PATTERN='^commit: crash stop at step [1-5], [0-9]* blocks in the transaction.\?$$' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(CRASH_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		cp $(SERIAL_LOG) $(SERIAL_LOG).crash; \
+		scripts/journalgate.sh commitcrashstate $(CRASH_IMAGE) $(SERIAL_LOG).crash $$spec || exit 1; \
+		cp $(CRASH_IMAGE) $(CRASH_IMAGE).crashed; \
+		BOOT_PATTERN='^commit: crash image after step [1-5] has \(none of the changes\|the changes of the committed transaction\).\?$$' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(CRASH_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		scripts/journalgate.sh commitcrashcheck $(CRASH_IMAGE) $(CRASH_IMAGE).crashed $(CRASH_IMAGE).before $(SERIAL_LOG) $$spec \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		echo "commitcrashtest: $$spec ok"; \
+	done
+
+# Kills QEMU from outside while a workload writes on the journaled disk
+# (storage S8, T4): KILL_ROUNDS times, on one image, the kernel runs the
+# workload of `Tests::CommitCrash` (files made, written, cut and removed in
+# several transactions, directories, a sync every second round), the host kills
+# QEMU with SIGKILL at a moment that depends only on the round, checks that
+# `e2fsck -fy` on a copy repairs nothing besides replaying the journal and
+# finishing orphans, and boots the image again without the second disk: the
+# mount replays and finishes the orphans, the kernel reads every file back, and
+# the gate requires an empty journal, `e2fsck -fn` 0 and the free counts,
+# bitmaps and files of what `e2fsck -fy` made. `make commitkilltest
+# KILL_ROUNDS=40` runs more rounds.
+commitkilltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(CRASH_IMAGE) $(CRASH_IMAGE).killed $(CRASH_IMAGE).oracle $(CRASH_IMAGE).oracle.log $(SERIAL_LOG) $(KILL_IMAGE)
+	truncate -s 1M $(KILL_IMAGE)
+	scripts/journalgate.sh rwbuild $(CRASH_IMAGE) $(CRASH_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	round=1; \
+	while [ $$round -le $(KILL_ROUNDS) ]; do \
+		delay=$$(awk -v n=$$round 'BEGIN { printf "%.2f", 0.15 + ((n * 7919) % 3100) / 1000 }'); \
+		scripts/journalgate.sh killboot $(SERIAL_LOG) $(HEADLESS_SECONDS) $$delay -- \
+			$(QEMU) $(QEMU_BASE) $(CRASH_DISK) $(KILL_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		cp $(CRASH_IMAGE) $(CRASH_IMAGE).killed; \
+		scripts/journalgate.sh killoracle $(CRASH_IMAGE).killed $(CRASH_IMAGE).oracle || exit 1; \
+		BOOT_PATTERN='^commit: kill image read, [0-9]* files.\?$$' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(CRASH_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		scripts/journalgate.sh killcheck $(CRASH_IMAGE) $(CRASH_IMAGE).oracle $(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		echo "commitkilltest: round $$round ($$delay s) ok"; \
+		round=$$((round + 1)); \
+	done
 
 # Boots every image of scripts/journalgate.sh (storage S8, T1) as the data
 # disk: the journals the kernel replays at mount (committed transactions,
