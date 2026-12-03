@@ -58,6 +58,19 @@
 //! nothing unflushed it sends nothing and returns `OK`. `discard` drops a
 //! block without writing it, for a block the file system has freed.
 //!
+//! ## Held Disks
+//!
+//! `hold(disk, limit)` makes the dirty blocks of a journaled file system's disk
+//! belong to its running transaction (`Ext2::Journal`): the write-back of a
+//! full cache never writes them, so a dirty block of a held disk reaches the
+//! disk in place only through `sync`, which the commit calls as its checkpoint
+//! step after the transaction is in the journal. A miss on a held disk that
+//! finds `limit` dirty blocks of it fails with `FULL`, so a transaction cannot
+//! outgrow the journal or leave the cache without a block to read into;
+//! `dirtyCount` and `dirtyBlocks` tell the commit what the transaction holds,
+//! and `lookup` is `get` for a block that must already be cached. A disk that
+//! is not held behaves as before.
+//!
 //! ## Locking
 //!
 //! One mutex (`Lib::MutexRank::BLOCK_CACHE`, 45) guards every entry. The
@@ -95,6 +108,11 @@ record BlocksState {
 
   /// Per disk: 1 when a block was written and no FLUSH has followed.
   static mut unflushed: u8[4];
+
+  /// Per disk: 1 while its dirty blocks belong to a running transaction, and
+  /// the number of them a miss tolerates.
+  static mut held: u8[4];
+  static mut heldLimit: u64[4];
 
   /// The `clock` value of the entry's last `get`.
   static mut lastUse: u64[256];
@@ -165,6 +183,8 @@ namespace Dev::Blocks {
 
     while (disk < 4) {
       BlocksState::unflushed[disk] = 0;
+      BlocksState::held[disk] = 0;
+      BlocksState::heldLimit[disk] = 0;
       disk += 1;
     }
   }
@@ -191,6 +211,11 @@ namespace Dev::Blocks {
       Sched::Mutex::unlock(lockOf());
       *entry = found;
       return OK;
+    }
+
+    if (BlocksState::held[disk] != 0 && dirtyCountOf(disk) >= BlocksState::heldLimit[disk]) {
+      Sched::Mutex::unlock(lockOf());
+      return FULL;
     }
 
     found = freeEntry();
@@ -253,6 +278,25 @@ namespace Dev::Blocks {
 
     *entry = found;
     return OK;
+  }
+
+  /// `get` for a block that is already cached: true with `*entry` set and one
+  /// more reference, false (and nothing read) when it is not. Never fails the
+  /// way a miss does, which the commit of a journal relies on.
+  function lookup(disk: u64, block: u64, entry: *mut u64): boolean {
+    Sched::Mutex::lock(lockOf());
+
+    let found: u64 = findEntry(disk, block);
+
+    if (found != NO_ENTRY) {
+      BlocksState::hits += 1;
+      take(found);
+      *entry = found;
+    }
+
+    Sched::Mutex::unlock(lockOf());
+
+    return found != NO_ENTRY;
   }
 
   /// Drops one reference `get` gave. Panics when the entry has none.
@@ -330,6 +374,86 @@ namespace Dev::Blocks {
     Sched::Mutex::unlock(lockOf());
 
     return result;
+  }
+
+  /// Makes the dirty blocks of `disk` belong to a running transaction until
+  /// `release`: the write-back of a full cache skips them, and a miss on
+  /// `disk` fails with `FULL` once `limit` of its blocks are dirty. See the
+  /// module header.
+  function hold(disk: u64, limit: u64): void {
+    Sched::Mutex::lock(lockOf());
+    BlocksState::held[disk] = 1;
+    BlocksState::heldLimit[disk] = limit;
+    Sched::Mutex::unlock(lockOf());
+  }
+
+  /// Ends `hold`: the dirty blocks of `disk` are written back as any other.
+  function unhold(disk: u64): void {
+    Sched::Mutex::lock(lockOf());
+    BlocksState::held[disk] = 0;
+    BlocksState::heldLimit[disk] = 0;
+    Sched::Mutex::unlock(lockOf());
+  }
+
+  /// True while `disk` is held.
+  function isHeld(disk: u64): boolean {
+    Sched::Mutex::lock(lockOf());
+    let held: boolean = BlocksState::held[disk] != 0;
+    Sched::Mutex::unlock(lockOf());
+
+    return held;
+  }
+
+  /// The dirty blocks of `disk`.
+  function dirtyCount(disk: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+    let count: u64 = dirtyCountOf(disk);
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
+  }
+
+  /// Writes the numbers of the dirty blocks of `disk` to `out`, ascending, at
+  /// most `capacity` of them, and returns how many there are (which can be
+  /// more than `capacity`: only that many were written).
+  function dirtyBlocks(disk: u64, out: *mut u64, capacity: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+
+    let mut count: u64 = 0;
+    let mut floor: u64 = 0;
+    let mut first: boolean = true;
+
+    while (true) {
+      let mut best: u64 = NO_ENTRY;
+      let mut entry: u64 = 0;
+
+      while (entry < CAPACITY) {
+        if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::disks[entry] == disk
+          && (first || BlocksState::blocks[entry] > floor)) {
+          if (best == NO_ENTRY || BlocksState::blocks[entry] < BlocksState::blocks[best]) {
+            best = entry;
+          }
+        }
+
+        entry += 1;
+      }
+
+      if (best == NO_ENTRY) {
+        break;
+      }
+
+      if (count < capacity) {
+        *(out + count) = BlocksState::blocks[best];
+      }
+
+      count += 1;
+      floor = BlocksState::blocks[best];
+      first = false;
+    }
+
+    Sched::Mutex::unlock(lockOf());
+
+    return count;
   }
 
   /// Drops the block `block` of `disk` from the cache without writing it,
@@ -483,6 +607,22 @@ namespace Dev::Blocks {
     return best;
   }
 
+  /// The dirty entries of `disk`. Under the mutex.
+  function dirtyCountOf(disk: u64): u64 {
+    let mut count: u64 = 0;
+    let mut entry: u64 = 0;
+
+    while (entry < CAPACITY) {
+      if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::disks[entry] == disk) {
+        count += 1;
+      }
+
+      entry += 1;
+    }
+
+    return count;
+  }
+
   /// The dirty entry of `disk` with the lowest block number, or `NO_ENTRY`.
   /// Under the mutex.
   function lowestDirty(disk: u64): u64 {
@@ -523,7 +663,8 @@ namespace Dev::Blocks {
   }
 
   /// Writes every dirty entry without a reference, in ascending block order
-  /// (lowest disk first among equal blocks). Returns `OK` or the first
+  /// (lowest disk first among equal blocks), except the dirty blocks of a held
+  /// disk, which only `sync` writes. Returns `OK` or the first
   /// failure, which leaves that entry dirty. Under the mutex.
   function writeBackUnreferenced(): u64 {
     while (true) {
@@ -531,7 +672,8 @@ namespace Dev::Blocks {
       let mut entry: u64 = 0;
 
       while (entry < CAPACITY) {
-        if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::references[entry] == 0) {
+        if (BlocksState::used[entry] != 0 && BlocksState::dirty[entry] != 0 && BlocksState::references[entry] == 0
+          && BlocksState::held[BlocksState::disks[entry]] == 0) {
           if (best == NO_ENTRY || BlocksState::blocks[entry] < BlocksState::blocks[best]
             || (BlocksState::blocks[entry] == BlocksState::blocks[best] && BlocksState::disks[entry] < BlocksState::disks[best])) {
             best = entry;

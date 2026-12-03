@@ -69,6 +69,7 @@
 //!   ├─ Tests::Writer ...................... ext2 writer: allocators, files ext2/
 //!   ├─ Tests::ExtentWriter ................ extent trees written, cut         ext2/
 //!   ├─ Tests::Journal ..................... jbd2 parsing and replay            ext2/
+//!   ├─ Tests::Commit ...................... jbd2 transactions, the commit      ext2/
 //!   ├─ Fs::Mount::mountData + Tests::Mount  the data disk at /disk, read-write fs/
 //!   ├─ Tests::Eviction .................... disk pages evicted from the cache fs/
 //!   ├─ Tests::DiskProgram::runImages ...... program images of /disk, lazily loaded tests/
@@ -247,11 +248,14 @@ function kmain(): void {
   Tests::Writer::run();
   Tests::ExtentWriter::run();
   Tests::Journal::run();
+  Tests::Commit::run();
 
   // The initramfs tree stays the root; the data disk, when there is one,
   // becomes /disk. Reads sleep on the driver's interrupt, as above.
   Fs::Mount::mountData();
+  Tests::Commit::runCrash();
   Tests::Mount::run();
+  Tests::Commit::runMounted();
   Tests::Eviction::run();
   Tests::DiskProgram::runImages();
   Tests::DiskMapping::runKernel();

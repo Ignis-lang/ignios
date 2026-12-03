@@ -17,8 +17,11 @@
 //! anything else changes, and the VFS then creates, writes, truncates and
 //! removes under `/disk` (see `Fs::Vfs`); one with the `extent` feature is
 //! mounted so and its files and directories are written through their
-//! extent trees. One that has a journal or an unknown read-only compatible
-//! feature is mounted read-only, and every change under it is `READ_ONLY`.
+//! extent trees. One that has a journal the kernel understands (`Ext2::Journal`:
+//! internal, version 2, no checksums) is mounted so too, and every change of
+//! its metadata is a transaction; one whose journal it does not understand, or
+//! that has an unknown read-only compatible feature, is mounted read-only, and
+//! every change under it is `READ_ONLY`.
 //!
 //! ```text
 //!   ext2: journal recovered, T transactions, B blocks written, R blocks revoked
@@ -30,8 +33,8 @@
 //! ```
 //!
 //! The first line is there when the mount replayed a pending jbd2 journal
-//! (`Ext2::Journal`): the image is then mounted read-only, with the journal
-//! reason, as one with a clean journal is. `REASON` is `Ext2::Reader::describe`
+//! (`Ext2::Journal`), before the image is mounted read-write as one with a
+//! clean journal is. `REASON` is `Ext2::Reader::describe`
 //! of the refusal, or of what keeps a mount read-only (a journal, an unknown
 //! read-only compatible feature), or why `/disk` could not be used (`input/output error` when the disk could not be marked
 //! in use). Without a mount, `/disk` does not exist unless the initramfs has

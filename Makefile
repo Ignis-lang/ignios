@@ -20,9 +20,16 @@
 # (reboots, then shuts down; the second boot finds the tree the first wrote on
 # the data disk), `make twobootest` (boots twice on one data disk image; the
 # second boot runs the program the first boot copied with the shell),
-# `make journaltest` (a data disk with a journal mounts read-only and stays
-# unchanged), `make replaytest` (images with a pending jbd2 journal: the
-# kernel replays them at mount, and `e2fsck -fn` accepts what it leaves),
+# `make journaltest` (the seeded tree on an image with a jbd2 journal, which
+# the kernel mounts read-write and journals: every self-test and user program
+# of the default image runs, and the host finds the journal empty and the
+# file system consistent), `make journalextenttest` (the same on an image
+# with a journal and extents), `make journaltwobootest` (boots the journaled
+# image twice), `make commitreplaytest` (a transaction the kernel committed
+# and did not checkpoint, which the host's `e2fsck -fy` and the kernel's next
+# mount replay to the same blocks), `make replaytest` (images with a pending
+# jbd2 journal: the kernel replays them at mount, and `e2fsck -fn` accepts what
+# it leaves),
 # `make compattest` (an image with an htree directory and files that carry
 # extended attributes, which the kernel changes and `e2fsck -fn`
 # accepts), `make extenttest` (the seeded tree on an image made with the
@@ -187,15 +194,28 @@ SCRATCH_ONLY := -drive if=none,id=scratch,file=$(SCRATCH_IMAGE),format=raw \
 BAD_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(BAD_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
-# `journaltest` (storage S5, D10): the same tree on an image with a journal
-# (`has_journal`), which the kernel must mount read-only: the old refusals of
-# every change under /disk, and a disk that is byte for byte unchanged. The
-# image has a file dir/read-only (added after mke2fs, so no seeded inode number
-# moves), which `disktest` takes as the mark of the read-only suite.
+# `journaltest` (storage S8, T2, D10): the seeded tree on an image with a jbd2
+# journal (`has_journal`, 1024 blocks in inode 8), which the kernel mounts
+# read-write and writes through transactions (`Ext2::Journal`). The suites of
+# `run-headless` run on it as they do on the default image, with its own pinned
+# UUID, `Tests::Seeded::JOURNAL_HIGH`, which must match JOURNAL_UUID or the
+# self-tests that need the image skip and the target fails.
+# `journalextenttest` does the same on an image made with extents and a journal
+# (JOURNAL_EXTENT_UUID, `Tests::Seeded::JOURNAL_EXTENT_HIGH`).
 JOURNAL_IMAGE := $(BUILD)/journal.img
-JOURNAL_ROOT := $(BUILD)/diskroot-journal
-JOURNAL_SUM := $(BUILD)/journal.sha256
+JOURNAL_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a66
+JOURNAL_EXTENT_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a67
 JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
+# `commitreplaytest` (storage S8, T2): the journaled image with a UUID of its
+# own, CRASH_UUID, which `Tests::Seeded::CRASH_HIGH` must match. No seeded
+# self-test runs on it: `Tests::Commit::runCrash` makes changes, stops the
+# machine after step 2 of their commit and halts, and the second boot finds
+# them after the replay of the mount.
+CRASH_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a68
+CRASH_IMAGE := $(BUILD)/crash.img
+CRASH_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(CRASH_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
 # `replaytest` (storage S8, T1): scripts/journalgate.sh builds one image per
@@ -263,7 +283,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest replaytest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest journalextenttest journaltwobootest commitreplaytest replaytest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -561,39 +581,123 @@ twobootest: $(IMAGE) $(OVMF_VARS_COPY) scratch datadisk
 	grep -q '^writer: self-test ok' $(SERIAL_LOG)
 	grep -q '^user: disktest passed' $(SERIAL_LOG)
 
-# Boots an image with a journal (D10): the kernel mounts it read-only, the
-# self-tests that need a writable disk skip, disktest's read-only suite gets
-# `-EROFS` for every change (checks 60-85), and the disk is byte for byte what
-# `mke2fs` made and still passes `e2fsck -fn`.
+# Boots the journaled image of `scripts/journalgate.sh rwbuild` (storage S8, T2,
+# D10): the kernel mounts it read-write, journals every change of its metadata
+# and runs the suites of `run-headless` on it. After the boot (ended by the
+# timeout, not a shutdown) the host requires `e2fsck -fn` to return 0, the
+# files the tests left (`diskgate.sh`), and a journal that is empty, with
+# `RECOVER` clear (`journalgate.sh rwcheck`): the last commit was checkpointed.
 journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
-	rm -rf $(JOURNAL_ROOT) $(JOURNAL_IMAGE) $(SERIAL_LOG)
-	cp -R $(DISKROOT) $(JOURNAL_ROOT)
-	E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,has_journal,filetype,sparse_super -U $(DATA_UUID) \
-		-E root_owner=0:0,hash_seed=$(DATA_HASH_SEED) -d $(JOURNAL_ROOT) -F $(JOURNAL_IMAGE) 64M
-	printf 'read-only\n' > $(JOURNAL_ROOT)/read-only.txt
-	printf 'cd /dir\nwrite $(JOURNAL_ROOT)/read-only.txt read-only\n' > $(JOURNAL_ROOT)/debugfs.cmd
-	E2FSPROGS_FAKE_TIME=0 debugfs -w -f $(JOURNAL_ROOT)/debugfs.cmd $(JOURNAL_IMAGE) > /dev/null 2>&1
-	debugfs -R 'stat /dir/read-only' $(JOURNAL_IMAGE) 2> /dev/null | grep -q 'Size: 10'
-	block=$$(debugfs -R 'blocks /hello.txt' $(JOURNAL_IMAGE) 2> /dev/null | tr -d ' ') && test -n "$$block" \
-		&& head -c 4075 /dev/zero | tr '\000' '\252' \
-			| dd of=$(JOURNAL_IMAGE) bs=1 seek=$$((block * 4096 + 21)) conv=notrunc status=none
-	dumpe2fs -h $(JOURNAL_IMAGE) 2> /dev/null | grep -q '^Filesystem features:.*has_journal'
-	scripts/diskgate.sh record $(JOURNAL_IMAGE) $(JOURNAL_SUM)
+	rm -f $(JOURNAL_IMAGE) $(SERIAL_LOG)
+	scripts/journalgate.sh rwbuild $(JOURNAL_IMAGE) $(JOURNAL_UUID) $(DATA_HASH_SEED) $(DISKROOT)
 	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(JOURNAL_DISK) -no-reboot -display none \
 		-serial file:$(SERIAL_LOG) || test $$? -eq 124
 	cat $(SERIAL_LOG)
-	scripts/diskgate.sh check $(JOURNAL_IMAGE) $(JOURNAL_SUM)
-	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-only' $(SERIAL_LOG)
-	grep -q '^writer: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
+	ELF_DIR=$(BUILD)/user scripts/diskgate.sh check $(JOURNAL_IMAGE)
+	scripts/journalgate.sh rwcheck $(JOURNAL_IMAGE)
+	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG)
+	! grep -q '^vfs: /disk is read-only' $(SERIAL_LOG)
+	! grep -q '^ext2: journal recovered' $(SERIAL_LOG)
+	grep -q '^blocks: self-test ok, ' $(SERIAL_LOG)
+	grep -q '^ext2: self-test ok, 11 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG)
+	grep -q '^journal: self-test ok, ' $(SERIAL_LOG)
+	grep -q '^commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit' $(SERIAL_LOG)
+	grep -q '^commit: mounted self-test ok, data on the disk and metadata in the journal after step 1, in place and the journal empty after the commit, no room is IO and writes nothing' $(SERIAL_LOG)
+	grep -q '^mount: self-test ok' $(SERIAL_LOG)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
-	grep -q '^mount: self-test ok, .*create, remove, write, truncate and writable opens refused' $(SERIAL_LOG)
-	grep -q '^disk program: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^disk mapping: self-test skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^user: writable shared mappings of disk files skipped, the data disk mounts read-only' $(SERIAL_LOG)
-	grep -q '^user: disktest passed, -EROFS for every change under /disk' $(SERIAL_LOG)
-	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
-	! grep -q 'read-write' $(SERIAL_LOG)
+	grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG)
+	grep -q '^disk mapping: self-test ok, a page is not writable before its first store' $(SERIAL_LOG)
+	grep -q '^user: writable shared mappings of disk files reach the disk: stores in the direct, single and double indirect ranges' $(SERIAL_LOG)
+	grep -q '^user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk' $(SERIAL_LOG)
+	grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG)
+	grep -q '^user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
+	grep -q '^extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status' $(SERIAL_LOG)
+	grep -q '^writer: self-test ok, allocators, a file through the double indirect range and back to 0, NO_SPACE, 4 groups, directory records, create, mkdir, unlink, rmdir, /dir/kept left' $(SERIAL_LOG)
+
+# Boots the image of `scripts/extentgate.sh build` made with a journal
+# (JOURNAL=1: `has_journal`, so a 1024-block journal in an inode with extents)
+# as `journaltest` boots the indirect one: the kernel mounts it read-write,
+# journals its metadata, and the suites of `extenttest` run on it. The host then
+# requires what `extenttest` requires (`e2fsck -fn` 0, the files the tests left,
+# the extents of the image and of the files the tests grew) and a journal that
+# is empty with `RECOVER` clear.
+journalextenttest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(JOURNAL_IMAGE) $(SERIAL_LOG)
+	JOURNAL=1 scripts/extentgate.sh build $(JOURNAL_IMAGE) $(JOURNAL_EXTENT_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	timeout $(HEADLESS_SECONDS) $(QEMU) $(QEMU_BASE) $(JOURNAL_DISK) -no-reboot -display none \
+		-serial file:$(SERIAL_LOG) || test $$? -eq 124
+	cat $(SERIAL_LOG)
+	DISK_FORMAT=extent ELF_DIR=$(BUILD)/user scripts/diskgate.sh check $(JOURNAL_IMAGE)
+	JOURNAL=1 scripts/extentgate.sh check $(JOURNAL_IMAGE) $(BUILD)/user
+	scripts/journalgate.sh rwcheck $(JOURNAL_IMAGE)
+	grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write' $(SERIAL_LOG)
+	! grep -q '^vfs: /disk is read-only' $(SERIAL_LOG)
+	! grep -q '^ext2: journal recovered' $(SERIAL_LOG)
+	grep -q '^blocks: self-test ok, ' $(SERIAL_LOG)
+	grep -q '^ext2: self-test ok, 11 root entries, hello.txt, dir/sub/note.txt, big and huge through the double indirect block, 4 superblocks refused or read-only' $(SERIAL_LOG)
+	grep -q '^journal: self-test ok, ' $(SERIAL_LOG)
+	grep -q '^commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit' $(SERIAL_LOG)
+	grep -q '^commit: mounted self-test ok, data on the disk and metadata in the journal after step 1, in place and the journal empty after the commit, no room is IO and writes nothing' $(SERIAL_LOG)
+	grep -q '^mount: self-test ok' $(SERIAL_LOG)
+	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
+	grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG)
+	grep -q '^disk mapping: self-test ok, a page is not writable before its first store' $(SERIAL_LOG)
+	grep -q '^user: writable shared mappings of disk files reach the disk: stores in the direct, single and double indirect ranges' $(SERIAL_LOG)
+	grep -q '^user: disktest passed, files and directories created, written, appended, truncated, synced and removed under /disk' $(SERIAL_LOG)
+	grep -q '^user: a page fault that failed on the disk ended the process with SIGBUS (135)' $(SERIAL_LOG)
+	grep -q '^user: programs on /disk ran as those of /bin do: hello and fstest from the image, a copy before' $(SERIAL_LOG)
+	grep -q '^> ' $(SERIAL_LOG)
+	grep -q '^extents: self-test ok, roots, holes, unwritten extents, trees of depth 1 to 5 and every corruption answered with a status' $(SERIAL_LOG)
+	grep -q '^extents: image self-test ok, depth 1 and depth 2 trees, holes and unwritten extents read back from the extent image' $(SERIAL_LOG)
+	grep -q '^extents: writer self-test ok, joins, splits and growth in memory and on the scratch disk to depth 5, cuts, NO_SPACE rolled back' $(SERIAL_LOG)
+	grep -q '^extents: image writer self-test ok, extent inodes created, grown to depth 2 and cut back, unwritten extents, corrupt trees refused, an indirect inode kept' $(SERIAL_LOG)
+	grep -q '^writer: self-test ok, allocators, directory records, create, mkdir, unlink, rmdir on extent inodes, /dir/kept left' $(SERIAL_LOG)
+
+# Boots the journaled image twice, without rebuilding it between the boots
+# (storage S8, T2): `scripts/twoboottest.sh` as `twobootest` runs it, on the
+# image of `journaltest`. The first boot writes the tree through transactions
+# and shuts down (the sync of `shutdown` commits and leaves the journal empty,
+# `RECOVER` clear and the superblock clean); the second mounts an image whose
+# journal is empty, reads back every byte the first wrote, removes it and
+# shuts down. After each boot `e2fsck -fn` returns 0 and
+# `scripts/journalgate.sh rwcheck` finds the journal empty.
+journaltwobootest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(JOURNAL_IMAGE) $(SERIAL_LOG) $(SERIAL_LOG).first
+	scripts/journalgate.sh rwbuild $(JOURNAL_IMAGE) $(JOURNAL_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	JOURNAL_CHECK=1 ELF_DIR=$(BUILD)/user scripts/twoboottest.sh $(SERIAL_LOG) $(HEADLESS_SECONDS) $(JOURNAL_IMAGE) -- \
+		$(QEMU) $(QEMU_BASE) $(JOURNAL_DISK) -display none -serial file:$(SERIAL_LOG)
+	cat $(SERIAL_LOG).first $(SERIAL_LOG) | grep -q '^vfs: mounted ext2 at /disk, 16384 blocks, read-write'
+	grep -q '^writer: self-test ok' $(SERIAL_LOG).first
+	grep -q '^writer: self-test ok' $(SERIAL_LOG)
+	grep -q '^commit: mounted self-test ok' $(SERIAL_LOG).first
+	grep -q '^commit: mounted self-test ok' $(SERIAL_LOG)
+	grep -q '^user: disktest passed' $(SERIAL_LOG)
+
+# A transaction the kernel committed and did not checkpoint, replayed by the
+# host's tools and by the kernel (storage S8, T2, S4 of the proposal in part):
+# the first boot of the image of `journalgate.sh rwbuild` with CRASH_UUID makes
+# changes, stops after step 2 of their commit (`Ext2::Journal::armStop`) and
+# halts; the gate requires `logdump` to read the journal and `e2fsck -fy` on a
+# copy to replay it; the second boot's mount replays it and `journalgate.sh
+# crashcheck` requires the kernel's image to be that copy block for block (but
+# the journal and the superblock fields of the mount), consistent, with the
+# files of the transaction.
+commitreplaytest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	rm -f $(CRASH_IMAGE) $(CRASH_IMAGE).before $(CRASH_IMAGE).crashed $(SERIAL_LOG) $(SERIAL_LOG).crash
+	scripts/journalgate.sh rwbuild $(CRASH_IMAGE) $(CRASH_UUID) $(DATA_HASH_SEED) $(DISKROOT)
+	cp $(CRASH_IMAGE) $(CRASH_IMAGE).before
+	BOOT_PATTERN='^commit: stopped after step 2' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+		$(QEMU) $(QEMU_BASE) $(CRASH_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+		|| { cat $(SERIAL_LOG); exit 1; }
+	cp $(SERIAL_LOG) $(SERIAL_LOG).crash
+	scripts/journalgate.sh crashstate $(CRASH_IMAGE) $(SERIAL_LOG).crash
+	cp $(CRASH_IMAGE) $(CRASH_IMAGE).crashed
+	scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+		$(QEMU) $(QEMU_BASE) $(CRASH_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+		|| { cat $(SERIAL_LOG); exit 1; }
+	scripts/journalgate.sh crashcheck $(CRASH_IMAGE) $(CRASH_IMAGE).crashed $(CRASH_IMAGE).before $(SERIAL_LOG) \
+		|| { cat $(SERIAL_LOG); exit 1; }
 
 # Boots every image of scripts/journalgate.sh (storage S8, T1) as the data
 # disk: the journals the kernel replays at mount (committed transactions,

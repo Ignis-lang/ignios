@@ -120,7 +120,18 @@
 //! | `remove`             | `unlinkFile` or `removeDirectory`; the node (and its dirty pages, not written) goes with the name, also when the failure came after the record was removed |
 //! | `write`              | per page: cache it, `mapBlock` (the block is allocated now, so `ENOSPC` is the write's), copy the bytes, mark it dirty; the size reaches the inode once; a failure after some pages is a short write (`writeAt`); a write that starts past the end first zeroes the old last block from the old size, as a growth by `truncate` does |
 //! | `truncate`           | a cut that would cut a page with the open mark, wholly or in its tail, is `BUSY` and changes nothing (`cutsOpenPage`); otherwise `Ext2::Writer::truncate`, then the cached tail of the last block is zeroed and the pages past the end leave the cache, with their dirty and open marks; a page a region maps stays as a zero page. A growth first zeroes the old last block from the old size (`zeroGrowthTail`) and the cached bytes it covers (`zeroCached`) |
-//! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`) |
+//! | `syncNode`, `syncAll`| dirty pages to their blocks, then the dirty metadata blocks in ascending order and a FLUSH (`Ext2::Writer::sync`); on a journaled disk (`Ext2::Journal`) the dirty pages of every file of the disk, then the commit of the running transaction (`commitDisk`) |
+//!
+//! On a journaled disk (`Ext2::Journal`) the entries that change the disk (`create`,
+//! `remove`, `write`, `truncate` and the first store to a mapped page) also take
+//! care of the running transaction: before one that may allocate blocks, a
+//! commit when what is free is only what the transaction freed
+//! (`reserveBlocks`); after it, a commit when the transaction holds more than its
+//! threshold of dirty blocks (`settleDisk`). Every commit (`commitDisk`, also
+//! `syncNode`, which on such a disk syncs the whole disk) writes the dirty pages
+//! of every file of the disk first, so the file data a transaction depends on is
+//! on the disk before the transaction is (ordered mode). A commit that fails at
+//! the end of an entry is left for the next sync to meet.
 //!
 //! A page of a disk file is dirty when it was written to and not yet written
 //! back: `Fs::Node.dirty` has one byte per cache entry (bit 0 dirty, bit 1
@@ -141,7 +152,8 @@
 //! `NO_CLOCK` (0), and a new file is rw-r--r--, a directory rwxr-xr-x
 //! whatever mode is asked.
 //!
-//! On a read-only mount (a journal, an unknown read-only feature) every
+//! On a read-only mount (a journal the kernel does not write, an unknown
+//! read-only feature) every
 //! change of an `EXT2` node is `READ_ONLY`: `create` of a new name
 //! in a disk directory (an existing name is `EXISTS` first, as on Linux),
 //! `remove`, `write` and `truncate` of a disk node, and in
@@ -538,6 +550,12 @@ namespace Fs::Vfs {
 
   /// The bytes of one page of the page cache: one frame.
   const PAGE_SIZE: u64 = 4096;
+
+  /// What `reserveBlocks` is told a create (a directory block that may grow
+  /// by a block and a tree block) and the map of one page (a data block, an
+  /// indirect or tree blocks) may allocate, besides one block per page.
+  const CREATE_BLOCKS: u64 = 4;
+  const MAP_BLOCKS: u64 = 8;
 
   /// The fewest entries a cache table is allocated with.
   const MIN_CACHE_ENTRIES: u64 = 16;
@@ -1555,16 +1573,19 @@ namespace Fs::Vfs {
     }
 
     let mut block: u64 = 0;
+
+    reserveBlocks(node, MAP_BLOCKS);
+
     let mapped: u64 = Ext2::Writer::mapBlock(fs, inode, page, &mut block as *mut u64);
 
-    if (mapped != Ext2::Writer::OK) {
-      return statusOfDisk(mapped);
+    if (mapped == Ext2::Writer::OK) {
+      markDirty(node, page);
+      markOpen(node, page);
     }
 
-    markDirty(node, page);
-    markOpen(node, page);
+    settleDisk(node);
 
-    return OK;
+    return mapped == Ext2::Writer::OK ? OK : statusOfDisk(mapped);
   }
 
   /// The checks of a writable `MAP_SHARED` mapping of the disk file `node`
@@ -1753,11 +1774,66 @@ namespace Fs::Vfs {
       return OK;
     }
 
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+
+    if ((*fs).journaled) {
+      return commitDisk(fs);
+    }
+
     if (writeBackNode(node) != OK) {
       return IO;
     }
 
     return Ext2::Writer::sync((*node).fileSystem as *Ext2::FileSystem) == Ext2::Writer::OK ? OK : IO;
+  }
+
+  /// The commit of the journaled disk `fs`: the dirty pages of every file
+  /// under `/disk` first, so the file data a transaction depends on is on the
+  /// disk before it is committed (ordered mode; a page a writable shared
+  /// mapping keeps open stays dirty, as in every sync), then the running
+  /// transaction (`Ext2::Writer::sync`). `OK` or `IO`; what was not written
+  /// stays dirty. The lock is held.
+  function commitDisk(fs: *Ext2::FileSystem): u64 {
+    let root: *mut Fs::Node = VfsState::mounted;
+
+    if (root != null && writeBackTree(root) != OK) {
+      return IO;
+    }
+
+    return Ext2::Writer::sync(fs) == Ext2::Writer::OK ? OK : IO;
+  }
+
+  /// Before a change of the disk of `node` that may allocate up to `need`
+  /// blocks: on a journaled disk where what is free is only what the running
+  /// transaction freed, commits it first, so the blocks it freed can be
+  /// allocated. A failed commit is left for the change to meet. The lock is
+  /// held.
+  function reserveBlocks(node: *mut Fs::Node, need: u64): void {
+    if ((*node).backing != EXT2) {
+      return;
+    }
+
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+
+    if ((*fs).journaled && Ext2::Journal::mustCommitFor(fs, need)) {
+      commitDisk(fs);
+    }
+  }
+
+  /// After a change of the disk of `node`: on a journaled disk whose running
+  /// transaction has grown past its threshold, commits it (`commitDisk`), so
+  /// the next change starts with room. A failed commit leaves the transaction
+  /// running and is met again by the next sync. The lock is held.
+  function settleDisk(node: *mut Fs::Node): void {
+    if ((*node).backing != EXT2) {
+      return;
+    }
+
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+
+    if ((*fs).journaled && Ext2::Journal::wantsCommit(fs)) {
+      commitDisk(fs);
+    }
   }
 
   /// `syncNode` for the whole mounted disk: every dirty page under `/disk`,
@@ -2335,7 +2411,13 @@ namespace Fs::Vfs {
     }
 
     if ((*directory).backing == EXT2) {
-      return createOnDisk(directory, name, length, kind, result);
+      reserveBlocks(directory, CREATE_BLOCKS);
+
+      let created: u64 = createOnDisk(directory, name, length, kind, result);
+
+      settleDisk(directory);
+
+      return created;
     }
 
     let node: *mut Fs::Node = newNode(kind, name, length, mode);
@@ -2390,6 +2472,7 @@ namespace Fs::Vfs {
       result = removeFromDisk(node, &mut gone as *mut u64);
 
       if (gone == 0) {
+        settleDisk(parent);
         return result;
       }
     }
@@ -2408,6 +2491,7 @@ namespace Fs::Vfs {
 
     (*parent).childCount -= 1;
     freeNode(node);
+    settleDisk(parent);
 
     return result;
   }
@@ -2530,7 +2614,15 @@ namespace Fs::Vfs {
     }
 
     if ((*node).backing == EXT2) {
-      return writeDisk(node, offset, source, count, done);
+      let pages: u64 = count / PAGE_SIZE + 2;
+
+      reserveBlocks(node, pages + pages / 64 + MAP_BLOCKS);
+
+      let written: u64 = writeDisk(node, offset, source, count, done);
+
+      settleDisk(node);
+
+      return written;
     }
 
     let mut newSize: u64 = (*node).size;
@@ -2583,7 +2675,11 @@ namespace Fs::Vfs {
     }
 
     if ((*node).backing == EXT2) {
-      return truncateDisk(node, length);
+      let cut: u64 = truncateDisk(node, length);
+
+      settleDisk(node);
+
+      return cut;
     }
 
     if (length > (*node).size) {

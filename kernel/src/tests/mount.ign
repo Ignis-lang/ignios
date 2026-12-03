@@ -422,7 +422,10 @@ namespace Tests::Mount {
     must(Virtio::Block::writeCount(disk) >= writes + 2, "a sync of a data page and metadata wrote fewer than two blocks");
     readRaw(disk, block, frame);
     must(sameBytes(rawBytes() as *u8, pattern as *u8, PAGE), "the data page is not on the disk after the sync");
-    must(last != block && last == Dev::Blocks::lastWrittenBlock(),
+    // The last write of a commit is not a block of the cache: the journal
+    // superblock, or for the sync of a shutdown the `RECOVER` flag of the
+    // superblock (the commit's own order, checked by `Tests::Journal`).
+    must(last != block && ((*fs).journaled || last == Dev::Blocks::lastWrittenBlock()),
       "the disk saw a data block after the metadata blocks: a sync must write the data pages first");
 
     if (kind == 2) {

@@ -14,7 +14,7 @@
 //! | `Fs::Files`     | `files.ign`     | descriptor tables and open files, the console   |
 //! | `Fs::Tty`       | `tty.ign`       | line editing of the console: echo, Ctrl+D, wait |
 //! | `Fs::Pipes`     | `pipe.ign`      | pipes: the ring buffer, waits on both ends      |
-//! | `Fs::Mount`     | `mount.ign`     | the ext2 data disk mounted at `/disk`, read-write unless it has a journal |
+//! | `Fs::Mount`     | `mount.ign`     | the ext2 data disk mounted at `/disk`, read-write unless it has a journal the kernel does not understand |
 //!
 //! ## Dependencies
 //!

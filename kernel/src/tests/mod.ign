@@ -27,12 +27,13 @@
 //! | `Tests::Extents`      | `extents.ign`       | the extent tree reader: roots in memory, trees of depth 1 to 5 on the scratch disk, every corruption answered with a status, and on the extent image the files with a depth-1 and a depth-2 tree, holes and unwritten extents |
 //! | `Tests::ExtentWriter` | `extent_writer.ign` | the extent tree writer: joins, splits and growth to depth 5 against a model, cuts, `NO_SPACE` rolled back, unwritten extents, corrupt trees refused, on roots in memory, the scratch disk and the extent image |
 //! | `Tests::Journal`      | `journal.ign`       | the jbd2 reader and replay: big-endian fields, tags, the revoke table, sequence numbers, the journal superblock and every refusal on blocks in memory; replays of small journals on the scratch disk (wrap, escape, revoke, an unfinished transaction, defects found before anything is written) |
+//! | `Tests::Commit`       | `commit.ign`        | the transactions of `Ext2::Journal`: the commit stopped after step 1 and after step 2 as the replay reads it, escape, several descriptor blocks, blocks freed in the transaction, the held disk, a transaction that does not fit; on a journaled mount the data on the disk and the metadata in the journal after step 1, the blocks in place and the journal empty after the commit, no room is `IO` and writes nothing |
 //! | `Tests::Writer`       | `writer.ign`        | the ext2 writer: allocators, inode fields, a file grown through the double indirect range and truncated to 0, `NO_SPACE`, a 4-group layout, directory records, create, mkdir, unlink, rmdir, the subtree `/dir/kept` the host gate checks |
 //! | `Tests::Mount`        | `mount.ign`         | `/disk` through the VFS: lazy directories, reads through the page cache; on a read-write mount create, write, dirty pages, sync (and a failing sync), truncate, holes, links, mkdir and remove agree with the disk, on a read-only one every change is `READ_ONLY`; no block reference or frame leaked |
 //! | `Tests::Eviction`     | `eviction.ign`      | disk pages evicted from the page cache: a lowered limit holds, mapped pages stay, an allocation failure evicts, dirty pages are written back, a failing disk keeps them, 400 MiB read with the default limit |
 //! | `Tests::DiskProgram`  | `disk_program.ign`  | programs on `/disk`: the seeded `hello` and `fstest` and copies run as those of `/bin`, pages read on first touch only, evictable after, a program over a lowered cache limit, the rules of a running program's file, a failed read at the start (EIO) and at a fault (SIGBUS), files that are not programs; two spaces of a disk program share their text frames |
 //! | `Tests::DiskMapping`  | `disk_mapping.ign`  | writable `MAP_SHARED` mappings of disk files: pages not writable before the first store, dirty and open marks, the block of a hole allocated at the fault, a sync keeping open pages dirty, the last writer's end, a cut and eviction under a mapping, the tail past the end; then processes: stores in every block range read back from the disk, every refusal, SIGBUS past the end, past a cut and on a full disk, peers, a held mapping, the shootdown of the first store, a concurrent run on every processor |
-//! | `Tests::Seeded`       | `seeded.ign`        | not a test: whether the data disk is the seeded image or the compat image (their UUIDs), so the writer test, the three above and the disk run of `Tests::User` skip on any other disk |
+//! | `Tests::Seeded`       | `seeded.ign`        | not a test: whether the data disk is the seeded image, one of its twins (extents, a journal, both) or the compat image (their UUIDs), and `isCrash` for the image of `make commitreplaytest`, so the writer test, the three above and the disk run of `Tests::User` skip on any other disk |
 //! | `Tests::Protection`   | `protection.ign`    | SMAP and SMEP stop ring 0 at user pages                    |
 //! | `Tests::Timer`        | `timer.ign`         | ticks arrive                                               |
 //! | `Tests::Context`      | `context.ign`       | the stack switch, the argument, alignment, registers       |
@@ -57,6 +58,7 @@
 
 import _ from "./address_space";
 import _ from "./blocks";
+import _ from "./commit";
 import _ from "./context";
 import _ from "./cpu_local";
 import _ from "./disk_mapping";

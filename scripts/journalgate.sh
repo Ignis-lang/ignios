@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
-# The journal replay gate (storage S8, task T1: decisions D1, D2, D3 and D10).
+# The journal gate (storage S8: T1 decisions D1, D2, D3 and D10, T2 the images
+# and checks of the kernel's own transactions).
 #
 # Usage: journalgate.sh cases
+#        journalgate.sh rwbuild IMAGE UUID HASH-SEED DISKROOT
+#        journalgate.sh rwcheck IMAGE
+#        journalgate.sh crashstate IMAGE SERIAL-LOG
+#        journalgate.sh crashcheck IMAGE CRASHED-IMAGE BEFORE-IMAGE SERIAL-LOG
 #        journalgate.sh build CASE IMAGE UUID HASH-SEED DISKROOT
 #        journalgate.sh boot SERIAL-LOG TIMEOUT-SECONDS -- QEMU-COMMAND...
 #        journalgate.sh check CASE IMAGE SERIAL-LOG
+#
+# `rwbuild` and `rwcheck` serve `make journaltest`, `journaltwobootest` and
+# `journalextenttest`; `crashstate` and `crashcheck` serve `make
+# commitreplaytest` (see the comments of those functions); the rest serves
+# `make replaytest`.
 #
 # The kernel replays the jbd2 journal of an image at mount (`Ext2::Journal`,
 # kernel/src/ext2/journal.ign). Every case is an image of 64 MiB (4 KiB
@@ -81,34 +91,41 @@
 #                 past its block, a revoke block with r_count 5000, a tag for
 #                 block 20000 (past the file system)
 #
-# and the pins of what did not change: `clean` (a journal with nothing in it:
-# read-only, the image unchanged, no write at all), `cleanfeature` (a clean
-# journal with an incompat feature the kernel does not know: read-only as
-# before), `journaldev` (incompat JOURNAL_DEV: still refused) and
-# `nojournal` (an image without has_journal that has RECOVER: still refused with
-# the old reason).
+# and the pins of what did not change: `cleanfeature` (a clean journal with an
+# incompat feature the kernel does not know: read-only as before, the image
+# byte for byte unchanged), `cleanrocompat` (a clean journal the kernel writes,
+# on an image with a read-only-compatible feature it does not know: read-only
+# with that reason, unchanged), `journaldev` (incompat JOURNAL_DEV: still
+# refused) and `nojournal` (an image without has_journal that has RECOVER:
+# still refused with the old reason). `clean` (a journal with nothing in it) is
+# a journal the kernel writes: a read-write mount that changes nothing but the
+# superblock fields of the mount and the journal's blocks.
 #
 # `boot` runs QEMU (the command must send COM1 to SERIAL-LOG and must not
 # claim stdio) until the self-tests that follow the mount have run (the line of
 # `disk mapping: self-test`) or the time ends, then stops it: after the mount the
-# kernel writes nothing to a read-only mount, and the rest of the boot is what
-# `make run-headless` checks.
+# kernel writes nothing to the image (no self-test runs on an image it does not
+# know), and the rest of the boot is what `make run-headless` checks.
 #
 # `check` requires, for a replayed image: `e2fsck -fn` returns 0 without
 # repairs, `dumpe2fs` shows no needs_recovery and a journal start of 0,
 # `logdump` an empty log, the logged blocks byte for byte equal to what was
 # logged (the escaped block with its magic back), the revoked and uncommitted
-# ones as they were, and the kernel's boot lines. As an oracle it replays a copy
-# of IMAGE.before with `e2fsck -fy` and requires the kernel's image to be the
-# same block for block, except in the superblock the bytes of `s_wtime` (48-51)
-# and `s_lastcheck` (64-67): `e2fsck -fy` sets both to the time it ran, which the
-# kernel, that never reads a clock for them, leaves as they were. For the images
-# that must not change: the same bytes as IMAGE.before and the refusal line.
+# ones as they were, and the kernel's boot lines (a read-write mount: the
+# replayed journal is one the kernel writes). As an oracle it replays a copy of
+# IMAGE.before with `e2fsck -fy` and requires the kernel's image to be the same
+# block for block, except the journal's own blocks (the mount's first
+# transaction is written there and the sequence number goes on) and in the
+# superblock the fields of that mount (time and count, state) and the bytes of
+# `s_wtime` (48-51) and `s_lastcheck` (64-67): `e2fsck -fy` sets both to the time
+# it ran, which the kernel, that never reads a clock for them, leaves as they
+# were. For the images that must not change: the same bytes as IMAGE.before and
+# the refusal line.
 
 set -uo pipefail
 
 usage() {
-  echo "usage: journalgate.sh cases | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
+  echo "usage: journalgate.sh cases | rwbuild IMAGE UUID HASH-SEED DISKROOT | rwcheck IMAGE | crashstate IMAGE SERIAL-LOG | crashcheck IMAGE CRASHED BEFORE SERIAL-LOG | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
   exit 2
 }
 
@@ -135,6 +152,7 @@ FS_BLOCKS = 16384
 
 EXT_COMPAT = 92
 EXT_INCOMPAT = 96
+EXT_RO_COMPAT = 100
 EXT_JOURNAL_INUM = 0xE0
 EXT_JOURNAL_DEV = 0xE4
 
@@ -142,6 +160,15 @@ READ_ONLY_LINES = [
     "vfs: mounted ext2 at /disk, 16384 blocks, read-only",
     "vfs: /disk is read-only, the file system has a journal (compat HAS_JOURNAL)",
 ]
+
+# A journal the kernel writes: the mount is read-write, and the mount's own
+# first transaction (the superblock marked in use) is all the kernel writes.
+READ_WRITE_LINES = ["vfs: mounted ext2 at /disk, 16384 blocks, read-write"]
+
+# What that mount changes in block 0, as byte ranges from the start of the
+# superblock: the time and count of the mount (44-53), the state (58-59) and
+# `e2fsck`'s write time and last check (48-51, 64-67).
+MOUNT_FIELDS = [(SUPERBLOCK + 44, SUPERBLOCK + 53), (SUPERBLOCK + 58, SUPERBLOCK + 59), (SUPERBLOCK + 64, SUPERBLOCK + 67)]
 
 REASON = "needs journal recovery and its journal "
 REFUSED = {
@@ -168,8 +195,9 @@ TORN = ["f1desc", "f1revoke", "f1range"]
 SHAPES = ["twodesc", "manyrevoke", "uuidmid"]
 REPLAYED = ["replay", "noflag", "extent", "emptyrecover", "wrapdesc", "wrapdata"] + TORN + SHAPES + ["f2cache"]
 STALE_LINE = "vfs: nothing mounted at /disk, the data disk input/output error"
-UNTOUCHED_MOUNTED = ["clean", "cleanfeature"]
-ALL = REPLAYED + UNTOUCHED_MOUNTED + list(REFUSED)
+CLEAN_WRITABLE = ["clean"]
+UNTOUCHED_MOUNTED = ["cleanfeature", "cleanrocompat"]
+ALL = REPLAYED + CLEAN_WRITABLE + UNTOUCHED_MOUNTED + list(REFUSED)
 
 
 def fail(message):
@@ -568,6 +596,8 @@ def build_case(name, ctx, uuid, seed, root):
         pass
     elif name == "cleanfeature":
         ctx.set_journal(40, 0x10)
+    elif name == "cleanrocompat":
+        ctx.set_ext(EXT_RO_COMPAT, ctx.get_ext(EXT_RO_COMPAT) | 0x10)
     elif name == "external":
         pending(ctx, lambda c: (c.set_ext(EXT_JOURNAL_INUM, 0), c.set_ext(EXT_JOURNAL_DEV, 0x801)))
     elif name == "notfile":
@@ -679,6 +709,64 @@ def block_diff(left, right, allowed):
     return differences
 
 
+def journal_blocks(path):
+    """The disk blocks of the journal inode of the image at `path`."""
+    listing = run(["debugfs", "-R", "blocks <8>", path], check=False)
+    return {int(word) for word in listing.split() if word.isdigit()}
+
+
+def mount_diff(path, other, extra=()):
+    """The blocks where `path` differs from `other`, except the journal's blocks
+    (the mount's first transaction is written there) and the superblock fields
+    of the mount (`MOUNT_FIELDS`, and the byte ranges `extra`)."""
+    skipped = journal_blocks(path)
+    fields = MOUNT_FIELDS + list(extra)
+    differences = []
+    with open(path, "rb") as a, open(other, "rb") as b:
+        index = 0
+        while True:
+            one = a.read(BLOCK)
+            two = b.read(BLOCK)
+            if not one and not two:
+                break
+            if one != two and index not in skipped:
+                bad = [i for i in range(max(len(one), len(two)))
+                       if one[i:i + 1] != two[i:i + 1] and not (index == 0 and any(lo <= i <= hi for lo, hi in fields))]
+                if bad:
+                    differences.append((index, bad[0], len(bad)))
+            index += 1
+    return differences
+
+
+def check_empty_journal(name, path):
+    """The journal of the image is empty and RECOVER is clear."""
+    header = run(["dumpe2fs", "-h", path], check=False)
+    if "needs_recovery" in header:
+        fail("%s: the superblock says needs_recovery" % name)
+    if not re.search(r"^Journal start:\s+0$", header, re.M):
+        fail("%s: the journal is not empty: %s" % (name, header))
+    if "Journal starts at block 0" not in run(["debugfs", "-R", "logdump", path], check=False):
+        fail("%s: logdump does not show an empty journal" % name)
+    if Image(path).u32(0, SUPERBLOCK + EXT_INCOMPAT) & 4:
+        fail("%s: RECOVER is set" % name)
+
+
+def check_clean(name, path, lines):
+    """A clean journal the kernel writes: a read-write mount that changes
+    nothing but the superblock fields of the mount and the journal's own blocks."""
+    check_log(name, lines, READ_WRITE_LINES)
+    if any(line.startswith("ext2: journal recovered") for line in lines):
+        fail("%s: the kernel recovered a journal it had nothing to replay in" % name)
+    if any("read-only" in line for line in lines):
+        fail("%s: a read-only mount" % name)
+    if subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        fail("%s: e2fsck -fn %s does not return 0" % (name, path))
+    check_empty_journal(name, path)
+    differences = mount_diff(path, path + ".before")
+    if differences:
+        fail("%s: the mount changed more than its superblock fields and the journal, in (block, first byte, bytes): %r" % (name, differences[:8]))
+
+
 def check_log(name, lines, expected):
     for line in expected:
         if line not in lines:
@@ -693,7 +781,8 @@ def check_untouched(name, path, lines):
         if any(line.startswith("vfs: mounted") for line in lines):
             fail("%s: the image was mounted" % name)
     else:
-        check_log(name, lines, READ_ONLY_LINES)
+        reason = "vfs: /disk is read-only, the file system has a read-only-compatible feature other than SPARSE_SUPER"
+        check_log(name, lines, [READ_ONLY_LINES[0], reason] if name == "cleanrocompat" else READ_ONLY_LINES)
         if any(line.startswith("ext2: journal recovered") for line in lines):
             fail("%s: the kernel recovered a journal it had nothing to replay in" % name)
         if any("read-write" in line for line in lines):
@@ -710,7 +799,7 @@ def check_replayed(name, path, lines):
         image = Image(path)
 
         stale = name == "f2cache"
-        mount_lines = [STALE_LINE] if stale else READ_ONLY_LINES
+        mount_lines = [STALE_LINE] if stale else READ_WRITE_LINES
         check_log(name, lines, mount_lines + [
             "ext2: journal recovered, %d transactions, %d blocks written, %d blocks revoked" % (transactions, written, revoked)])
         if stale and any(line.startswith("vfs: mounted") for line in lines):
@@ -739,10 +828,8 @@ def check_replayed(name, path, lines):
         oracle = subprocess.run(oracle_command + [os.path.join(work, "oracle.img")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if oracle.returncode != 0:
             fail("%s: %s on a copy of the image before the boot returned %d:\n%s" % (name, " ".join(oracle_command), oracle.returncode, oracle.stdout.decode()))
-        allowed = {0: [(SUPERBLOCK + 48, SUPERBLOCK + 51), (SUPERBLOCK + 64, SUPERBLOCK + 67)]}
-        if stale:
-            allowed[0].append((SUPERBLOCK + 631, SUPERBLOCK + 631))
-        differences = block_diff(path, os.path.join(work, "oracle.img"), allowed)
+        extra = [(SUPERBLOCK + 631, SUPERBLOCK + 631)] if stale else []
+        differences = mount_diff(path, os.path.join(work, "oracle.img"), extra)
         if differences:
             fail("%s: the kernel's image differs from the one e2fsck -fy replays in (block, first byte, bytes): %r" % (name, differences[:8]))
     finally:
@@ -769,6 +856,8 @@ def main(argv):
         lines = log_lines(log)
         if name in REPLAYED:
             check_replayed(name, image, lines)
+        elif name in CLEAN_WRITABLE:
+            check_clean(name, image, lines)
         else:
             check_untouched(name, image, lines)
         print("journal gate: %s ok" % name)
@@ -781,7 +870,9 @@ PYTHON
 }
 
 # Runs QEMU (the command after `--`) until the serial log shows the last
-# self-test that follows the mount or SECONDS pass, then stops it.
+# self-test that follows the mount (the line of `disk mapping: self-test`, or
+# the lines the environment variable BOOT_PATTERN matches, a grep pattern) or
+# SECONDS pass, then stops it.
 boot() {
   local log=$1
   local seconds=$2
@@ -790,13 +881,15 @@ boot() {
   [ "${1:-}" = "--" ] || usage
   shift
 
+  local pattern=${BOOT_PATTERN:-^disk mapping: self-test}
+
   rm -f "$log"
   "$@" &
   local pid=$!
   local waited=0
 
   while kill -0 "$pid" 2> /dev/null && [ "$waited" -lt $((seconds * 2)) ]; do
-    if grep -q '^disk mapping: self-test' "$log" 2> /dev/null; then
+    if grep -q "$pattern" "$log" 2> /dev/null; then
       break
     fi
 
@@ -807,15 +900,239 @@ boot() {
   kill "$pid" 2> /dev/null
   wait "$pid" 2> /dev/null
 
-  if ! grep -q '^disk mapping: self-test' "$log" 2> /dev/null; then
-    echo "journal gate: the boot did not get past the mount in $log within $seconds seconds" >&2
+  if ! grep -q "$pattern" "$log" 2> /dev/null; then
+    echo "journal gate: the boot did not print '$pattern' in $log within $seconds seconds" >&2
     exit 1
   fi
+}
+
+# The image of `make journaltest` (storage S8, T2): the seeded tree of
+# DISKROOT on 64 MiB with 4 KiB blocks, 128-byte inodes, `has_journal` (a
+# 1024-block journal in inode 8, indirect), `filetype` and `sparse_super`, the
+# UUID UUID, as `make datadisk` builds the default image otherwise (bytes
+# 21-4095 of the block of hello.txt are 0xAA). The kernel mounts it
+# read-write and journals its metadata.
+rwbuild() {
+  local image=$1 uuid=$2 seed=$3 root=$4 block
+
+  rm -f "$image"
+  E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,has_journal,filetype,sparse_super -U "$uuid" \
+    -E root_owner=0:0,hash_seed="$seed" -d "$root" -F "$image" 64M || return 1
+  block=$(debugfs -R 'blocks /hello.txt' "$image" 2> /dev/null | tr -d ' ')
+
+  if [ -z "$block" ]; then
+    echo "journal gate: hello.txt has no block in $image" >&2
+    return 1
+  fi
+
+  head -c 4075 /dev/zero | tr '\000' '\252' \
+    | dd of="$image" bs=1 seek=$((block * 4096 + 21)) conv=notrunc status=none || return 1
+  dumpe2fs -h "$image" 2> /dev/null | grep -q '^Filesystem features:.*has_journal' || {
+    echo "journal gate: $image has no journal" >&2
+    return 1
+  }
+  e2fsck -fn "$image" > /dev/null 2>&1 || {
+    echo "journal gate: e2fsck -fn $image failed after the build" >&2
+    return 1
+  }
+}
+
+# After a boot that ended without a shutdown (the timeout): the journal of
+# IMAGE is empty (`s_start` 0, no `needs_recovery`, `RECOVER` clear in the raw
+# superblock, `logdump` finds no log) and `e2fsck -fn` returns 0, so the image
+# is what its last committed transaction left, checkpointed, with nothing to
+# replay.
+rwcheck() {
+  local image=$1 header recover
+
+  header=$(dumpe2fs -h "$image" 2> /dev/null)
+
+  if printf '%s\n' "$header" | grep -q 'needs_recovery'; then
+    echo "journal gate: $image still says needs_recovery" >&2
+    return 1
+  fi
+
+  if ! printf '%s\n' "$header" | grep -q '^Journal start: *0$'; then
+    echo "journal gate: the journal of $image is not empty:" >&2
+    printf '%s\n' "$header" | grep '^Journal' >&2
+    return 1
+  fi
+
+  if ! debugfs -R logdump "$image" 2> /dev/null | grep -q 'Journal starts at block 0'; then
+    echo "journal gate: logdump does not show an empty journal in $image" >&2
+    return 1
+  fi
+
+  recover=$(od -An -tu4 -j $((1024 + 96)) -N4 "$image" | tr -d ' ')
+
+  if [ $((recover & 4)) -ne 0 ]; then
+    echo "journal gate: RECOVER is set in the superblock of $image" >&2
+    return 1
+  fi
+
+  e2fsck -fn "$image" > /dev/null 2>&1 || {
+    echo "journal gate: e2fsck -fn $image does not return 0:" >&2
+    e2fsck -fn "$image" >&2
+    return 1
+  }
+
+  echo "journal gate: $image has an empty journal, RECOVER clear and a consistent file system"
+}
+
+
+# After the first boot of `make commitreplaytest`, which stopped the machine
+# after step 2 of a commit: the image has a transaction in its journal that the
+# host's own tools read without complaint (`dumpe2fs` says needs_recovery,
+# `logdump -a` walks one descriptor block, its blocks and a commit block, and
+# the number of blocks it names is the one the kernel printed).
+crashstate() {
+  local image=$1 log=$2 logged dump tags
+
+  logged=$(tr -d '\r' < "$log" | sed -n 's/^commit: stopped after step 2, \([0-9]*\) blocks are in the journal and not in place$/\1/p')
+
+  if [ -z "$logged" ]; then
+    echo "journal gate: no 'stopped after step 2' line in $log" >&2
+    return 1
+  fi
+
+  if ! dumpe2fs -h "$image" 2> /dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+    echo "journal gate: $image does not say needs_recovery after the stop" >&2
+    return 1
+  fi
+
+  dump=$(debugfs -R 'logdump -a' "$image" 2>&1)
+
+  if printf '%s\n' "$dump" | grep -qi 'error\|corrupt\|invalid\|bad'; then
+    echo "journal gate: logdump complains about the journal the kernel wrote:" >&2
+    printf '%s\n' "$dump" >&2
+    return 1
+  fi
+
+  tags=$(printf '%s\n' "$dump" | grep -c '^  FS block [0-9]* logged at journal block')
+
+  if [ "$tags" != "$logged" ] || ! printf '%s\n' "$dump" | grep -q 'Found expected sequence .*, type 2 (commit block)'; then
+    echo "journal gate: logdump sees $tags logged blocks (the kernel printed $logged) or no commit block:" >&2
+    printf '%s\n' "$dump" >&2
+    return 1
+  fi
+
+  echo "journal gate: logdump reads the transaction the kernel committed: $logged blocks and a commit block"
+}
+
+# After the second boot: IMAGE (the kernel replayed the journal at mount and
+# went on) is what `e2fsck -fy` makes of a copy of CRASHED (the image as the
+# first boot left it), block for block, except the journal's own blocks (the
+# kernel wrote its mount's first transaction there) and the superblock fields
+# that mount changes (time and count of the mount, the state, the write time
+# and last check, which `e2fsck` sets); the journal is empty and RECOVER clear,
+# `e2fsck -fn` returns 0, the boot log says what was replayed and found, and
+# the files of the transaction are what the kernel made of them. (`e2fsck -fy`
+# returns 1 when it replays a journal of an image marked not clean, 0 for a
+# clean one.)
+crashcheck() {
+  local image=$1 crashed=$2 before=$3 log=$4 work logged status
+
+  work=$(mktemp -d) || return 1
+  logged=$(tr -d '\r' < "$log.crash" | sed -n 's/^commit: stopped after step 2, \([0-9]*\) blocks are in the journal and not in place$/\1/p')
+
+  if ! tr -d '\r' < "$log" | grep -q "^ext2: journal recovered, 1 transactions, $logged blocks written, 0 blocks revoked\$" \
+    || ! grep -q '^commit: crash image replayed, ' "$log"; then
+    echo "journal gate: the second boot did not replay one transaction of $logged blocks and find its files:" >&2
+    grep '^ext2:\|^commit:\|^vfs:' "$log" >&2
+    return 1
+  fi
+
+  cp "$crashed" "$work/oracle.img"
+
+  e2fsck -fy "$work/oracle.img" > "$work/oracle.log" 2>&1
+  status=$?
+
+  if [ "$status" -gt 1 ] || ! grep -q 'recovering journal' "$work/oracle.log"; then
+    echo "journal gate: e2fsck -fy on the crashed image returned $status without replaying the journal:" >&2
+    cat "$work/oracle.log" >&2
+    return 1
+  fi
+
+  debugfs -R 'blocks <8>' "$image" 2> /dev/null | tr ' ' '\n' | grep '^[0-9][0-9]*$' > "$work/journal.blocks"
+
+  python3 -I - "$image" "$work/oracle.img" "$work/journal.blocks" <<'PYTHON' || return 1
+import sys
+
+BLOCK = 4096
+SUPERBLOCK = 1024
+allowed = [(SUPERBLOCK + 44, SUPERBLOCK + 53), (SUPERBLOCK + 58, SUPERBLOCK + 59), (SUPERBLOCK + 64, SUPERBLOCK + 67)]
+journal = {int(line) for line in open(sys.argv[3]) if line.strip()}
+differences = []
+
+with open(sys.argv[1], "rb") as kernel, open(sys.argv[2], "rb") as oracle:
+    index = 0
+    while True:
+        one = kernel.read(BLOCK)
+        two = oracle.read(BLOCK)
+        if not one and not two:
+            break
+        if one != two and index not in journal:
+            bad = [i for i in range(max(len(one), len(two)))
+                   if one[i:i + 1] != two[i:i + 1] and not (index == 0 and any(lo <= i <= hi for lo, hi in allowed))]
+            if bad:
+                differences.append((index, bad[0], len(bad)))
+        index += 1
+
+if differences:
+    print("journal gate: the kernel's replay differs from the one e2fsck -fy makes in (block, first byte, bytes): %r" % differences[:8], file=sys.stderr)
+    sys.exit(1)
+print("journal gate: the kernel's replay and e2fsck -fy leave the same blocks, but the journal's and the superblock fields of the mount")
+PYTHON
+
+  rwcheck "$image" > /dev/null || { rwcheck "$image"; return 1; }
+
+  debugfs -R 'cat /dir/crashed' "$image" 2> /dev/null > "$work/crashed.bytes"
+  python3 -I - "$work/crashed.bytes" <<'PYTHON' || { echo "journal gate: /dir/crashed is not what the first boot wrote" >&2; return 1; }
+import sys
+
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if data == bytes((i * 3 + 1) & 255 for i in range(8192)) else 1)
+PYTHON
+
+  debugfs -R 'stat /dir/crashdir' "$image" 2> /dev/null | grep -q 'Type: directory' \
+    || { echo "journal gate: /dir/crashdir is not a directory" >&2; return 1; }
+
+  if debugfs -R 'stat /empty' "$image" 2>&1 | grep -q 'Type:'; then
+    echo "journal gate: /empty was not removed" >&2
+    return 1
+  fi
+
+  debugfs -R 'cat /big' "$before" 2> /dev/null | head -c 8192 > "$work/big.before"
+  debugfs -R 'cat /big' "$image" 2> /dev/null > "$work/big.after"
+
+  if [ "$(wc -c < "$work/big.after")" -ne 8192 ] || ! cmp -s "$work/big.before" "$work/big.after"; then
+    echo "journal gate: /big is not the first 8192 bytes of what it was" >&2
+    return 1
+  fi
+
+  rm -rf "$work"
+  echo "journal gate: the replay of the kernel equals the replay of e2fsck, and the files of the committed transaction are there"
 }
 
 case $1 in
 cases)
   py cases
+  ;;
+rwbuild)
+  [ $# -eq 5 ] || usage
+  rwbuild "$2" "$3" "$4" "$5"
+  ;;
+rwcheck)
+  [ $# -eq 2 ] || usage
+  rwcheck "$2"
+  ;;
+crashstate)
+  [ $# -eq 3 ] || usage
+  crashstate "$2" "$3"
+  ;;
+crashcheck)
+  [ $# -eq 5 ] || usage
+  crashcheck "$2" "$3" "$4" "$5"
   ;;
 build)
   [ $# -eq 6 ] || usage

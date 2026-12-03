@@ -27,6 +27,11 @@
 #                           and 16-17; the disk blocks under the unwritten
 #                           extents hold 0xEE, which must never be read
 #
+# With the environment variable JOURNAL set (storage S8: `make
+# journalextenttest`) `build` adds `has_journal` to the features, so the image
+# has a 1024-block journal in an inode with extents, and `check` expects it in
+# the feature list; nothing else changes (the journal is `journalgate.sh`'s).
+#
 # A data block of those files holds its file block number, 4 bytes little
 # endian, then bytes (block * 131 + i * 7 + 3) & 255 at byte i of the block;
 # a hole and an unwritten extent read as zeros. `Tests::Extents`
@@ -173,7 +178,7 @@ build)
 
   make_files "$work" || exit 1
   rm -f "$image"
-  E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O none,filetype,sparse_super,extent -U "$uuid" \
+  E2FSPROGS_FAKE_TIME=0 mke2fs -q -t ext2 -b 4096 -I 128 -O "none,${JOURNAL:+has_journal,}filetype,sparse_super,extent" -U "$uuid" \
     -E root_owner=0:0,hash_seed="$seed" -d "$root" -F "$image" 64M || exit 1
 
   # `debugfs -f` takes the host files by path, so run it from $work.
@@ -216,7 +221,7 @@ check)
   trap 'rm -rf "$work"' EXIT
 
   features=$(dumpe2fs -h "$image" 2> /dev/null | sed -n 's/^Filesystem features: *//p')
-  [ "$features" = "filetype extent sparse_super" ] || fail "the features of $image are '$features'"
+  [ "$features" = "${JOURNAL:+has_journal }filetype extent sparse_super" ] || fail "the features of $image are '$features'"
   echo "extent gate: features: $features"
 
   # The seeded files have their extents in the root: one extent each (two for

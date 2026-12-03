@@ -25,14 +25,17 @@
 //!   incompat: FILETYPE (0x2) and EXTENTS (0x40); anything else refuses (named reason);
 //!     RECOVER (0x4) refuses too, but `mount` has replayed the journal before it gets here
 //!   ro_compat: any bit but SPARSE_SUPER (0x1) leaves the mount read-only
-//!   compat: HAS_JOURNAL (0x4) leaves it read-only; other bits are ignored
+//!   compat: HAS_JOURNAL (0x4) leaves it read-only (`checkSuperblock`); `mount`
+//!     then lets `Ext2::Journal::open` lift that for a journal the kernel
+//!     writes (`(*fs).journaled`); other bits are ignored
 //!   EXTENTS does not: the kernel reads and writes extent trees (`Ext2::Extents`)
 //! ```
 //!
 //! `readOnlyReason` says what keeps the mount read-only (`REASON_NONE` when
 //! nothing does), and `readOnly` is true exactly then: `Ext2::Writer` writes
-//! only a mount that left it false. A journal is named before another
-//! read-only compatible feature. Reasons are
+//! only a mount that left it false. A journal the kernel does not write
+//! (features it does not know, an external or malformed one) is named before
+//! another read-only compatible feature. Reasons are
 //! `REASON_*` codes; `describe` gives their text.
 //!
 //! ## Inodes
@@ -106,13 +109,18 @@ namespace Ext2 {
     /// `REASON_NONE`, and any mount the checks refused.
     public readOnly: boolean;
 
-    /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL`,
-    /// `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
+    /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL` (a journal
+    /// the kernel does not write), `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
     public readOnlyReason: u64;
 
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
     /// after a successful mount. `Ext2::Reader::describe` names it.
     public reason: u64;
+
+    /// True when the mount writes the file system's journal
+    /// (`Ext2::Journal::open`): its metadata changes are transactions that
+    /// `Ext2::Writer::sync` commits.
+    public journaled: boolean;
 
     /// True when `mount` recovered the journal (replayed it or cleared the
     /// `RECOVER` flag of an empty one) before the checks, with the
@@ -296,6 +304,10 @@ namespace Ext2::Reader {
     let result: u64 = checkSuperblock((Dev::Blocks::data(entry) as *u8) + SUPERBLOCK_OFFSET, diskBlocks, fs);
 
     Dev::Blocks::release(entry);
+
+    if (result == OK && (*fs).readOnlyReason == REASON_JOURNAL) {
+      Ext2::Journal::open(fs);
+    }
 
     if (result == OK && (*recovery).recovered) {
       (*fs).journalRecovered = true;
@@ -775,6 +787,7 @@ namespace Ext2::Reader {
     (*fs).readOnly = true;
     (*fs).readOnlyReason = REASON_NONE;
     (*fs).reason = REASON_NONE;
+    (*fs).journaled = false;
     (*fs).journalRecovered = false;
     (*fs).journalTransactions = 0;
     (*fs).journalBlocks = 0;

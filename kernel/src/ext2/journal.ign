@@ -1,12 +1,15 @@
 //!
 //! # Journal
 //!
-//! The jbd2 journal of an ext4 image (storage phase S8): what the mount does
-//! with a journal that holds transactions, so that an image the kernel (or
-//! Linux, or `debugfs`) left with a pending journal is replayed before
-//! anything reads it. This file reads the journal and replays it; it never
-//! writes a transaction (the kernel's own writes stay unjournaled, and a
-//! mount of a file system with a journal is still read-only).
+//! The jbd2 journal of an ext4 image (storage phase S8). Two parts: what the
+//! mount does with a journal that holds transactions, so that an image the
+//! kernel (or Linux, or `debugfs`) left with a pending journal is replayed
+//! before anything reads it, and the transactions the kernel writes itself:
+//! a file system with a journal it understands is mounted read-write
+//! (`open`), every change of its metadata is held in the block cache until
+//! `commit` logs it as one transaction (the sections "Transactions" and
+//! "Commit" below), and a journal it does not understand keeps the image
+//! read-only.
 //!
 //! ## Format
 //!
@@ -121,11 +124,94 @@
 //! cached when a mount starts and `forget` keeps only referenced or dirty
 //! blocks, of which there are none, so nothing stale survives.
 //!
+//! ## Transactions
+//!
+//! `Ext2::Reader::mount` calls `open` for a file system with `has_journal` once
+//! the journal is empty (after a replay, if there was one). `open` accepts the
+//! journals of the section "What is accepted" whose superblock has `s_start` 0,
+//! keeps a copy of the journal inode and the next sequence number in the slot
+//! of the disk (`Ext2::JournalSlot`), makes the file system writable
+//! (`(*fs).journaled`) and puts the disk's dirty blocks under `hold`
+//! (`Dev::Blocks`): from then on no metadata block of the file system is
+//! written in place before the transaction that holds it is committed, and
+//! the checkpoint step of `commit` is the only write in place.
+//!
+//! There is one running transaction: the metadata blocks dirty in the cache.
+//! Every change of the disk already runs under the VFS lock, so there is no
+//! concurrency inside it. It is committed by `Ext2::Writer::sync` (so by
+//! `sync`, `fsync`, `fdatasync`, the sync before power and `begin`), and by
+//! the VFS at the end of an operation that leaves more than `threshold` dirty
+//! blocks (a quarter of the journal and at most half of the block cache, 128
+//! for the 1024-block journal `mke2fs` makes). The journal never holds more
+//! than one transaction: a commit checkpoints at once, so a commit costs
+//! four FLUSH requests. A transaction is at most `limit` blocks
+//! (`Dev::Blocks::hold`): a miss that finds that many dirty blocks fails with
+//! `FULL`, which is an `IO` failure of the operation that needed the block,
+//! before the operation changes that block; nothing of it was written in
+//! place.
+//!
+//! No revoke records are written: a block freed in the running transaction is
+//! dropped from the cache (`Ext2::Writer::freeBlock` discards it), so it is
+//! never logged, and the journal holds no older copy of it. It is also not
+//! allocated again before that transaction commits (`noteFreed`, `isFrozen`:
+//! one bit per block of the file system, cleared by the commit): file data
+//! written to it first would damage the file that still owns it if the
+//! machine stopped before the commit. A block the transaction allocated itself
+//! has no owner in the last commit, so freeing it does not freeze it
+//! (`noteAllocated` keeps one more bit per block); the rollback of an
+//! allocation that failed halfway frees blocks that way. An operation that could run out of
+//! blocks because of that asks first (`mustCommitFor`) and the VFS commits
+//! when what is free is only what the transaction freed.
+//!
+//! ## Commit
+//!
+//! The order of `commit`, chosen so that Linux and `e2fsck` recover every
+//! state a power cut can leave. The file data of the transaction is already on
+//! the disk (ordered mode: the VFS writes every dirty page before it calls
+//! `commit`):
+//!
+//! ```text
+//!   1  RECOVER set in the ext superblock on the disk and in the cached copy;
+//!      the descriptor blocks and the logged blocks written from `s_first`
+//!      (ascending block order); the journal superblock gets `s_start` =
+//!      `s_first` and `s_sequence`; FLUSH
+//!   2  the commit block; FLUSH
+//!   3  the blocks in place (`Dev::Blocks::sync`, which flushes)
+//!   4  the journal superblock gets `s_start` 0 and the next sequence number;
+//!      FLUSH
+//!   5  RECOVER cleared in the ext superblock, on the disk and in the cache
+//! ```
+//!
+//! `RECOVER` is durable before the commit block is, because Linux wipes the
+//! journal of an image that lacks it. A stop before step 2 leaves a log
+//! without a commit block, which a replay ignores; a stop after it a
+//! transaction a replay applies; a stop after step 4 a clean journal and a
+//! `RECOVER` flag the mount clears. A descriptor block holds up to 508 tags
+//! (the first with the journal's UUID, the rest SAME_UUID); more dirty blocks
+//! than that take more descriptor blocks. A logged block that starts with the
+//! jbd2 magic is logged with its first four bytes zeroed and the ESCAPE flag.
+//! The log positions are resolved through the journal inode before anything
+//! is written, so a failure there leaves the disk as it was. A failure after
+//! the commit block was written (steps 2 to 4) aborts the journal: later
+//! commits fail without writing, since the journal holds a transaction the
+//! kernel can no longer account for, and the next mount replays it. The
+//! dirty blocks stay in the cache.
+//!
+//! ## Test hooks
+//!
+//! `armStop` makes `commit` return `STOPPED` right after a step, leaving the
+//! journal and the disk as that step left them, for the self-tests and for
+//! the boot that lets the host replay a committed transaction itself.
+//! `setTagLimit` lowers the number of tags per descriptor block so that a
+//! self-test on a small disk can write several of them.
+//!
 //! ## Locking
 //!
 //! None of its own: the mount runs once on the boot thread before the VFS
 //! exists, and the functions keep their state in the caller's records and in
-//! frames and heap blocks they free before they return.
+//! frames and heap blocks they free before they return. The state `open`
+//! keeps and `commit` uses is guarded by the VFS lock, as everything that
+//! changes the disk is.
 
 import Boot from "@boot";
 import Dev from "@dev";
@@ -173,9 +259,70 @@ namespace Ext2 {
   }
 }
 
+namespace Ext2 {
+  /// What `Ext2::Journal` keeps of one journaled disk between commits.
+  @cLayout
+  record JournalSlot {
+    /// True from `open` to `close`.
+    public active: boolean;
+
+    /// True after a failure that makes the journal unsafe to write again.
+    public aborted: boolean;
+
+    /// `s_first`, `s_maxlen` and the sequence number the next commit uses.
+    public first: u64;
+    public maxLength: u64;
+    public sequence: u64;
+
+    /// A copy of the journal inode and the journal's UUID (`s_uuid`).
+    public inode: Ext2::Inode;
+    public uuid: u8[16];
+
+    /// The blocks freed since the last commit that the last commit had
+    /// allocated, one bit per block (`frozen`), and how many bits are set; the
+    /// blocks allocated since the last commit, one bit per block (`fresh`, in
+    /// the `frozenBytes` bytes after `frozen`). Null while the slot is not
+    /// active.
+    public frozen: *mut u8;
+    public frozenBytes: u64;
+    public frozenCount: u64;
+
+    /// The dirty blocks that make the VFS commit, and the dirty blocks a
+    /// transaction may hold (`Dev::Blocks::hold`).
+    public threshold: u64;
+    public limit: u64;
+
+    /// Tags per descriptor block (a self-test lowers it).
+    public tagLimit: u64;
+
+    /// The step `commit` stops after (0: none) and the last step it stopped
+    /// after.
+    public stopAfter: u64;
+    public stoppedAt: u64;
+
+    /// Commits finished, blocks logged, descriptor blocks written and
+    /// escaped blocks.
+    public commits: u64;
+    public logged: u64;
+    public descriptors: u64;
+    public escaped: u64;
+  }
+}
+
 /// The bytes `recoverAtMount` checks as a superblock with `RECOVER` ignored.
 record JournalState {
   static mut superblock: u8[1024];
+}
+
+/// The slots of the disks, and the scratch lists of one commit: the dirty
+/// blocks, which of them start with the magic, and where in the disk each log
+/// block goes.
+record JournalRun {
+  static mut slots: Ext2::JournalSlot[4];
+  static mut list: u64[256];
+  static mut escapes: u8[256];
+  static mut places: u64[644];
+  static mut headBlock: u64 = 0;
 }
 
 namespace Ext2::Journal {
@@ -186,6 +333,7 @@ namespace Ext2::Journal {
   const CORRUPT: u64 = Ext2::Reader::CORRUPT;
   const END: u64 = Ext2::Reader::END;
   const NO_MEMORY: u64 = Ext2::Writer::NO_MEMORY;
+  const NO_SPACE: u64 = Ext2::Writer::NO_SPACE;
 
   /// The header of every journal block and the types of those that have one.
   const MAGIC: u64 = 0xC03B3998;
@@ -251,6 +399,23 @@ namespace Ext2::Journal {
 
   /// Multiplier of the revoke table's hash (2^32 divided by the golden ratio).
   const HASH_MULTIPLIER: u64 = 0x9E3779B1;
+
+  /// `commit` stopped by the test hook `armStop`.
+  const STOPPED: u64 = 19;
+
+  /// `s_uuid` of the journal superblock.
+  const SB_UUID: u64 = 48;
+
+  /// Tags a descriptor block holds: its header, the first tag's UUID, then 8
+  /// bytes each.
+  const TAGS_PER_DESCRIPTOR: u64 = (BLOCK_SIZE - HEADER_BYTES - UUID_BYTES) / TAG_BYTES;
+
+  /// The most dirty blocks a transaction can hold (the cache's entries), the
+  /// most log blocks one commit resolves, and the cache entries
+  /// `limitOf` keeps clean for what a change reads.
+  const MAX_DIRTY: u64 = 256;
+  const MAX_PLACES: u64 = 640;
+  const CACHE_HEADROOM: u64 = 32;
 
   /// Brings the journal of the file system on `disk` in order before `mount`
   /// reads it, as the module header says. Returns `OK` when there was nothing
@@ -957,5 +1122,707 @@ namespace Ext2::Journal {
     *(bytes + offset + 1) = ((value >> 16) & 255) as u8;
     *(bytes + offset + 2) = ((value >> 8) & 255) as u8;
     *(bytes + offset + 3) = (value & 255) as u8;
+  }
+
+  /// Stores the low 16 bits of `value` at `bytes + offset`, big endian.
+  function writeBig16(bytes: *mut u8, offset: u64, value: u64): void {
+    *(bytes + offset) = ((value >> 8) & 255) as u8;
+    *(bytes + offset + 1) = (value & 255) as u8;
+  }
+
+  // -------------------------------------------------------------------------
+  // Transactions: see the module header.
+  // -------------------------------------------------------------------------
+
+  /// The slot of `disk`.
+  function slotOf(disk: u64): *mut Ext2::JournalSlot {
+    return (&mut JournalRun::slots as *mut Ext2::JournalSlot) + disk;
+  }
+
+  /// Makes the mount of `fs` a journaled one when it can be: the mount was
+  /// made read-only because of `has_journal` (`REASON_JOURNAL`), and the journal
+  /// is one `isSupported` and `parseSuperblock` accept, is in an inode, is
+  /// empty and the file system needs no recovery. Then `(*fs).readOnly` is
+  /// cleared, `(*fs).journaled` set and the disk's slot filled and held, and it
+  /// answers true. Otherwise the mount stays as `checkSuperblock` left it
+  /// (read-only, with the journal reason), except that a supported journal on an
+  /// image with a read-only-compatible feature the kernel does not know leaves
+  /// that as the reason. Replaces the slot of an earlier mount of the disk.
+  /// Needs interrupts on.
+  function open(fs: *mut Ext2::FileSystem): boolean {
+    close((*fs).disk);
+
+    if ((*fs).readOnlyReason != Ext2::Reader::REASON_JOURNAL) {
+      return false;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      return false;
+    }
+
+    let ready: boolean = openWith(fs, frame);
+
+    Mm::Pmm::freeFrame(frame);
+
+    return ready;
+  }
+
+  /// `open` with the frame it reads the journal superblock into.
+  function openWith(fs: *mut Ext2::FileSystem, frame: u64): boolean {
+    let disk: u64 = (*fs).disk;
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get(disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      return false;
+    }
+
+    let superblock: *u8 = (Dev::Blocks::data(entry) as *u8) + Ext2::Reader::SUPERBLOCK_OFFSET;
+    let inum: u64 = Ext2::Reader::read32(superblock, EXT_JOURNAL_INODE);
+    let external: boolean = inum == 0 || Ext2::Reader::read32(superblock, EXT_JOURNAL_DEVICE) != 0
+      || !isZero(superblock + EXT_JOURNAL_UUID, UUID_BYTES);
+    let recovering: boolean = (Ext2::Reader::read32(superblock, EXT_INCOMPAT) & INCOMPAT_RECOVER) != 0;
+
+    Dev::Blocks::release(entry);
+
+    if (external || recovering) {
+      return false;
+    }
+
+    if (((*fs).featureReadOnlyCompat & ~Ext2::Reader::RO_COMPAT_SPARSE_SUPER) != 0) {
+      (*fs).readOnlyReason = Ext2::Reader::REASON_RO_COMPAT_OTHER;
+      return false;
+    }
+
+    let slot: *mut Ext2::JournalSlot = slotOf(disk);
+    let inode: *mut Ext2::Inode = &mut (*slot).inode as *mut Ext2::Inode;
+    let mut logRecord: Ext2::JournalLog;
+    let log: *mut Ext2::JournalLog = &mut logRecord as *mut Ext2::JournalLog;
+
+    reset(log);
+
+    if (Ext2::Reader::readInode(fs as *Ext2::FileSystem, inum, inode) != OK || !Ext2::Reader::isFile(inode as *Ext2::Inode)
+      || (*inode).size / BLOCK_SIZE < MIN_BLOCKS) {
+      return false;
+    }
+
+    if (readLogBlock(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 0, frame) != OK) {
+      return false;
+    }
+
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let reason: u64 = parseSuperblock(bytes, (*inode).size / BLOCK_SIZE, log);
+
+    if (reason != Ext2::Reader::REASON_NONE || !isSupported(log as *Ext2::JournalLog) || (*log).start != 0) {
+      return false;
+    }
+
+    return start(fs, slot, log as *Ext2::JournalLog, bytes + SB_UUID);
+  }
+
+  /// Fills and activates `slot` for the journal of `*log` (the first block of
+  /// `uuid` is its 16 bytes), whose inode is already in `(*slot).inode`, puts
+  /// the disk under `hold` and makes `fs` writable and journaled. False, with
+  /// nothing changed, when the table of freed blocks cannot be allocated.
+  function start(fs: *mut Ext2::FileSystem, slot: *mut Ext2::JournalSlot, log: *Ext2::JournalLog, uuid: *u8): boolean {
+    let bytes: u64 = ((*fs).blocksCount + 7) / 8;
+    let frozen: *mut u8 = Mm::Heap::allocate(bytes * 2, 16);
+
+    if (frozen == null) {
+      return false;
+    }
+
+    Lib::Mem::fill(frozen, 0, bytes * 2);
+    Lib::Mem::copy(&mut (*slot).uuid[0] as *mut u8, uuid, UUID_BYTES);
+
+    (*slot).first = (*log).first;
+    (*slot).maxLength = (*log).maxLength;
+    (*slot).sequence = (*log).sequence & SEQUENCE_MASK;
+    (*slot).frozen = frozen;
+    (*slot).frozenBytes = bytes;
+    (*slot).frozenCount = 0;
+    (*slot).tagLimit = TAGS_PER_DESCRIPTOR;
+    (*slot).stopAfter = 0;
+    (*slot).stoppedAt = 0;
+    (*slot).aborted = false;
+    (*slot).commits = 0;
+    (*slot).logged = 0;
+    (*slot).descriptors = 0;
+    (*slot).escaped = 0;
+    (*slot).threshold = thresholdOf((*log).maxLength);
+    (*slot).limit = limitOf((*log).maxLength, (*log).first);
+    (*slot).active = true;
+
+    Dev::Blocks::hold((*fs).disk, (*slot).limit);
+
+    (*fs).readOnly = false;
+    (*fs).readOnlyReason = Ext2::Reader::REASON_NONE;
+    (*fs).journaled = true;
+
+    return true;
+  }
+
+  /// Ends the journaling of `disk`: its dirty blocks are written back as any
+  /// other's again and the table of freed blocks is freed. Nothing is written.
+  /// Does nothing when the disk has no active slot.
+  function close(disk: u64): void {
+    let slot: *mut Ext2::JournalSlot = slotOf(disk);
+
+    if (!(*slot).active) {
+      return;
+    }
+
+    Dev::Blocks::unhold(disk);
+    Mm::Heap::free((*slot).frozen);
+
+    (*slot).frozen = null;
+    (*slot).active = false;
+  }
+
+  /// The dirty blocks after which the VFS commits: a quarter of the journal,
+  /// and at most half of the block cache.
+  function thresholdOf(maxLength: u64): u64 {
+    let quarter: u64 = maxLength / 4;
+    let half: u64 = Dev::Blocks::CAPACITY / 2;
+
+    return quarter < half ? quarter : half;
+  }
+
+  /// The dirty blocks a transaction may hold: what the journal can log in one
+  /// descriptor block's worth with its commit block, and the block cache less
+  /// `CACHE_HEADROOM` entries for what a change reads.
+  function limitOf(maxLength: u64, first: u64): u64 {
+    let journal: u64 = maxLength - first - 2;
+    let cache: u64 = Dev::Blocks::CAPACITY - CACHE_HEADROOM;
+
+    return journal < cache ? journal : cache;
+  }
+
+  /// True while `disk` writes a journal.
+  function isActive(disk: u64): boolean {
+    return (*slotOf(disk)).active;
+  }
+
+  /// Commits finished since `open`.
+  function commitCount(disk: u64): u64 {
+    return (*slotOf(disk)).commits;
+  }
+
+  /// Blocks logged by the commits since `open`, descriptor blocks written
+  /// and logged blocks that needed the escape.
+  function loggedCount(disk: u64): u64 {
+    return (*slotOf(disk)).logged;
+  }
+
+  function descriptorCount(disk: u64): u64 {
+    return (*slotOf(disk)).descriptors;
+  }
+
+  function escapedCount(disk: u64): u64 {
+    return (*slotOf(disk)).escaped;
+  }
+
+  /// The sequence number the next commit uses.
+  function nextSequence(disk: u64): u64 {
+    return (*slotOf(disk)).sequence;
+  }
+
+  /// The dirty blocks a transaction may hold, and after which the VFS commits.
+  function limitCount(disk: u64): u64 {
+    return (*slotOf(disk)).limit;
+  }
+
+  function thresholdCount(disk: u64): u64 {
+    return (*slotOf(disk)).threshold;
+  }
+
+  /// True after a failure that stops the journal (see the module header).
+  function isAborted(disk: u64): boolean {
+    return (*slotOf(disk)).aborted;
+  }
+
+  /// Test hook: the next commits return `STOPPED` right after step `step` (1 to
+  /// 4), leaving the journal and the disk as that step left them; 0 turns it
+  /// off.
+  function armStop(disk: u64, step: u64): void {
+    (*slotOf(disk)).stopAfter = step;
+    (*slotOf(disk)).stoppedAt = 0;
+  }
+
+  /// The step the last commit stopped after (0: it did not stop).
+  function stoppedAt(disk: u64): u64 {
+    return (*slotOf(disk)).stoppedAt;
+  }
+
+  /// Test hook: descriptor blocks hold `tags` tags at most (1 to
+  /// `TAGS_PER_DESCRIPTOR`).
+  function setTagLimit(disk: u64, tags: u64): void {
+    (*slotOf(disk)).tagLimit = tags;
+  }
+
+  /// Records that `block` was allocated in the running transaction. `block` is
+  /// inside the file system.
+  function noteAllocated(fs: *Ext2::FileSystem, block: u64): void {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+    let one: u64 = 1;
+    let at: *mut u8 = (*slot).frozen + (*slot).frozenBytes + block / 8;
+
+    *at = (*at as u64 | (one << (block % 8))) as u8;
+  }
+
+  /// Records that `block` was freed in the running transaction. A block the
+  /// transaction itself had allocated was free in the last commit and has
+  /// no owner there, so it can be allocated again at once; any other is not
+  /// allocated again before the next commit, since the last commit still
+  /// has an owner for it. `block` is inside the file system.
+  function noteFreed(fs: *Ext2::FileSystem, block: u64): void {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+    let one: u64 = 1;
+    let mask: u64 = one << (block % 8);
+    let fresh: *mut u8 = (*slot).frozen + (*slot).frozenBytes + block / 8;
+
+    if ((*fresh as u64 & mask) != 0) {
+      *fresh = (*fresh as u64 & ~mask) as u8;
+
+      return;
+    }
+
+    let byte: u64 = *((*slot).frozen + block / 8) as u64;
+
+    if ((byte & mask) == 0) {
+      *((*slot).frozen + block / 8) = (byte | mask) as u8;
+      (*slot).frozenCount += 1;
+    }
+  }
+
+  /// True when `block` was freed in the running transaction.
+  function isFrozen(fs: *Ext2::FileSystem, block: u64): boolean {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+
+    if ((*slot).frozenCount == 0) {
+      return false;
+    }
+
+    let one: u64 = 1;
+
+    return ((*((*slot).frozen + block / 8) as u64) & (one << (block % 8))) != 0;
+  }
+
+  /// The blocks freed in the running transaction.
+  function frozenCount(disk: u64): u64 {
+    return (*slotOf(disk)).frozenCount;
+  }
+
+  /// True when the running transaction holds `threshold` dirty blocks or more.
+  function wantsCommit(fs: *Ext2::FileSystem): boolean {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+
+    return (*slot).active && Dev::Blocks::dirtyCount((*fs).disk) >= (*slot).threshold;
+  }
+
+  /// True when an operation that may need `need` new blocks must find a
+  /// commit first: blocks were freed in the running transaction, so some of
+  /// the blocks the superblock counts free cannot be allocated yet, and what is
+  /// left is less than `need`. A bound, not a promise: it asks for a commit
+  /// that was not needed when `need` is larger than the operation uses.
+  function mustCommitFor(fs: *Ext2::FileSystem, need: u64): boolean {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+
+    if (!(*slot).active || (*slot).frozenCount == 0) {
+      return false;
+    }
+
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get((*fs).disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      return false;
+    }
+
+    let free: u64 = Ext2::Reader::read32((Dev::Blocks::data(entry) as *u8) + Ext2::Reader::SUPERBLOCK_OFFSET,
+      Ext2::Writer::SB_FREE_BLOCKS);
+
+    Dev::Blocks::release(entry);
+
+    return free < (*slot).frozenCount + need;
+  }
+
+  /// Commits the running transaction of `fs`: the steps of the module header.
+  /// `OK` also when nothing is dirty (nothing is written). `IO` for a failed
+  /// request (the disk is untouched before the first write, so the commit can
+  /// be tried again, unless it aborted the journal), `NO_SPACE` when the
+  /// transaction does not fit in the journal (nothing was written), `NO_MEMORY`,
+  /// `STOPPED` for the test hook. The caller wrote the file data first.
+  function commit(fs: *Ext2::FileSystem): u64 {
+    let disk: u64 = (*fs).disk;
+    let slot: *mut Ext2::JournalSlot = slotOf(disk);
+
+    if (!(*slot).active) {
+      return OK;
+    }
+
+    if ((*slot).aborted) {
+      return IO;
+    }
+
+    let list: *mut u64 = &mut JournalRun::list[0] as *mut u64;
+    let count: u64 = Dev::Blocks::dirtyBlocks(disk, list, MAX_DIRTY);
+
+    if (count == 0) {
+      return OK;
+    }
+
+    let descriptors: u64 = (count + (*slot).tagLimit - 1) / (*slot).tagLimit;
+    let needed: u64 = count + descriptors + 1;
+
+    if (count > MAX_DIRTY || needed > (*slot).maxLength - (*slot).first || needed > MAX_PLACES) {
+      return NO_SPACE;
+    }
+
+    let prepared: u64 = prepare(fs, slot, count, needed);
+
+    if (prepared != OK) {
+      return prepared;
+    }
+
+    let first: u64 = Mm::Pmm::allocateFrame();
+    let second: u64 = Mm::Pmm::allocateFrame();
+
+    if (first == Mm::Pmm::NO_FRAME || second == Mm::Pmm::NO_FRAME) {
+      freeFrames(first, second);
+      return NO_MEMORY;
+    }
+
+    let result: u64 = commitSteps(fs, slot, count, descriptors, first, second);
+
+    freeFrames(first, second);
+
+    return result;
+  }
+
+  /// What a commit settles before it writes anything: which dirty blocks
+  /// start with the jbd2 magic, the disk block of each of the `needed` log
+  /// blocks (`places`) and the one of the journal superblock (`headBlock`).
+  function prepare(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, count: u64, needed: u64): u64 {
+    let disk: u64 = (*fs).disk;
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      let mut entry: u64 = 0;
+
+      if (!Dev::Blocks::lookup(disk, JournalRun::list[index], &mut entry as *mut u64)) {
+        return IO;
+      }
+
+      JournalRun::escapes[index] = 0;
+
+      if (readBig32(Dev::Blocks::data(entry) as *u8, 0) == MAGIC) {
+        JournalRun::escapes[index] = 1;
+      }
+
+      Dev::Blocks::release(entry);
+      index += 1;
+    }
+
+    index = 0;
+
+    while (index < needed) {
+      let mapped: u64 = placeOf(fs, slot, (*slot).first + index, &mut JournalRun::places[index] as *mut u64);
+
+      if (mapped != OK) {
+        return mapped;
+      }
+
+      index += 1;
+    }
+
+    return placeOf(fs, slot, 0, &mut JournalRun::headBlock as *mut u64);
+  }
+
+  /// Puts the disk block of journal block `position` in `*block`: `IO` when
+  /// the journal inode does not map it inside the file system.
+  function placeOf(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, position: u64, block: *mut u64): u64 {
+    let mut found: u64 = 0;
+    let mapped: u64 = Ext2::Reader::blockOf(fs, &(*slot).inode as *Ext2::Inode, position, &mut found as *mut u64);
+
+    if (mapped != OK || found == 0 || found >= (*fs).blocksCount) {
+      return IO;
+    }
+
+    *block = found;
+
+    return OK;
+  }
+
+  /// `commit` after its checks, with the two frames it works in.
+  function commitSteps(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, count: u64, descriptors: u64, first: u64,
+    second: u64): u64 {
+    let disk: u64 = (*fs).disk;
+    let sequence: u64 = (*slot).sequence;
+    let needed: u64 = count + descriptors + 1;
+    let mut result: u64 = setRecover(fs, true, second);
+
+    if (result == OK) {
+      result = logBlocks(fs, slot, count, first, second);
+    }
+
+    if (result == OK) {
+      result = markJournal(fs, slot, (*slot).first, sequence, second);
+    }
+
+    if (result == OK) {
+      result = flushDisk(disk);
+    }
+
+    if (result != OK) {
+      return result;
+    }
+
+    if (stopped(slot, 1)) {
+      return STOPPED;
+    }
+
+    result = commitBlock(fs, slot, needed, sequence, first);
+
+    if (result != OK) {
+      (*slot).aborted = true;
+      return result;
+    }
+
+    if (stopped(slot, 2)) {
+      return STOPPED;
+    }
+
+    result = Dev::Blocks::sync(disk) == Dev::Blocks::OK ? OK : IO;
+
+    if (result != OK) {
+      (*slot).aborted = true;
+      return result;
+    }
+
+    if (stopped(slot, 3)) {
+      return STOPPED;
+    }
+
+    result = markJournal(fs, slot, 0, (sequence + 1) & SEQUENCE_MASK, second);
+
+    if (result == OK) {
+      result = flushDisk(disk);
+    }
+
+    if (result != OK) {
+      (*slot).aborted = true;
+      return result;
+    }
+
+    (*slot).sequence = (sequence + 1) & SEQUENCE_MASK;
+    (*slot).commits += 1;
+    (*slot).logged += count;
+    (*slot).descriptors += descriptors;
+
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      (*slot).escaped += JournalRun::escapes[index] as u64;
+      index += 1;
+    }
+
+    Lib::Mem::fill((*slot).frozen, 0, (*slot).frozenBytes * 2);
+    (*slot).frozenCount = 0;
+
+    if (stopped(slot, 4)) {
+      return STOPPED;
+    }
+
+    return setRecover(fs, false, second);
+  }
+
+  /// True, and `stoppedAt` set, when the test hook asks to stop after `step`.
+  function stopped(slot: *mut Ext2::JournalSlot, step: u64): boolean {
+    if ((*slot).stopAfter != step) {
+      return false;
+    }
+
+    (*slot).stoppedAt = step;
+
+    return true;
+  }
+
+  /// Step 1 of the module header, the log blocks: the descriptor blocks, each
+  /// followed by the blocks its tags name, from the first log position.
+  /// `descriptor` and `copy` are the frames it works in.
+  function logBlocks(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, count: u64, descriptor: u64, copy: u64): u64 {
+    let mut index: u64 = 0;
+    let mut done: u64 = 0;
+
+    while (done < count) {
+      let mut batch: u64 = count - done;
+
+      if (batch > (*slot).tagLimit) {
+        batch = (*slot).tagLimit;
+      }
+
+      buildDescriptor(slot, done, batch, descriptor);
+
+      if (writeRaw((*fs).disk, JournalRun::places[index], descriptor) != OK) {
+        return IO;
+      }
+
+      index += 1;
+
+      let mut tag: u64 = 0;
+
+      while (tag < batch) {
+        let logged: u64 = logOne(fs, done + tag, JournalRun::places[index], copy);
+
+        if (logged != OK) {
+          return logged;
+        }
+
+        index += 1;
+        tag += 1;
+      }
+
+      done += batch;
+    }
+
+    return OK;
+  }
+
+  /// Builds in the frame `frame` the descriptor block of `batch` tags for the
+  /// dirty blocks `first` up of the list: the first tag is followed by the
+  /// journal's UUID, the others are SAME_UUID, the last one LAST_TAG.
+  function buildDescriptor(slot: *mut Ext2::JournalSlot, first: u64, batch: u64, frame: u64): void {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+    let mut offset: u64 = HEADER_BYTES;
+    let mut tag: u64 = 0;
+
+    Lib::Mem::fill(bytes, 0, BLOCK_SIZE);
+    writeBig32(bytes, 0, MAGIC);
+    writeBig32(bytes, 4, BLOCK_DESCRIPTOR);
+    writeBig32(bytes, 8, (*slot).sequence);
+
+    while (tag < batch) {
+      let mut flags: u64 = JournalRun::escapes[first + tag] != 0 ? TAG_ESCAPE : 0;
+
+      if (tag + 1 == batch) {
+        flags |= TAG_LAST;
+      }
+
+      if (tag != 0) {
+        flags |= TAG_SAME_UUID;
+      }
+
+      writeBig32(bytes, offset, JournalRun::list[first + tag]);
+      writeBig16(bytes, offset + 4, 0);
+      writeBig16(bytes, offset + 6, flags);
+      offset += TAG_BYTES;
+
+      if (tag == 0) {
+        Lib::Mem::copy(bytes + offset, &(*slot).uuid[0] as *u8, UUID_BYTES);
+        offset += UUID_BYTES;
+      }
+
+      tag += 1;
+    }
+  }
+
+  /// Writes the cached copy of dirty block number `list[index]` to disk block
+  /// `place`, zeroing its first four bytes when it starts with the magic
+  /// (the copy goes through the frame `copy`; the cache keeps the block as it is).
+  function logOne(fs: *Ext2::FileSystem, index: u64, place: u64, copy: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (!Dev::Blocks::lookup((*fs).disk, JournalRun::list[index], &mut entry as *mut u64)) {
+      return IO;
+    }
+
+    let mut source: u64 = Dev::Blocks::frame(entry);
+
+    if (JournalRun::escapes[index] != 0) {
+      Lib::Mem::copy(Boot::Hhdm::toVirtual(copy), Dev::Blocks::data(entry) as *u8, BLOCK_SIZE);
+      writeBig32(Boot::Hhdm::toVirtual(copy), 0, 0);
+      source = copy;
+    }
+
+    let result: u64 = writeRaw((*fs).disk, place, source);
+
+    Dev::Blocks::release(entry);
+
+    return result;
+  }
+
+  /// Step 2: the commit block of `sequence` at log position `needed - 1`,
+  /// then a FLUSH.
+  function commitBlock(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, needed: u64, sequence: u64, frame: u64): u64 {
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    Lib::Mem::fill(bytes, 0, BLOCK_SIZE);
+    writeBig32(bytes, 0, MAGIC);
+    writeBig32(bytes, 4, BLOCK_COMMIT);
+    writeBig32(bytes, 8, sequence);
+
+    if (writeRaw((*fs).disk, JournalRun::places[needed - 1], frame) != OK) {
+      return IO;
+    }
+
+    return flushDisk((*fs).disk);
+  }
+
+  /// Writes `s_start` and `s_sequence` to the journal superblock (its disk
+  /// block is `headBlock`, which `prepare` set), keeping every other byte.
+  /// `frame` is scratch. `start` is `s_first` or 0.
+  function markJournal(fs: *Ext2::FileSystem, slot: *mut Ext2::JournalSlot, start: u64, sequence: u64, frame: u64): u64 {
+    let block: u64 = JournalRun::headBlock;
+    let read: u64 = readRaw((*fs).disk, block, frame);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    writeBig32(bytes, SB_SEQUENCE, sequence);
+    writeBig32(bytes, SB_START, start);
+
+    return writeRaw((*fs).disk, block, frame);
+  }
+
+  /// Sets or clears `RECOVER` in the ext superblock on the disk (read, change
+  /// the bit, write block 0 straight) and in the cached copy of block 0, which
+  /// is left as dirty as it was. `frame` is scratch.
+  function setRecover(fs: *Ext2::FileSystem, on: boolean, frame: u64): u64 {
+    let disk: u64 = (*fs).disk;
+    let read: u64 = readRaw(disk, 0, frame);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let stored: *mut u8 = Boot::Hhdm::toVirtual(frame) + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    Ext2::Writer::write32(stored, EXT_INCOMPAT, withRecover(Ext2::Reader::read32(stored as *u8, EXT_INCOMPAT), on));
+
+    let written: u64 = writeRaw(disk, 0, frame);
+
+    if (written != OK) {
+      return written;
+    }
+
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::lookup(disk, 0, &mut entry as *mut u64)) {
+      let cached: *mut u8 = Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+      Ext2::Writer::write32(cached, EXT_INCOMPAT, withRecover(Ext2::Reader::read32(cached as *u8, EXT_INCOMPAT), on));
+      Dev::Blocks::release(entry);
+    }
+
+    return OK;
+  }
+
+  /// The incompatible feature word `word` with `RECOVER` set or cleared.
+  function withRecover(word: u64, on: boolean): u64 {
+    return on ? (word | INCOMPAT_RECOVER) : (word & ~INCOMPAT_RECOVER);
   }
 }

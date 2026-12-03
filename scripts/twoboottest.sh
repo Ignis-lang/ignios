@@ -34,6 +34,13 @@
 # back `/dir/ext` and `/dir/kept` from the disk, panics on a differing byte,
 # removes them and writes them again.
 #
+# On the journaled image of `make journaltwobootest` (the environment variable
+# JOURNAL_CHECK is set) the kernel writes transactions, and after each boot
+# `scripts/journalgate.sh rwcheck` also requires the journal to be empty, with
+# `RECOVER` clear: the shutdown's last commit was checkpointed. The second
+# boot starts from an image whose journal is empty and reads back what the first
+# boot wrote through it.
+#
 # Usage: scripts/twoboottest.sh <serial-log> <timeout-seconds> <data-image> -- <qemu command...>
 #
 # The QEMU command must log COM1 to <serial-log>, must not claim stdio (this
@@ -56,12 +63,20 @@ shift 4
 
 gate=$(dirname "$0")/diskgate.sh
 extent_gate=$(dirname "$0")/extentgate.sh
+journal_gate=$(dirname "$0")/journalgate.sh
 elfs=${ELF_DIR:-$(dirname "$0")/../build/user}
 
 # The checks of the extent image, after a boot, when there is one.
 check_extents() {
   if [ "${DISK_FORMAT:-indirect}" = extent ]; then
     "$extent_gate" check "$image" "$elfs"
+  fi
+}
+
+# The check of the journaled image, after a boot, when there is one.
+check_journal() {
+  if [ -n "${JOURNAL_CHECK:-}" ]; then
+    "$journal_gate" rwcheck "$image"
   fi
 }
 
@@ -187,6 +202,7 @@ boot_once first '^disktest: the tree for the next boot is written and synced'
 "$gate" check-persist "$image"
 "$gate" clean "$image"
 check_extents
+check_journal
 mv "$serial_log" "$serial_log.first"
 
 boot_once second '^disktest: the tree of the previous boot was on the disk, every byte matched'
@@ -204,5 +220,6 @@ fi
 "$gate" check "$image"
 "$gate" clean "$image"
 check_extents
+check_journal
 
 echo "twoboottest: ok, the second boot found the tree the first wrote, byte for byte, and removed it, and ran the program the first boot copied with the shell; e2fsck -fn returned 0 and the superblock was clean after each"

@@ -19,15 +19,21 @@
 //! ## Read-Write Mount
 //!
 //! `Ext2::Reader::mount` leaves `readOnly` false when `readOnlyReason` is
-//! `REASON_NONE`; `has_journal` or an unknown read-only-compatible
-//! feature keeps the mount read-only. Every function here that changes the disk but
-//! `begin`'s checks trusts the caller to have mounted read-write; `begin`
-//! refuses a read-only mount with `READ_ONLY`.
+//! `REASON_NONE`; a `has_journal` the kernel does not write (`Ext2::Journal`)
+//! or an unknown read-only-compatible feature keeps the mount read-only. Every
+//! function here that changes the disk but `begin`'s checks trusts the caller
+//! to have mounted read-write; `begin` refuses a read-only mount with
+//! `READ_ONLY`.
 //!
 //! `begin` writes the superblock state "not valid" to the disk at once,
 //! counts the mount (`s_mnt_count`, `s_mtime`) and so is the first write of
 //! a mount. `sync` writes every dirty block (`Dev::Blocks::sync`) and leaves
-//! the state not valid: that is what `sync`, `fsync` and `fdatasync` do.
+//! the state not valid: that is what `sync`, `fsync` and `fdatasync` do. On a
+//! journaled mount (`(*fs).journaled`) `sync` is the commit of the running
+//! transaction (`Ext2::Journal::commit`) and nothing else writes a metadata
+//! block in place: the dirty blocks are logged first, and the file data the
+//! transaction depends on is the caller's to write before `sync` (the VFS
+//! does, for every file of the disk).
 //! `syncAndMarkValid` is the sync of a shutdown or reboot: everything else
 //! first, then the state "valid", then the superblock again. Call it last:
 //! the writer does not mark the state not valid again after a change.
@@ -43,6 +49,11 @@
 //! nothing. The backup superblocks and descriptor copies are not updated.
 //!
 //! ## Allocators
+//!
+//! On a journaled mount a block freed in the running transaction is not
+//! allocated again before that transaction commits (`Ext2::Journal::isFrozen`):
+//! `allocateBlock` and `allocateNear` skip it as if its bit were set, unless
+//! the transaction itself allocated it (`Ext2::Journal::noteAllocated`).
 //!
 //! ```text
 //!   allocateBlock(fs, goal, &block)   first clear bit of the goal's group, then the
@@ -150,7 +161,10 @@
 //! consistent, but not at every instant on the disk: a crash in the middle of a
 //! sync, or while a full cache writes back, can leave what the order was meant to
 //! prevent (the verifier's 22 kills left only an `i_blocks` too high and blocks marked
-//! used). That is the limit until the journal (phase S8 of the proposal).
+//! used). That is the limit of a mount without a journal: on a journaled mount
+//! no metadata block reaches the disk in place before the transaction that holds
+//! it is committed, and the commit's own order (`Ext2::Journal`) is what a power
+//! cut meets.
 //!
 //! ## Results
 //!
@@ -264,6 +278,10 @@ namespace Ext2::Writer {
   /// (`writeData`). The superblock state stays as it is. `IO` when a write
   /// or the flush fails; what was not written stays dirty or unflushed.
   function sync(fs: *Ext2::FileSystem): u64 {
+    if ((*fs).journaled) {
+      return syncJournaled(fs);
+    }
+
     if (Dev::Blocks::sync((*fs).disk) != Dev::Blocks::OK) {
       return IO;
     }
@@ -277,6 +295,36 @@ namespace Ext2::Writer {
     }
 
     WriterState::dataUnflushed[(*fs).disk] = 0;
+
+    return OK;
+  }
+
+  /// `sync` of a journaled mount: the commit when a transaction is running
+  /// (its first FLUSH covers the file data written so far), otherwise only the
+  /// FLUSH of unflushed file data. `IO` for any failure, also `NO_SPACE` and
+  /// `STOPPED` of the commit.
+  function syncJournaled(fs: *Ext2::FileSystem): u64 {
+    let disk: u64 = (*fs).disk;
+
+    if (Dev::Blocks::dirtyCount(disk) != 0) {
+      if (Ext2::Journal::commit(fs) != OK) {
+        return IO;
+      }
+
+      WriterState::dataUnflushed[disk] = 0;
+
+      return OK;
+    }
+
+    if (WriterState::dataUnflushed[disk] != 0 && Virtio::Block::hasFlush(disk)) {
+      if (Virtio::Block::flush(disk) != Virtio::Block::OK) {
+        return IO;
+      }
+
+      WriterState::flushes += 1;
+    }
+
+    WriterState::dataUnflushed[disk] = 0;
 
     return OK;
   }
@@ -420,6 +468,10 @@ namespace Ext2::Writer {
 
     if (result == OK) {
       Dev::Blocks::discard((*fs).disk, block);
+
+      if ((*fs).journaled) {
+        Ext2::Journal::noteFreed(fs, block);
+      }
     }
 
     return result;
@@ -1213,7 +1265,12 @@ namespace Ext2::Writer {
       limit = (*fs).blocksPerGroup;
     }
 
-    let bit: u64 = findClear(bytes as *u8, 0, limit);
+    let mut bit: u64 = findClear(bytes as *u8, 0, limit);
+
+    while (bit < limit && isHeldBack(fs, group * (*fs).blocksPerGroup + bit)) {
+      bit = findClear(bytes as *u8, bit + 1, limit);
+    }
+
     let mut result: u64 = NO_SPACE;
 
     if (bit < limit) {
@@ -1223,6 +1280,10 @@ namespace Ext2::Writer {
         setBit(bytes, bit);
         Dev::Blocks::markDirty(entry);
         *block = group * (*fs).blocksPerGroup + bit;
+
+        if ((*fs).journaled) {
+          Ext2::Journal::noteAllocated(fs, *block);
+        }
       }
     }
 
@@ -1231,8 +1292,15 @@ namespace Ext2::Writer {
     return result;
   }
 
+  /// True when `block` was freed in the running transaction of a journaled
+  /// mount and so must not be allocated before it commits.
+  function isHeldBack(fs: *Ext2::FileSystem, block: u64): boolean {
+    return (*fs).journaled && Ext2::Journal::isFrozen(fs, block);
+  }
+
   /// Allocates block `goal`, which is inside the file system, when its bit
-  /// is clear; `NO_SPACE` when it is set (nothing changes).
+  /// is clear and it is not held back (`isHeldBack`); `NO_SPACE` when it is
+  /// not (nothing changes).
   function allocateExact(fs: *Ext2::FileSystem, goal: u64): u64 {
     let group: u64 = goal / (*fs).blocksPerGroup;
     let bit: u64 = goal % (*fs).blocksPerGroup;
@@ -1253,12 +1321,16 @@ namespace Ext2::Writer {
     let bytes: *mut u8 = Dev::Blocks::data(entry);
     let mut result: u64 = NO_SPACE;
 
-    if (!bitIsSet(bytes as *u8, bit)) {
+    if (!bitIsSet(bytes as *u8, bit) && !isHeldBack(fs, goal)) {
       result = adjust(fs, group, GD_FREE_BLOCKS, SB_FREE_BLOCKS, 1, false);
 
       if (result == OK) {
         setBit(bytes, bit);
         Dev::Blocks::markDirty(entry);
+
+        if ((*fs).journaled) {
+          Ext2::Journal::noteAllocated(fs, goal);
+        }
       }
     }
 

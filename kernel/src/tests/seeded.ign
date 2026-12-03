@@ -2,9 +2,9 @@
 //! # Seeded Image Check
 //!
 //! Tells whether the data disk is the seeded image the Makefile builds
-//! (storage S4, decision D10), its twin made with extents, or the
-//! compatibility image of `make compattest` (storage S5, decision D21), so
-//! the self-tests that expect the contents of one run only on it.
+//! (storage S4, decision D10), its twins made with extents or with a journal,
+//! or the compatibility image of `make compattest` (storage S5, decision D21),
+//! so the self-tests that expect the contents of one run only on it.
 //!
 //! ## Overview
 //!
@@ -22,6 +22,19 @@
 //! Makefile, `6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a64`. `isSeeded` is true for
 //! it too, since the tests that expect the seeded files run there, and
 //! `isExtent` tells it apart.
+//!
+//! The images of `make journaltest` and `make journalextenttest` (storage S8)
+//! hold the same tree with a jbd2 journal (`has_journal`, 1024 blocks), the
+//! first indirect and the second made with extents, with UUIDs of their own,
+//! `JOURNAL_UUID` (`...5a66`) and `JOURNAL_EXTENT_UUID` (`...5a67`) of the
+//! Makefile. The kernel mounts them read-write and journals their metadata;
+//! `isSeeded` is true for both, `isExtent` for the second, and `isJournal`
+//! tells them from the others.
+//!
+//! The image of `make commitreplaytest` (storage S8) is the journaled indirect
+//! image with the UUID `CRASH_UUID` (`...5a68`); `isCrash` tells it. It is not
+//! `isSeeded`: no seeded self-test runs on it, and `Tests::Commit::runCrash`
+//! changes it and stops the machine after step 2 of a commit.
 //!
 //! The image of `make mixedtest` (storage S7: an image made indirect and then
 //! converted with `tune2fs -O extent`, so its files are indirect and the
@@ -58,6 +71,13 @@ namespace Tests::Seeded {
   const COMPAT_HIGH: u64 = 0x625A4F3E2D1B7F9C;
   const EXTENT_HIGH: u64 = 0x645A4F3E2D1B7F9C;
 
+  /// The images with a journal (`JOURNAL_UUID`, `JOURNAL_EXTENT_UUID`).
+  const JOURNAL_HIGH: u64 = 0x665A4F3E2D1B7F9C;
+  const JOURNAL_EXTENT_HIGH: u64 = 0x675A4F3E2D1B7F9C;
+
+  /// The image of `make commitreplaytest` (`CRASH_UUID`).
+  const CRASH_HIGH: u64 = 0x685A4F3E2D1B7F9C;
+
   /// The image of `make mixedtest` (`MIXED_UUID`): the seeded image made
   /// indirect and converted with `tune2fs -O extent`.
   const MIXED_HIGH: u64 = 0x655A4F3E2D1B7F9C;
@@ -65,12 +85,18 @@ namespace Tests::Seeded {
   /// True when `disk` holds the UUID of the seeded image or of the image
   /// made with extents: the files of the seeded tree are there.
   function isSeeded(disk: u64): boolean {
-    return hasUuid(disk, UUID_LOW, UUID_HIGH) || isExtent(disk);
+    return hasUuid(disk, UUID_LOW, UUID_HIGH) || isExtent(disk) || hasUuid(disk, UUID_LOW, JOURNAL_HIGH);
   }
 
-  /// True when `disk` holds the UUID of the image made with extents.
+  /// True when `disk` holds the UUID of the image made with extents, or of
+  /// the one made with extents and a journal.
   function isExtent(disk: u64): boolean {
-    return hasUuid(disk, UUID_LOW, EXTENT_HIGH);
+    return hasUuid(disk, UUID_LOW, EXTENT_HIGH) || hasUuid(disk, UUID_LOW, JOURNAL_EXTENT_HIGH);
+  }
+
+  /// True when `disk` holds the UUID of one of the images with a journal.
+  function isJournal(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, JOURNAL_HIGH) || hasUuid(disk, UUID_LOW, JOURNAL_EXTENT_HIGH);
   }
 
   /// True when `disk` holds the UUID of the image with indirect files that
@@ -78,6 +104,11 @@ namespace Tests::Seeded {
   /// runs on it.
   function isMixed(disk: u64): boolean {
     return hasUuid(disk, UUID_LOW, MIXED_HIGH);
+  }
+
+  /// True when `disk` holds the UUID of the image of `make commitreplaytest`.
+  function isCrash(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, CRASH_HIGH);
   }
 
   /// True when `disk` holds the UUID of the compatibility image.

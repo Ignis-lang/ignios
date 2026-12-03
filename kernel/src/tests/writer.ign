@@ -357,6 +357,15 @@ namespace Tests::Writer {
     }
   }
 
+  /// Commits the running transaction of a journaled mount, as a sync does, so
+  /// that the blocks freed so far can be allocated again; nothing on a mount
+  /// without a journal.
+  function settle(fs: *Ext2::FileSystem): void {
+    if ((*fs).journaled && Ext2::Writer::sync(fs) != Ext2::Writer::OK) {
+      @panic("writer self-test: the commit of the running transaction failed");
+    }
+  }
+
   /// Blocks and inodes: allocate, free, refusals.
   function checkAllocators(fs: *Ext2::FileSystem): void {
     let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
@@ -393,6 +402,8 @@ namespace Tests::Writer {
       }
     }
 
+    settle(fs);
+
     while (index > 0) {
       index -= 1;
 
@@ -406,6 +417,32 @@ namespace Tests::Writer {
       @panic("writer self-test: freeBlock did not count the blocks back");
     }
 
+    // On a journaled mount the five blocks were freed in the running
+    // transaction: none of them is allocated before it commits.
+    if ((*fs).journaled) {
+      let mut other: u64 = 0;
+
+      if (Ext2::Writer::allocateBlock(fs, 0, &mut other as *mut u64) != Ext2::Writer::OK) {
+        @panic("writer self-test: allocateBlock failed with blocks freed in the running transaction");
+      }
+
+      let mut held: u64 = 0;
+
+      while (held < 5) {
+        if (WriterTestState::numbers[held] == other) {
+          @panic("writer self-test: a block freed in the running transaction was allocated before it committed");
+        }
+
+        held += 1;
+      }
+
+      if (Ext2::Writer::freeBlock(fs, other) != Ext2::Writer::OK) {
+        @panic("writer self-test: freeing the block taken beside the frozen ones failed");
+      }
+
+      settle(fs);
+    }
+
     // The bit is clear again: first fit gives the first block back.
     let mut again: u64 = 0;
 
@@ -415,6 +452,15 @@ namespace Tests::Writer {
 
     if (Ext2::Writer::freeBlock(fs, again) != Ext2::Writer::OK) {
       @panic("writer self-test: freeing the block again failed");
+    }
+
+    // A block the running transaction allocated itself has no owner in the
+    // last commit: freeing it does not hold it back.
+    let mut third: u64 = 0;
+
+    if (Ext2::Writer::allocateBlock(fs, 0, &mut third as *mut u64) != Ext2::Writer::OK || third != again
+      || Ext2::Writer::freeBlock(fs, third) != Ext2::Writer::OK) {
+      @panic("writer self-test: a block allocated and freed in one transaction was not allocated again at once");
     }
 
     if (Ext2::Writer::freeBlock(fs, again) != Ext2::Writer::CORRUPT || Ext2::Writer::freeBlock(fs, 0) != Ext2::Writer::CORRUPT
@@ -742,6 +788,8 @@ namespace Tests::Writer {
     let startBlocks: u64 = superblockField(fs, SB_FREE_BLOCKS);
     let mut number: u64 = 0;
 
+    settle(fs);
+
     if (Ext2::Writer::allocateInode(fs, 2, false, &mut number as *mut u64) != Ext2::Writer::OK) {
       @panic("writer self-test: allocateInode failed");
     }
@@ -767,6 +815,7 @@ namespace Tests::Writer {
     }
 
     truncateTo(fs, inode, 0);
+    settle(fs);
 
     let mut block: u64 = 0;
 
