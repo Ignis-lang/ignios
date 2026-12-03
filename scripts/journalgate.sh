@@ -50,6 +50,21 @@
 #                 blocks, then the third block (with the escape flag) and the
 #                 commit block after the wrap; the sequence numbers wrap past
 #                 2^32 (FFFFFFFF, 0). 2 transactions, 4 blocks, 0 skipped
+#   twodesc, uuidmid, manyrevoke
+#                 a transaction with two descriptor blocks; tags without SAME_UUID
+#                 after the first one; 40 revoke records, so the table is larger
+#                 than its minimum of 16 slots
+#   f1desc, f1revoke, f1range
+#                 a committed transaction, then a torn one without its commit
+#                 block whose descriptor has a UUID past its block, whose revoke
+#                 count runs past its block, or whose tag names block 20000: the
+#                 log ends there and the first transaction is replayed
+#   f2cache       a committed transaction that logs the inode table block the mount
+#                 has cached by reading inode 8, with the root inode turned into a
+#                 regular file: the mount after the replay must see it (`input/output
+#                 error`, no mount), not the cached root directory. The oracle is
+#                 `debugfs -R jr` (`e2fsck` would go on and repair the root), whose
+#                 only other changes to the superblock are bytes 64-67 and 631
 #
 # Images the kernel must not touch (byte for byte equal after the boot),
 # each a pending journal (the first transaction of `replay`) with one change:
@@ -62,9 +77,9 @@
 #                 1024; s_first 1024; s_maxlen 512; s_start 2000
 #   csumv3, checksum   incompat CSUM_V3 (0x10); compat CHECKSUM (1)
 #   descoverrun, revokeoverrun, blockrange
-#                 a descriptor whose tag UUID runs past its block, a revoke
-#                 block with r_count 5000, a tag for block 20000 (past the file
-#                 system)
+#                 committed transactions with a descriptor whose tag UUID runs
+#                 past its block, a revoke block with r_count 5000, a tag for
+#                 block 20000 (past the file system)
 #
 # and the pins of what did not change: `clean` (a journal with nothing in it:
 # read-only, the image unchanged, no write at all), `cleanfeature` (a clean
@@ -149,7 +164,10 @@ REFUSED = {
     "nojournal": "needs journal recovery (incompat RECOVER)",
 }
 
-REPLAYED = ["replay", "noflag", "extent", "emptyrecover", "wrapdesc", "wrapdata"]
+TORN = ["f1desc", "f1revoke", "f1range"]
+SHAPES = ["twodesc", "manyrevoke", "uuidmid"]
+REPLAYED = ["replay", "noflag", "extent", "emptyrecover", "wrapdesc", "wrapdata"] + TORN + SHAPES + ["f2cache"]
+STALE_LINE = "vfs: nothing mounted at /disk, the data disk input/output error"
 UNTOUCHED_MOUNTED = ["clean", "cleanfeature"]
 ALL = REPLAYED + UNTOUCHED_MOUNTED + list(REFUSED)
 
@@ -436,23 +454,82 @@ def hand_log(ctx, build):
     ctx.make_recover(True)
 
 
-def desc_overrun(ctx):
+def torn_descriptor(sequence):
+    """A descriptor block whose last tag has no SAME_UUID and no room for its UUID."""
     block = bytearray(BLOCK)
-    block[0:12] = Log.header(1, 1)
+    block[0:12] = Log.header(1, sequence)
     offset = 12
     for index in range(509):
         block[offset:offset + 8] = struct.pack(">IHH", payload(0) + index % 8, 0, 2)
         offset += 8
     block[offset:offset + 8] = struct.pack(">IHH", payload(0), 0, 0)
-    ctx.image.write(ctx.jblock(1), bytes(block))
+    return bytes(block)
+
+
+def bad_revoke(sequence):
+    """A revoke block whose count runs past the block."""
+    block = bytearray(BLOCK)
+    block[0:12] = Log.header(5, sequence)
+    struct.pack_into(">I", block, 12, 5000)
+    return bytes(block)
+
+
+def desc_overrun(ctx):
+    """The torn descriptor with its commit block where jbd2's tag counting
+    (510 tags, each followed by a block) puts it."""
+    ctx.image.write(ctx.jblock(1), torn_descriptor(1))
+    ctx.image.write(ctx.jblock(512), Log(ctx, 1, 1).commit(1))
 
 
 def revoke_overrun(ctx):
-    block = bytearray(BLOCK)
-    block[0:12] = Log.header(5, 1)
-    struct.pack_into(">I", block, 12, 5000)
-    ctx.image.write(ctx.jblock(1), bytes(block))
+    ctx.image.write(ctx.jblock(1), bad_revoke(1))
     ctx.image.write(ctx.jblock(2), Log(ctx, 1, 1).commit(1))
+
+
+def torn(ctx, name):
+    """A committed transaction 1, then a transaction 2 with a malformed block
+    and no commit block: the log ends there."""
+    log = Log(ctx, 1, 1)
+    log.transaction([(payload(0), pat(2))])
+    if name == "f1desc":
+        log.emit(torn_descriptor(2))
+    elif name == "f1revoke":
+        log.emit(bad_revoke(2))
+    else:
+        log.transaction([(20000, pat(3))], committed=False)
+    ctx.make_recover(True)
+
+
+def shape(ctx, name):
+    log = Log(ctx, 1, 1)
+    if name == "twodesc":
+        log.emit(log.descriptor(1, [(payload(0), 0), (payload(1), 2)]))
+        log.emit(pat(2))
+        log.emit(pat(3))
+        log.emit(log.descriptor(1, [(payload(2), 0)]))
+        log.emit(pat(4))
+        log.emit(log.commit(1))
+    elif name == "uuidmid":
+        log.emit(log.descriptor(1, [(payload(0), 0), (payload(1), 2), (payload(2), 0), (payload(3), 2)]))
+        for tag in (2, 3, 4, 5):
+            log.emit(pat(tag))
+        log.emit(log.commit(1))
+    else:
+        log.transaction([(payload(n), pat(2 + n)) for n in range(4)])
+        log.transaction([], [payload(1), payload(2)] + [9000 + n for n in range(38)])
+        log.transaction([(payload(2), pat(6))])
+    ctx.make_recover(True)
+
+
+def stale_cache(ctx):
+    """A committed transaction that logs the inode table block the mount has
+    cached by reading inode 8, with the root inode turned into a regular file."""
+    log = Log(ctx, 1, 1)
+    table = ctx.image.u32(1, 8)
+    data = bytearray(ctx.image.read(table))
+    struct.pack_into("<H", data, 128, 0x81A4)
+    log.transaction([(table, bytes(data))])
+    ctx.make_recover(True)
 
 
 def block_range(ctx):
@@ -481,6 +558,12 @@ def build_case(name, ctx, uuid, seed, root):
         wrapdesc(ctx)
     elif name == "wrapdata":
         wrapdata(ctx)
+    elif name in TORN:
+        torn(ctx, name)
+    elif name in SHAPES:
+        shape(ctx, name)
+    elif name == "f2cache":
+        stale_cache(ctx)
     elif name in ("clean",):
         pass
     elif name == "cleanfeature":
@@ -549,6 +632,19 @@ def expectations(name, ctx):
                  payload(5): pat(7)}, (4, 4, 2))
     if name == "wrapdata":
         return ({payload(0): pat(2), payload(1): pat(3), payload(2): ESCAPED_WRAP, payload(3): pat(5)}, (2, 4, 0))
+    if name in TORN:
+        return ({payload(0): pat(2)}, (1, 1, 0))
+    if name == "twodesc":
+        return ({payload(0): pat(2), payload(1): pat(3), payload(2): pat(4)}, (1, 3, 0))
+    if name == "uuidmid":
+        return ({payload(n): pat(2 + n) for n in range(4)}, (1, 4, 0))
+    if name == "manyrevoke":
+        return ({payload(0): pat(2), payload(1): None, payload(2): pat(6), payload(3): pat(5)}, (3, 3, 2))
+    if name == "f2cache":
+        table = ctx.image.u32(1, 8)
+        data = bytearray(Image(ctx.path + ".before").read(table))
+        struct.pack_into("<H", data, 128, 0x81A4)
+        return ({table: bytes(data)}, (1, 1, 0))
     fail("no expectations for %r" % name)
 
 
@@ -608,15 +704,19 @@ def check_replayed(name, path, lines):
     work = tempfile.mkdtemp(prefix="journalgate.")
     try:
         ctx = Context(path, work)
-        ctx.jfile = int(run(["debugfs", "-R", "bmap /dir/jfile 0", path]).split()[-1])
+        ctx.jfile = int(run(["debugfs", "-R", "bmap /dir/jfile 0", path + ".before"]).split()[-1])
         blocks, (transactions, written, revoked) = expectations(name, ctx)
         before = Image(path + ".before")
         image = Image(path)
 
-        check_log(name, lines, READ_ONLY_LINES + [
+        stale = name == "f2cache"
+        mount_lines = [STALE_LINE] if stale else READ_ONLY_LINES
+        check_log(name, lines, mount_lines + [
             "ext2: journal recovered, %d transactions, %d blocks written, %d blocks revoked" % (transactions, written, revoked)])
+        if stale and any(line.startswith("vfs: mounted") for line in lines):
+            fail("%s: the mount used the root inode the block cache held before the replay" % name)
 
-        if subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        if not stale and subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
             fail("%s: e2fsck -fn %s does not return 0:\n%s" % (name, path, run(["e2fsck", "-fn", path], check=False)))
 
         header = run(["dumpe2fs", "-h", path], check=False)
@@ -635,10 +735,13 @@ def check_replayed(name, path, lines):
                 fail("%s: block %d is not what %s" % (name, block, "was logged" if content is not None else "it was before the boot"))
 
         shutil.copyfile(path + ".before", os.path.join(work, "oracle.img"))
-        oracle = subprocess.run(["e2fsck", "-fy", os.path.join(work, "oracle.img")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        oracle_command = ["debugfs", "-w", "-R", "jr"] if stale else ["e2fsck", "-fy"]
+        oracle = subprocess.run(oracle_command + [os.path.join(work, "oracle.img")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if oracle.returncode != 0:
-            fail("%s: e2fsck -fy on a copy of the image before the boot returned %d:\n%s" % (name, oracle.returncode, oracle.stdout.decode()))
+            fail("%s: %s on a copy of the image before the boot returned %d:\n%s" % (name, " ".join(oracle_command), oracle.returncode, oracle.stdout.decode()))
         allowed = {0: [(SUPERBLOCK + 48, SUPERBLOCK + 51), (SUPERBLOCK + 64, SUPERBLOCK + 67)]}
+        if stale:
+            allowed[0].append((SUPERBLOCK + 631, SUPERBLOCK + 631))
         differences = block_diff(path, os.path.join(work, "oracle.img"), allowed)
         if differences:
             fail("%s: the kernel's image differs from the one e2fsck -fy replays in (block, first byte, bytes): %r" % (name, differences[:8]))

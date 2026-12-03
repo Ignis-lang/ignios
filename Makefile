@@ -204,8 +204,10 @@ JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),for
 # each as the data disk until the shell prompt and checks the image and the
 # boot log. Each case has a UUID of its own, REPLAY_UUID with the case's number
 # added to its last byte, which no self-test knows, so only the mount and the
-# suites that need no seeded image run.
+# suites that need no seeded image run. `make replaytest CASES="replay clean"`
+# runs only those cases.
 REPLAY_IMAGE := $(BUILD)/replay.img
+CASES ?= $(shell scripts/journalgate.sh cases)
 REPLAY_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a
 REPLAY_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(REPLAY_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
@@ -604,7 +606,7 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 # an image the kernel refuses or leaves alone unchanged.
 replaytest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	number=0; \
-	for case in $$(scripts/journalgate.sh cases); do \
+	for case in $(CASES); do \
 		rm -f $(REPLAY_IMAGE) $(REPLAY_IMAGE).before $(SERIAL_LOG); \
 		scripts/journalgate.sh build $$case $(REPLAY_IMAGE) $$(printf '$(REPLAY_UUID)%02x' $$((0x70 + number))) \
 			$(DATA_HASH_SEED) $(DISKROOT) || exit 1; \

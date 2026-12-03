@@ -32,10 +32,12 @@
 //! revoked and unfinished blocks untouched); the later copy of a block winning;
 //! a revoke older than a later copy of the block (written) and sequence numbers
 //! that wrap past 2^32; a revoke and a block of the same transaction (not
-//! written); and four defects that must be `CORRUPT` with nothing written even
-//! though a good transaction comes first (a UUID past its block, a revoke
-//! count past its block, a block number past the disk, a log that never
-//! ends). The counts of transactions, blocks written and blocks revoked are
+//! written); a malformed block (a UUID past its block, a revoke count past its
+//! block, a block number past the disk) in a transaction with no commit block,
+//! which ends the log and leaves the transaction before it replayed; and the
+//! same malformed blocks, or a log that never ends, in a committed transaction,
+//! which must be `CORRUPT` with nothing written even though a good transaction
+//! comes first. The counts of transactions, blocks written and blocks revoked are
 //! checked every time.
 //!
 //! It panics on the first violation.
@@ -928,28 +930,45 @@ namespace Tests::Journal {
     expectTarget(7, 2, false, "a block next to a revoked one was not written");
   }
 
-  /// A good transaction, then `defect`: the replay is `CORRUPT` and the good
-  /// transaction was not written either.
+  /// A good transaction, then a malformed one the caller wrote: the replay is
+  /// `CORRUPT` and the good transaction was not written either.
   function expectDefect(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, what: str): void {
     must(replay(fs, log, 1, 1) == Ext2::Reader::CORRUPT, what);
     expectTarget(8, MARK, false, "a transaction was written before the scan found a defect after it");
     expectTarget(9, MARK, false, "a block was written before the scan found a defect");
   }
 
-  /// The four defects.
-  function checkDefects(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+  /// A good transaction, then a malformed one that has no commit block: the
+  /// log ends there, the good transaction is replayed and the rest is not.
+  function expectTorn(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, what: str): void {
+    must(replay(fs, log, 1, 1) == Ext2::Reader::OK, what);
+    expectCounts(log, 1, 1, 0, "a torn transaction changed the counts of the one before it");
+    must((*log).endSequence == 2, "the log does not end at the torn transaction");
+    expectTarget(8, 1, false, "the transaction before a torn one was not replayed");
+    expectTarget(9, MARK, false, "a block of a torn transaction was written");
+  }
+
+  /// The good first transaction of a defect: block `TARGET_BASE + 8` gets the
+  /// pattern of 1. Returns the position after its commit block.
+  function goodFirst(): u64 {
+    resetScratch();
+
+    let mut position: u64 = putOne(1, 1, TARGET_BASE + 8, 0);
+
+    position = putData(position, 1, false);
+
+    return putCommit(position, 1);
+  }
+
+  /// A descriptor in the frame whose last tag has no SAME_UUID and no room for
+  /// its UUID, as `sequence`, written at `position`.
+  function putTornDescriptor(position: u64, sequence: u64): void {
     let frame: u64 = JournalTestState::frame;
     let bytes: *mut u8 = bytesOf(frame);
-    let mut position: u64 = 0;
     let mut index: u64 = 0;
 
-    resetScratch();
-    position = putOne(1, 1, TARGET_BASE + 8, 0);
-    position = putData(position, 1, false);
-    position = putCommit(position, 1);
-
     zero(frame);
-    header(bytes, DESCRIPTOR, 2);
+    header(bytes, DESCRIPTOR, sequence);
 
     while (index < 509) {
       putTag(bytes, 12 + index * 8, TARGET_BASE + 9, SAME_UUID);
@@ -958,25 +977,48 @@ namespace Tests::Journal {
 
     putTag(bytes, 12 + index * 8, TARGET_BASE + 9, 0);
     putLog(position);
-    expectDefect(fs, log, "a tag whose UUID runs past its descriptor block was accepted");
+  }
 
-    resetScratch();
-    position = putOne(1, 1, TARGET_BASE + 8, 0);
-    position = putData(position, 1, false);
-    position = putCommit(position, 1);
+  /// A revoke block of `sequence` at `position` whose count is 5000.
+  function putBadRevoke(position: u64, sequence: u64): u64 {
+    let frame: u64 = JournalTestState::frame;
+
     zero(frame);
-    putRevoke(bytes, 2, 5000);
+    putRevoke(bytesOf(frame), sequence, 5000);
     putLog(position);
-    expectDefect(fs, log, "a revoke count past its block was accepted");
 
-    resetScratch();
-    position = putOne(1, 1, TARGET_BASE + 8, 0);
-    position = putData(position, 1, false);
-    position = putCommit(position, 1);
+    return after(position);
+  }
+
+  /// Malformed transactions after a good one: torn ones end the log, committed
+  /// ones are refused, and in no case is anything written before the scan is
+  /// done with a refusal.
+  function checkDefects(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    let mut position: u64 = goodFirst();
+    let mut index: u64 = 0;
+
+    putTornDescriptor(position, 2);
+    expectTorn(fs, log, "a torn descriptor block, whose UUID runs past it, refused the mount");
+
+    position = goodFirst();
+    position = putBadRevoke(position, 2);
+    expectTorn(fs, log, "a torn revoke block, whose count runs past it, refused the mount");
+
+    position = goodFirst();
+    position = putOne(position, 2, SCRATCH_BLOCKS, 0);
+    position = putData(position, 2, false);
+    expectTorn(fs, log, "a torn transaction with a block number past the disk refused the mount");
+
+    position = goodFirst();
+    position = putBadRevoke(position, 2);
+    position = putCommit(position, 2);
+    expectDefect(fs, log, "a committed revoke block whose count runs past it was accepted");
+
+    position = goodFirst();
     position = putOne(position, 2, SCRATCH_BLOCKS, 0);
     position = putData(position, 2, false);
     position = putCommit(position, 2);
-    expectDefect(fs, log, "a block number past the file system was accepted");
+    expectDefect(fs, log, "a committed block number past the file system was accepted");
 
     resetScratch();
     JournalTestState::numbers[0] = TARGET_BASE + 8;

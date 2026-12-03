@@ -88,8 +88,16 @@
 //! Nothing is written before the scan has ended without an error. A
 //! descriptor tag whose UUID runs past its block, a block number at or past
 //! the end of the file system, a revoke count that does not fit its block
-//! and a log longer than the journal (sequence numbers that never end) are
-//! `CORRUPT` and refuse the mount. After the replay: FLUSH, the journal
+//! and a log longer than the journal (sequence numbers that never end) make
+//! a transaction malformed. Where the malformed block sits decides: in a
+//! transaction that has its commit block the journal is `CORRUPT` and the
+//! mount is refused; in one that has none (a write torn by a power cut) the
+//! log simply ends there, as a missing commit block ends it, and the
+//! transactions before it are replayed. The scan walks past a malformed
+//! descriptor by counting its tags as jbd2 does, remembers the sequence number
+//! as suspect and decides at the commit block; a block it cannot walk past
+//! (a log that runs on past the journal's length without a commit block) ends
+//! the log. After the replay: FLUSH, the journal
 //! superblock gets `s_start` 0 and `s_sequence` two past the last replayed
 //! transaction (jbd2 skips one number so that no stale commit block of the
 //! old log can match), `RECOVER` is cleared in the ext superblock, FLUSH. A
@@ -259,7 +267,7 @@ namespace Ext2::Journal {
     let frame: u64 = Mm::Pmm::allocateFrame();
 
     if (frame == Mm::Pmm::NO_FRAME) {
-      (*fs).reason = Ext2::Reader::REASON_JOURNAL_FAILED;
+      (*fs).reason = Ext2::Reader::REASON_NO_MEMORY;
       return NO_MEMORY;
     }
 
@@ -498,6 +506,7 @@ namespace Ext2::Journal {
     let mut next: u64 = (*log).start;
     let mut sequence: u64 = (*log).sequence;
     let mut used: u64 = 0;
+    let mut suspect: boolean = false;
 
     while (pass == PASS_SCAN || sequence != (*log).endSequence) {
       let read: u64 = readLogBlock(fs, inode, next, frame);
@@ -513,24 +522,36 @@ namespace Ext2::Journal {
         break;
       }
 
-      if (used > capacity) {
-        return CORRUPT;
-      }
-
       let kind: u64 = readBig32(bytes, 4);
 
+      if (used > capacity) {
+        if (kind == BLOCK_COMMIT) {
+          return CORRUPT;
+        }
+
+        break;
+      }
+
       if (kind == BLOCK_COMMIT) {
+        if (suspect) {
+          return CORRUPT;
+        }
+
         sequence = (sequence + 1) & SEQUENCE_MASK;
       } else if (kind == BLOCK_DESCRIPTOR) {
         let status: u64 = descriptor(fs, inode, log, pass, bytes, sequence, &mut next as *mut u64, &mut used as *mut u64, data);
 
-        if (status != OK) {
+        if (status == CORRUPT && pass == PASS_SCAN) {
+          suspect = true;
+        } else if (status != OK) {
           return status;
         }
       } else if (kind == BLOCK_REVOKE) {
         let status: u64 = revokeBlock(log, pass, bytes, sequence);
 
-        if (status != OK) {
+        if (status == CORRUPT && pass == PASS_SCAN) {
+          suspect = true;
+        } else if (status != OK) {
           return status;
         }
       } else {
@@ -547,11 +568,14 @@ namespace Ext2::Journal {
   }
 
   /// A descriptor block of transaction `sequence` in `block`: every tag is
-  /// checked and the blocks it names are stepped over (`*next`, `*used`);
-  /// in `PASS_REPLAY` each is also written in place.
+  /// checked and the blocks it names are stepped over (`*next`, `*used`), a
+  /// bad one included, as jbd2 counts tags; in `PASS_REPLAY` each is also
+  /// written in place. `CORRUPT` after the last tag it could count when a
+  /// block number is past the file system or a UUID runs past the block.
   function descriptor(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog, pass: u64, block: *u8,
     sequence: u64, next: *mut u64, used: *mut u64, data: u64): u64 {
     let mut offset: u64 = HEADER_BYTES;
+    let mut result: u64 = OK;
 
     while (true) {
       let mut number: u64 = 0;
@@ -562,16 +586,18 @@ namespace Ext2::Journal {
         break;
       }
 
-      if (found != OK || number >= (*fs).blocksCount) {
-        return CORRUPT;
-      }
-
       let at: u64 = *next;
 
       *next = wrap(log as *Ext2::JournalLog, at + 1);
       *used += 1;
 
-      if (pass == PASS_REPLAY) {
+      if (found != OK) {
+        return CORRUPT;
+      }
+
+      if (number >= (*fs).blocksCount) {
+        result = CORRUPT;
+      } else if (pass == PASS_REPLAY) {
         let written: u64 = replayTag(fs, inode, log, number, flags, sequence, at, data);
 
         if (written != OK) {
@@ -584,7 +610,7 @@ namespace Ext2::Journal {
       }
     }
 
-    return OK;
+    return result;
   }
 
   /// Reads the next tag of a descriptor block at `*offset` and moves `*offset`

@@ -221,6 +221,7 @@ namespace Ext2::Reader {
   const REASON_JOURNAL_FEATURES: u64 = 25;
   const REASON_JOURNAL_CORRUPT: u64 = 26;
   const REASON_JOURNAL_FAILED: u64 = 27;
+  const REASON_NO_MEMORY: u64 = 28;
 
   /// The only accepted values.
   const MAGIC: u64 = 0xEF53;
@@ -545,6 +546,10 @@ namespace Ext2::Reader {
 
     if (reason == REASON_JOURNAL_FAILED) {
       return "needs journal recovery and the journal could not be replayed";
+    }
+
+    if (reason == REASON_NO_MEMORY) {
+      return "cannot be mounted, out of memory";
     }
 
     return "unknown reason";
