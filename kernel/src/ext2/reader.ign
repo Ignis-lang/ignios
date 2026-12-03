@@ -6,10 +6,14 @@
 //!
 //! ## Mount
 //!
-//! `mount(disk, fs)` reads data block 0 through `Dev::Blocks` (the
-//! superblock is bytes 1024-2047 of the disk) and runs `checkSuperblock` on
-//! it, which fills the `Ext2::FileSystem` record or refuses with a status and
-//! a `reason`:
+//! `mount(disk, fs)` first lets `Ext2::Journal::recoverAtMount` replay a
+//! journal that holds transactions (it needs `has_journal` and `RECOVER` or a
+//! journal with a start block; `(*fs).journalRecovered` and the counts say what
+//! it did, and a journal it must refuse fails the mount with a
+//! `REASON_JOURNAL_*` reason before the checks below). It then reads data block
+//! 0 through `Dev::Blocks` (the superblock is bytes 1024-2047 of the disk) and
+//! runs `checkSuperblock` on it, which fills the `Ext2::FileSystem` record or
+//! refuses with a status and a `reason`:
 //!
 //! ```text
 //!   magic 0xEF53, revision 1, s_log_block_size 2 (4096), inode size 128
@@ -18,7 +22,8 @@
 //!     multiple of 32 (a whole number of inode table blocks)
 //!   s_blocks_count <= the disk's blocks, groups * inodes per group = s_inodes_count
 //!   the group descriptor table (32 bytes per group) fits in block 1
-//!   incompat: FILETYPE (0x2) and EXTENTS (0x40); anything else refuses (named reason)
+//!   incompat: FILETYPE (0x2) and EXTENTS (0x40); anything else refuses (named reason);
+//!     RECOVER (0x4) refuses too, but `mount` has replayed the journal before it gets here
 //!   ro_compat: any bit but SPARSE_SUPER (0x1) leaves the mount read-only
 //!   compat: HAS_JOURNAL (0x4) leaves it read-only; other bits are ignored
 //!   EXTENTS does not: the kernel reads and writes extent trees (`Ext2::Extents`)
@@ -108,6 +113,16 @@ namespace Ext2 {
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
     /// after a successful mount. `Ext2::Reader::describe` names it.
     public reason: u64;
+
+    /// True when `mount` recovered the journal (replayed it or cleared the
+    /// `RECOVER` flag of an empty one) before the checks, with the
+    /// transactions replayed, the blocks written in place and the writes
+    /// skipped because a later revoke record names them. 0 and false
+    /// otherwise (`Ext2::Journal`).
+    public journalRecovered: boolean;
+    public journalTransactions: u64;
+    public journalBlocks: u64;
+    public journalRevoked: u64;
   }
 
   /// The fields of an inode the reader uses.
@@ -200,6 +215,12 @@ namespace Ext2::Reader {
   const REASON_READ_FAILED: u64 = 19;
   const REASON_JOURNAL: u64 = 20;
   const REASON_RO_COMPAT_OTHER: u64 = 21;
+  const REASON_JOURNAL_EXTERNAL: u64 = 22;
+  const REASON_JOURNAL_INODE: u64 = 23;
+  const REASON_JOURNAL_SUPERBLOCK: u64 = 24;
+  const REASON_JOURNAL_FEATURES: u64 = 25;
+  const REASON_JOURNAL_CORRUPT: u64 = 26;
+  const REASON_JOURNAL_FAILED: u64 = 27;
 
   /// The only accepted values.
   const MAGIC: u64 = 0xEF53;
@@ -255,6 +276,14 @@ namespace Ext2::Reader {
     clear(fs);
     (*fs).disk = disk;
 
+    let mut recoveryRecord: Ext2::JournalLog;
+    let recovery: *mut Ext2::JournalLog = &mut recoveryRecord as *mut Ext2::JournalLog;
+    let recovered: u64 = Ext2::Journal::recoverAtMount(disk, fs, recovery);
+
+    if (recovered != OK) {
+      return recovered;
+    }
+
     let mut entry: u64 = 0;
 
     if (Dev::Blocks::get(disk, 0, &mut entry as *mut u64) != Dev::Blocks::OK) {
@@ -266,6 +295,13 @@ namespace Ext2::Reader {
     let result: u64 = checkSuperblock((Dev::Blocks::data(entry) as *u8) + SUPERBLOCK_OFFSET, diskBlocks, fs);
 
     Dev::Blocks::release(entry);
+
+    if (result == OK && (*recovery).recovered) {
+      (*fs).journalRecovered = true;
+      (*fs).journalTransactions = (*recovery).transactions;
+      (*fs).journalBlocks = (*recovery).blocks;
+      (*fs).journalRevoked = (*recovery).revoked;
+    }
 
     return result;
   }
@@ -485,6 +521,30 @@ namespace Ext2::Reader {
 
     if (reason == REASON_RO_COMPAT_OTHER) {
       return "has a read-only-compatible feature other than SPARSE_SUPER";
+    }
+
+    if (reason == REASON_JOURNAL_EXTERNAL) {
+      return "needs journal recovery and its journal is on another device";
+    }
+
+    if (reason == REASON_JOURNAL_INODE) {
+      return "needs journal recovery and its journal inode is not a regular file or is too small";
+    }
+
+    if (reason == REASON_JOURNAL_SUPERBLOCK) {
+      return "needs journal recovery and its journal superblock is not a version 2 one for 4096-byte blocks";
+    }
+
+    if (reason == REASON_JOURNAL_FEATURES) {
+      return "needs journal recovery and its journal has features the kernel does not support";
+    }
+
+    if (reason == REASON_JOURNAL_CORRUPT) {
+      return "needs journal recovery and its journal is corrupt";
+    }
+
+    if (reason == REASON_JOURNAL_FAILED) {
+      return "needs journal recovery and the journal could not be replayed";
     }
 
     return "unknown reason";
@@ -710,6 +770,10 @@ namespace Ext2::Reader {
     (*fs).readOnly = true;
     (*fs).readOnlyReason = REASON_NONE;
     (*fs).reason = REASON_NONE;
+    (*fs).journalRecovered = false;
+    (*fs).journalTransactions = 0;
+    (*fs).journalBlocks = 0;
+    (*fs).journalRevoked = 0;
   }
 
   /// The little-endian 16-bit value at `bytes + offset`.

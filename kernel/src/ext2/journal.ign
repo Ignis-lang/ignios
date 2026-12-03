@@ -1,0 +1,935 @@
+//!
+//! # Journal
+//!
+//! The jbd2 journal of an ext4 image (storage phase S8): what the mount does
+//! with a journal that holds transactions, so that an image the kernel (or
+//! Linux, or `debugfs`) left with a pending journal is replayed before
+//! anything reads it. This file reads the journal and replays it; it never
+//! writes a transaction (the kernel's own writes stay unjournaled, and a
+//! mount of a file system with a journal is still read-only).
+//!
+//! ## Format
+//!
+//! The journal is the file of the inode `s_journal_inum` (offset 0xE0 of the
+//! ext superblock, normally 8), a log of 4096-byte blocks numbered from 0
+//! through the file's own block map (`Ext2::Reader::blockOf`: indirect or
+//! extents). Every number in it is big endian, unlike the rest of the file
+//! system. Block 0 is the journal superblock; the log lives in blocks
+//! `s_first` to `s_maxlen - 1` and wraps from the last block back to
+//! `s_first`.
+//!
+//! ```text
+//!   header          0 h_magic 0xC03B3998   4 h_blocktype   8 h_sequence
+//!   superblock      12 s_blocksize (4096)  16 s_maxlen  20 s_first  24 s_sequence
+//!   (type 4)        28 s_start (0: the journal is empty)  36 s_feature_compat
+//!                   40 s_feature_incompat  44 s_feature_ro_compat
+//!   descriptor      the header (type 1), then tags from byte 12
+//!   tag             0 t_blocknr (u32)  4 t_checksum (u16, unused)  6 t_flags (u16)
+//!                   a tag without SAME_UUID (2) is followed by 16 bytes of UUID;
+//!                   flags ESCAPE 1, SAME_UUID 2, DELETED 4, LAST_TAG 8
+//!   revoke          the header (type 5), 12 r_count (bytes, the 16 of the header
+//!                   included), then block numbers (u32) from byte 16
+//!   commit          the header (type 2); nothing else is read
+//! ```
+//!
+//! A transaction is a descriptor block, the blocks it names (one per tag, in
+//! tag order, right after it), optional revoke blocks and a commit block,
+//! all with the same `h_sequence`; the next transaction has the next number
+//! (32 bits, wrapping). A tag means: the block that follows in the log is
+//! the new content of file system block `t_blocknr`. With ESCAPE the logged
+//! copy had its first 4 bytes zeroed because they were the jbd2 magic, and
+//! they are written back as the magic. The tag is 8 bytes because the
+//! journal has no 64BIT and no checksum feature.
+//!
+//! ## What is accepted
+//!
+//! Journal superblock version 2 (`h_blocktype` 4), block size 4096,
+//! `s_maxlen` of at least 1024 blocks and no more than the inode holds,
+//! `s_first` in [1, `s_maxlen`), `s_start` 0 or in [`s_first`, `s_maxlen`),
+//! incompatible feature REVOKE (1) at most, no compat CHECKSUM (1), no
+//! read-only-compatible feature. A journal in the inode, not on another
+//! device (`s_journal_dev` 0, no `s_journal_uuid`, an inode number), which
+//! is a regular file. Anything else (64BIT, ASYNC_COMMIT, CSUM_V2, CSUM_V3,
+//! FAST_COMMIT, checksums) comes with phase S9: such an image mounts
+//! read-only with its journal reason when the journal is clean, and the
+//! mount is refused when the journal needs recovery.
+//!
+//! ## Recovery
+//!
+//! `recoverAtMount` runs first in `Ext2::Reader::mount`, before the feature
+//! checks that would refuse `RECOVER` (incompat 0x4) and make a journal
+//! read-only. It acts when the image has `has_journal` and either `RECOVER`
+//! is set or the journal superblock has a non-zero `s_start`. The ext
+//! superblock is checked as the mount does with `RECOVER` ignored, so an
+//! image the kernel cannot read at all (an unknown incompatible feature, a
+//! bad geometry) is refused with that reason and nothing is replayed. A
+//! read-only-compatible feature does not stop it (as on Linux, the journal
+//! is part of what makes the image readable): the image is replayed and then
+//! mounted read-only.
+//!
+//! The three passes of jbd2 (`walk`), each reading the log from `s_start`
+//! with the sequence `s_sequence` and stopping at the first block that is
+//! not a block of the transaction it expects (no magic, another sequence
+//! number, an unknown type):
+//!
+//! ```text
+//!   scan     validates every descriptor and revoke block, finds the end: the
+//!            first sequence number that has no commit block, so a transaction
+//!            that was not committed ends the log and is not applied; counts
+//!            the revoke records
+//!   revoke   puts every revoke record of the committed transactions in a
+//!            table: block number to the highest sequence number that revoked it
+//!   replay   writes every tagged block of the committed transactions to its
+//!            place in log order, so the later copy of a block wins, except
+//!            the blocks a revoke record covers: a record of sequence R
+//!            covers the transactions up to and including R, not later ones
+//! ```
+//!
+//! Nothing is written before the scan has ended without an error. A
+//! descriptor tag whose UUID runs past its block, a block number at or past
+//! the end of the file system, a revoke count that does not fit its block
+//! and a log longer than the journal (sequence numbers that never end) are
+//! `CORRUPT` and refuse the mount. After the replay: FLUSH, the journal
+//! superblock gets `s_start` 0 and `s_sequence` two past the last replayed
+//! transaction (jbd2 skips one number so that no stale commit block of the
+//! old log can match), `RECOVER` is cleared in the ext superblock, FLUSH. A
+//! failed write after the replay began leaves the journal as it was and the
+//! mount is refused: the replay writes the same blocks again at the next
+//! mount. `RECOVER` with an empty journal replays nothing: the flag is cleared
+//! and `s_sequence` goes one on, as jbd2 does.
+//!
+//! The mount then goes on as for a clean journal: compat `has_journal` makes
+//! it read-only with the journal reason.
+//!
+//! ## Block paths and the cache
+//!
+//! The journal's blocks and the replayed blocks are read and written one
+//! 4 KiB block per request straight through `Virtio::Block`, as file data is,
+//! not through `Dev::Blocks`. The journal inode and its map are read through
+//! the cache (`readInode`, `blockOf`), which therefore may hold a copy of the
+//! group descriptors, the inode table or an indirect block that the replay
+//! then changes: after a replay `Dev::Blocks::forget` drops every cached
+//! block of the disk, before anything else reads it. Nothing of the disk is
+//! cached when a mount starts and `forget` keeps only referenced or dirty
+//! blocks, of which there are none, so nothing stale survives.
+//!
+//! ## Locking
+//!
+//! None of its own: the mount runs once on the boot thread before the VFS
+//! exists, and the functions keep their state in the caller's records and in
+//! frames and heap blocks they free before they return.
+
+import Boot from "@boot";
+import Dev from "@dev";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+namespace Ext2 {
+  /// What a recovery reads from the journal superblock and counts: see the
+  /// module header. `recoverAtMount` and the passes fill it.
+  @cLayout
+  record JournalLog {
+    /// `s_first`, `s_maxlen`, `s_start` and `s_sequence` of the journal
+    /// superblock.
+    public first: u64;
+    public maxLength: u64;
+    public start: u64;
+    public sequence: u64;
+
+    /// The feature words of the journal superblock.
+    public compat: u64;
+    public incompat: u64;
+    public roCompat: u64;
+
+    /// The scan's findings: the first sequence number without a commit block,
+    /// the committed transactions before it and the revoke records it saw.
+    public endSequence: u64;
+    public transactions: u64;
+    public records: u64;
+
+    /// The replay's counts: blocks written in place, and tagged blocks not
+    /// written because a revoke record covers them.
+    public blocks: u64;
+    public revoked: u64;
+
+    /// True once the recovery changed the disk (a replay, or the flag of an
+    /// empty journal cleared).
+    public recovered: boolean;
+
+    /// The revoke table: `slots` pairs of words, each the block number plus 1
+    /// (0 for a free slot) and the sequence number of the record. Null while
+    /// there is no table.
+    public table: *mut u64;
+    public slots: u64;
+  }
+}
+
+/// The bytes `recoverAtMount` checks as a superblock with `RECOVER` ignored.
+record JournalState {
+  static mut superblock: u8[1024];
+}
+
+namespace Ext2::Journal {
+  /// Results shared with `Ext2::Reader`.
+  const OK: u64 = Ext2::Reader::OK;
+  const IO: u64 = Ext2::Reader::IO;
+  const UNSUPPORTED: u64 = Ext2::Reader::UNSUPPORTED;
+  const CORRUPT: u64 = Ext2::Reader::CORRUPT;
+  const END: u64 = Ext2::Reader::END;
+  const NO_MEMORY: u64 = Ext2::Writer::NO_MEMORY;
+
+  /// The header of every journal block and the types of those that have one.
+  const MAGIC: u64 = 0xC03B3998;
+  const BLOCK_DESCRIPTOR: u64 = 1;
+  const BLOCK_COMMIT: u64 = 2;
+  const BLOCK_SUPERBLOCK_V2: u64 = 4;
+  const BLOCK_REVOKE: u64 = 5;
+
+  /// Journal features: compat CHECKSUM (refused) and incompat REVOKE (accepted).
+  const COMPAT_CHECKSUM: u64 = 1;
+  const INCOMPAT_REVOKE: u64 = 1;
+
+  /// Tag flags.
+  const TAG_ESCAPE: u64 = 1;
+  const TAG_SAME_UUID: u64 = 2;
+  const TAG_LAST: u64 = 8;
+
+  /// Sizes: a journal block, the header, a tag, the UUID after a tag, the
+  /// header of a revoke block, a revoke record.
+  const BLOCK_SIZE: u64 = 4096;
+  const HEADER_BYTES: u64 = 12;
+  const TAG_BYTES: u64 = 8;
+  const UUID_BYTES: u64 = 16;
+  const REVOKE_HEADER_BYTES: u64 = 16;
+  const RECORD_BYTES: u64 = 4;
+
+  /// The fewest blocks a journal may have (4 MiB), as `e2fsck` requires.
+  const MIN_BLOCKS: u64 = 1024;
+
+  /// Sequence numbers are 32 bits.
+  const SEQUENCE_MASK: u64 = 0xFFFFFFFF;
+  const SEQUENCE_HALF: u64 = 0x80000000;
+
+  /// Journal superblock fields: offsets in block 0 of the journal.
+  const SB_TYPE: u64 = 4;
+  const SB_BLOCK_SIZE: u64 = 12;
+  const SB_MAX_LENGTH: u64 = 16;
+  const SB_FIRST: u64 = 20;
+  const SB_SEQUENCE: u64 = 24;
+  const SB_START: u64 = 28;
+  const SB_COMPAT: u64 = 36;
+  const SB_INCOMPAT: u64 = 40;
+  const SB_RO_COMPAT: u64 = 44;
+
+  /// Revoke block field: the byte count.
+  const REVOKE_COUNT: u64 = 12;
+
+  /// Ext superblock fields: offsets from the start of the superblock.
+  const EXT_COMPAT: u64 = 92;
+  const EXT_INCOMPAT: u64 = 96;
+  const EXT_JOURNAL_UUID: u64 = 0xD0;
+  const EXT_JOURNAL_INODE: u64 = 0xE0;
+  const EXT_JOURNAL_DEVICE: u64 = 0xE4;
+
+  /// Incompat `RECOVER`, and compat `HAS_JOURNAL`.
+  const INCOMPAT_RECOVER: u64 = 0x4;
+  const COMPAT_HAS_JOURNAL: u64 = 0x4;
+
+  /// The passes.
+  const PASS_SCAN: u64 = 0;
+  const PASS_REVOKE: u64 = 1;
+  const PASS_REPLAY: u64 = 2;
+
+  /// Multiplier of the revoke table's hash (2^32 divided by the golden ratio).
+  const HASH_MULTIPLIER: u64 = 0x9E3779B1;
+
+  /// Brings the journal of the file system on `disk` in order before `mount`
+  /// reads it, as the module header says. Returns `OK` when there was nothing
+  /// to do, when it recovered the journal (`(*log).recovered`, with the counts
+  /// of the replay) or when the journal is one it leaves alone: clean, with
+  /// features or a shape the kernel does not understand (the mount then goes
+  /// read-only, with the journal reason). Otherwise a status with
+  /// `(*fs).reason` set: the refusal of the ext superblock, or a
+  /// `REASON_JOURNAL_*` code. Needs interrupts on (the driver sleeps on its
+  /// interrupt). `*log` is overwritten.
+  function recoverAtMount(disk: u64, fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): u64 {
+    reset(log);
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      (*fs).reason = Ext2::Reader::REASON_JOURNAL_FAILED;
+      return NO_MEMORY;
+    }
+
+    let result: u64 = recoverFrom(disk, fs, log, frame);
+
+    Mm::Pmm::freeFrame(frame);
+
+    return result;
+  }
+
+  /// `recoverAtMount` with the frame it works in.
+  function recoverFrom(disk: u64, fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, frame: u64): u64 {
+    if (readRaw(disk, 0, frame) != OK) {
+      (*fs).reason = Ext2::Reader::REASON_READ_FAILED;
+      return IO;
+    }
+
+    let superblock: *u8 = (Boot::Hhdm::toVirtual(frame) as *u8) + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    if ((Ext2::Reader::read32(superblock, EXT_COMPAT) & COMPAT_HAS_JOURNAL) == 0) {
+      return OK;
+    }
+
+    let marked: boolean = (Ext2::Reader::read32(superblock, EXT_INCOMPAT) & INCOMPAT_RECOVER) != 0;
+
+    Lib::Mem::copy(&mut JournalState::superblock[0] as *mut u8, superblock, 1024);
+    Ext2::Writer::write32(&mut JournalState::superblock[0] as *mut u8, EXT_INCOMPAT,
+      Ext2::Reader::read32(superblock, EXT_INCOMPAT) & ~INCOMPAT_RECOVER);
+
+    let diskBlocks: u64 = Virtio::Block::capacity(disk) / Dev::Blocks::SECTORS_PER_BLOCK;
+    let checked: u64 = Ext2::Reader::checkSuperblock(&JournalState::superblock[0] as *u8, diskBlocks, fs);
+
+    if (checked != OK) {
+      return marked ? checked : OK;
+    }
+
+    let inum: u64 = Ext2::Reader::read32(superblock, EXT_JOURNAL_INODE);
+    let external: boolean = inum == 0 || Ext2::Reader::read32(superblock, EXT_JOURNAL_DEVICE) != 0
+      || !isZero(superblock + EXT_JOURNAL_UUID, UUID_BYTES);
+
+    if (external) {
+      return marked ? refuse(fs, Ext2::Reader::REASON_JOURNAL_EXTERNAL) : OK;
+    }
+
+    return recoverInode(disk, fs, log, inum, marked, frame);
+  }
+
+  /// The part of `recoverFrom` that reads the journal inode and its
+  /// superblock and decides what to do. `marked` is the state of `RECOVER`.
+  /// Anything wrong with a journal that no flag says needs recovery is left to
+  /// the mount, which makes it read-only.
+  function recoverInode(disk: u64, fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, inum: u64, marked: boolean,
+    frame: u64): u64 {
+    let mut inodeRecord: Ext2::Inode;
+    let inode: *mut Ext2::Inode = &mut inodeRecord as *mut Ext2::Inode;
+    let read: u64 = Ext2::Reader::readInode(fs as *Ext2::FileSystem, inum, inode);
+
+    if (read != OK || !Ext2::Reader::isFile(inode as *Ext2::Inode) || (*inode).size / BLOCK_SIZE < MIN_BLOCKS) {
+      return marked ? refuse(fs, Ext2::Reader::REASON_JOURNAL_INODE) : OK;
+    }
+
+    if (readLogBlock(fs as *Ext2::FileSystem, inode as *Ext2::Inode, 0, frame) != OK) {
+      return marked ? refuse(fs, Ext2::Reader::REASON_JOURNAL_FAILED) : OK;
+    }
+
+    let reason: u64 = parseSuperblock(Boot::Hhdm::toVirtual(frame) as *u8, (*inode).size / BLOCK_SIZE, log);
+
+    if (reason != Ext2::Reader::REASON_NONE) {
+      return marked ? refuse(fs, reason) : OK;
+    }
+
+    if (!marked && (*log).start == 0) {
+      return OK;
+    }
+
+    if (!isSupported(log as *Ext2::JournalLog)) {
+      return refuse(fs, Ext2::Reader::REASON_JOURNAL_FEATURES);
+    }
+
+    return replayAndClose(disk, fs, log, inode as *Ext2::Inode, frame);
+  }
+
+  /// Runs the recovery of a journal `recoverInode` accepted: nothing to replay
+  /// when `s_start` is 0, else the passes; then the superblocks, and the cache
+  /// of the disk is dropped.
+  function replayAndClose(disk: u64, fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, inode: *Ext2::Inode,
+    frame: u64): u64 {
+    let mut result: u64 = OK;
+
+    if ((*log).start != 0) {
+      result = recover(fs as *Ext2::FileSystem, inode, log);
+    }
+
+    if (result == OK) {
+      result = closeRecovery(fs as *Ext2::FileSystem, inode, log, frame);
+    }
+
+    let kept: u64 = Dev::Blocks::forget(disk);
+
+    if (result == CORRUPT) {
+      return refuse(fs, Ext2::Reader::REASON_JOURNAL_CORRUPT);
+    }
+
+    if (result != OK || kept != 0) {
+      return refuse(fs, Ext2::Reader::REASON_JOURNAL_FAILED);
+    }
+
+    (*log).recovered = true;
+
+    return OK;
+  }
+
+  /// Sets the refusal `reason` of `*fs` and answers its status.
+  function refuse(fs: *mut Ext2::FileSystem, reason: u64): u64 {
+    (*fs).reason = reason;
+
+    if (reason == Ext2::Reader::REASON_JOURNAL_FAILED) {
+      return IO;
+    }
+
+    if (reason == Ext2::Reader::REASON_JOURNAL_CORRUPT || reason == Ext2::Reader::REASON_JOURNAL_INODE
+      || reason == Ext2::Reader::REASON_JOURNAL_SUPERBLOCK) {
+      return CORRUPT;
+    }
+
+    return UNSUPPORTED;
+  }
+
+  /// Checks the 4096 bytes of the journal superblock at `block` for a journal
+  /// file of `fileBlocks` blocks, as the module header says, and fills `*log`
+  /// from it. Returns `REASON_NONE`, `REASON_JOURNAL_SUPERBLOCK` or
+  /// `REASON_JOURNAL_INODE` (the file is shorter than `s_maxlen`). Reads
+  /// nothing from a disk.
+  function parseSuperblock(block: *u8, fileBlocks: u64, log: *mut Ext2::JournalLog): u64 {
+    let maxLength: u64 = readBig32(block, SB_MAX_LENGTH);
+    let first: u64 = readBig32(block, SB_FIRST);
+    let start: u64 = readBig32(block, SB_START);
+
+    if (readBig32(block, 0) != MAGIC || readBig32(block, SB_TYPE) != BLOCK_SUPERBLOCK_V2
+      || readBig32(block, SB_BLOCK_SIZE) != BLOCK_SIZE) {
+      return Ext2::Reader::REASON_JOURNAL_SUPERBLOCK;
+    }
+
+    if (maxLength < MIN_BLOCKS || first == 0 || first >= maxLength) {
+      return Ext2::Reader::REASON_JOURNAL_SUPERBLOCK;
+    }
+
+    if (start != 0 && (start < first || start >= maxLength)) {
+      return Ext2::Reader::REASON_JOURNAL_SUPERBLOCK;
+    }
+
+    if (maxLength > fileBlocks) {
+      return Ext2::Reader::REASON_JOURNAL_INODE;
+    }
+
+    (*log).first = first;
+    (*log).maxLength = maxLength;
+    (*log).start = start;
+    (*log).sequence = readBig32(block, SB_SEQUENCE);
+    (*log).compat = readBig32(block, SB_COMPAT);
+    (*log).incompat = readBig32(block, SB_INCOMPAT);
+    (*log).roCompat = readBig32(block, SB_RO_COMPAT);
+
+    return Ext2::Reader::REASON_NONE;
+  }
+
+  /// True when the features of `*log` are ones the passes implement.
+  function isSupported(log: *Ext2::JournalLog): boolean {
+    return ((*log).incompat & ~INCOMPAT_REVOKE) == 0 && ((*log).compat & COMPAT_CHECKSUM) == 0 && (*log).roCompat == 0;
+  }
+
+  /// Runs the three passes over the log of `*log` (as `parseSuperblock` filled
+  /// it) and writes the committed transactions in place, then flushes. `OK`,
+  /// `CORRUPT` for a log that breaks a rule of the module header, `IO` when a
+  /// block cannot be read or written, `NO_MEMORY` for the revoke table.
+  /// Nothing is written unless the scan ended without an error.
+  function recover(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog): u64 {
+    (*log).endSequence = 0;
+    (*log).transactions = 0;
+    (*log).records = 0;
+    (*log).blocks = 0;
+    (*log).revoked = 0;
+    (*log).table = null;
+    (*log).slots = 0;
+
+    let first: u64 = Mm::Pmm::allocateFrame();
+    let second: u64 = Mm::Pmm::allocateFrame();
+
+    if (first == Mm::Pmm::NO_FRAME || second == Mm::Pmm::NO_FRAME) {
+      freeFrames(first, second);
+      return NO_MEMORY;
+    }
+
+    let mut result: u64 = walk(fs, inode, log, PASS_SCAN, first, second);
+
+    if (result == OK) {
+      result = makeTable(log);
+    }
+
+    if (result == OK) {
+      result = walk(fs, inode, log, PASS_REVOKE, first, second);
+    }
+
+    if (result == OK) {
+      result = walk(fs, inode, log, PASS_REPLAY, first, second);
+    }
+
+    freeTable(log);
+    freeFrames(first, second);
+
+    if (result != OK) {
+      return result;
+    }
+
+    return flushDisk((*fs).disk);
+  }
+
+  /// Frees the frames of `recover` that were allocated.
+  function freeFrames(first: u64, second: u64): void {
+    if (first != Mm::Pmm::NO_FRAME) {
+      Mm::Pmm::freeFrame(first);
+    }
+
+    if (second != Mm::Pmm::NO_FRAME) {
+      Mm::Pmm::freeFrame(second);
+    }
+  }
+
+  /// One pass over the log (`PASS_*`), `block` being the frame the log blocks
+  /// are read into and `data` the frame a replayed block goes through.
+  /// `PASS_SCAN` sets `endSequence` and `transactions`.
+  function walk(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog, pass: u64, frame: u64,
+    data: u64): u64 {
+    let bytes: *u8 = Boot::Hhdm::toVirtual(frame) as *u8;
+    let capacity: u64 = (*log).maxLength - (*log).first;
+    let mut next: u64 = (*log).start;
+    let mut sequence: u64 = (*log).sequence;
+    let mut used: u64 = 0;
+
+    while (pass == PASS_SCAN || sequence != (*log).endSequence) {
+      let read: u64 = readLogBlock(fs, inode, next, frame);
+
+      if (read != OK) {
+        return read;
+      }
+
+      next = wrap(log as *Ext2::JournalLog, next + 1);
+      used += 1;
+
+      if (readBig32(bytes, 0) != MAGIC || readBig32(bytes, 8) != sequence) {
+        break;
+      }
+
+      if (used > capacity) {
+        return CORRUPT;
+      }
+
+      let kind: u64 = readBig32(bytes, 4);
+
+      if (kind == BLOCK_COMMIT) {
+        sequence = (sequence + 1) & SEQUENCE_MASK;
+      } else if (kind == BLOCK_DESCRIPTOR) {
+        let status: u64 = descriptor(fs, inode, log, pass, bytes, sequence, &mut next as *mut u64, &mut used as *mut u64, data);
+
+        if (status != OK) {
+          return status;
+        }
+      } else if (kind == BLOCK_REVOKE) {
+        let status: u64 = revokeBlock(log, pass, bytes, sequence);
+
+        if (status != OK) {
+          return status;
+        }
+      } else {
+        break;
+      }
+    }
+
+    if (pass == PASS_SCAN) {
+      (*log).endSequence = sequence;
+      (*log).transactions = (sequence + 0x100000000 - (*log).sequence) & SEQUENCE_MASK;
+    }
+
+    return OK;
+  }
+
+  /// A descriptor block of transaction `sequence` in `block`: every tag is
+  /// checked and the blocks it names are stepped over (`*next`, `*used`);
+  /// in `PASS_REPLAY` each is also written in place.
+  function descriptor(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog, pass: u64, block: *u8,
+    sequence: u64, next: *mut u64, used: *mut u64, data: u64): u64 {
+    let mut offset: u64 = HEADER_BYTES;
+
+    while (true) {
+      let mut number: u64 = 0;
+      let mut flags: u64 = 0;
+      let found: u64 = nextTag(block, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64);
+
+      if (found == END) {
+        break;
+      }
+
+      if (found != OK || number >= (*fs).blocksCount) {
+        return CORRUPT;
+      }
+
+      let at: u64 = *next;
+
+      *next = wrap(log as *Ext2::JournalLog, at + 1);
+      *used += 1;
+
+      if (pass == PASS_REPLAY) {
+        let written: u64 = replayTag(fs, inode, log, number, flags, sequence, at, data);
+
+        if (written != OK) {
+          return written;
+        }
+      }
+
+      if ((flags & TAG_LAST) != 0) {
+        break;
+      }
+    }
+
+    return OK;
+  }
+
+  /// Reads the next tag of a descriptor block at `*offset` and moves `*offset`
+  /// past it and its UUID. `END` when no tag fits in what is left of the
+  /// block, `CORRUPT` when the UUID of the tag runs past it.
+  function nextTag(block: *u8, offset: *mut u64, number: *mut u64, flags: *mut u64): u64 {
+    let at: u64 = *offset;
+
+    if (at + TAG_BYTES > BLOCK_SIZE) {
+      return END;
+    }
+
+    *number = readBig32(block, at);
+    *flags = readBig16(block, at + 6);
+
+    let mut after: u64 = at + TAG_BYTES;
+
+    if ((*flags & TAG_SAME_UUID) == 0) {
+      if (after + UUID_BYTES > BLOCK_SIZE) {
+        return CORRUPT;
+      }
+
+      after += UUID_BYTES;
+    }
+
+    *offset = after;
+
+    return OK;
+  }
+
+  /// Writes the block of the log at journal block `at` to file system block
+  /// `number`, unless a revoke record covers it, undoing the escape.
+  function replayTag(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog, number: u64, flags: u64,
+    sequence: u64, at: u64, data: u64): u64 {
+    if (isRevoked(log as *Ext2::JournalLog, number, sequence)) {
+      (*log).revoked += 1;
+      return OK;
+    }
+
+    let read: u64 = readLogBlock(fs, inode, at, data);
+
+    if (read != OK) {
+      return read;
+    }
+
+    if ((flags & TAG_ESCAPE) != 0) {
+      writeBig32(Boot::Hhdm::toVirtual(data), 0, MAGIC);
+    }
+
+    let written: u64 = writeRaw((*fs).disk, number, data);
+
+    if (written != OK) {
+      return written;
+    }
+
+    (*log).blocks += 1;
+
+    return OK;
+  }
+
+  /// A revoke block of transaction `sequence` in `block`: its count is
+  /// checked; `PASS_SCAN` counts its records, `PASS_REVOKE` puts them in the
+  /// table.
+  function revokeBlock(log: *mut Ext2::JournalLog, pass: u64, block: *u8, sequence: u64): u64 {
+    let bytes: u64 = readBig32(block, REVOKE_COUNT);
+
+    if (bytes < REVOKE_HEADER_BYTES || bytes > BLOCK_SIZE) {
+      return CORRUPT;
+    }
+
+    let count: u64 = (bytes - REVOKE_HEADER_BYTES) / RECORD_BYTES;
+
+    if (pass == PASS_SCAN) {
+      (*log).records += count;
+    }
+
+    if (pass == PASS_REVOKE) {
+      let mut index: u64 = 0;
+
+      while (index < count) {
+        tableInsert(log, readBig32(block, REVOKE_HEADER_BYTES + index * RECORD_BYTES), sequence);
+        index += 1;
+      }
+    }
+
+    return OK;
+  }
+
+  /// The block after `block` in the log: past `s_maxlen` it goes back to
+  /// `s_first`.
+  function wrap(log: *Ext2::JournalLog, block: u64): u64 {
+    if (block >= (*log).maxLength) {
+      return block - ((*log).maxLength - (*log).first);
+    }
+
+    return block;
+  }
+
+  /// True when sequence number `left` is later than `right`, 32 bits wrapping.
+  function isAfter(left: u64, right: u64): boolean {
+    let difference: u64 = (left + 0x100000000 - right) & SEQUENCE_MASK;
+
+    return difference != 0 && difference < SEQUENCE_HALF;
+  }
+
+  /// Allocates the revoke table for the records the scan counted: at least
+  /// twice as many slots, a power of two, none when there are no records.
+  function makeTable(log: *mut Ext2::JournalLog): u64 {
+    (*log).table = null;
+    (*log).slots = 0;
+
+    if ((*log).records == 0) {
+      return OK;
+    }
+
+    let mut slots: u64 = 16;
+
+    while (slots < (*log).records * 2) {
+      slots = slots * 2;
+    }
+
+    let table: *mut u64 = Mm::Heap::allocate(slots * 16, 16) as *mut u64;
+
+    if (table == null) {
+      return NO_MEMORY;
+    }
+
+    Lib::Mem::fill(table as *mut u8, 0, slots * 16);
+
+    (*log).table = table;
+    (*log).slots = slots;
+
+    return OK;
+  }
+
+  /// Frees the revoke table, when there is one.
+  function freeTable(log: *mut Ext2::JournalLog): void {
+    if ((*log).table != null) {
+      Mm::Heap::free((*log).table as *mut u8);
+    }
+
+    (*log).table = null;
+    (*log).slots = 0;
+  }
+
+  /// Records that transaction `sequence` revoked `block`: the table keeps the
+  /// latest sequence number of a block. Does nothing without a table.
+  function tableInsert(log: *mut Ext2::JournalLog, block: u64, sequence: u64): void {
+    if ((*log).slots == 0) {
+      return;
+    }
+
+    let mask: u64 = (*log).slots - 1;
+    let mut slot: u64 = (block * HASH_MULTIPLIER) & mask;
+
+    while (*((*log).table + slot * 2) != 0 && *((*log).table + slot * 2) != block + 1) {
+      slot = (slot + 1) & mask;
+    }
+
+    let key: *mut u64 = (*log).table + slot * 2;
+
+    if (*key == 0) {
+      *key = block + 1;
+      *(key + 1) = sequence;
+    } else if (isAfter(sequence, *(key + 1))) {
+      *(key + 1) = sequence;
+    }
+  }
+
+  /// True when a revoke record covers `block` for transaction `sequence`: one
+  /// whose sequence number is `sequence` or later.
+  function isRevoked(log: *Ext2::JournalLog, block: u64, sequence: u64): boolean {
+    if ((*log).slots == 0) {
+      return false;
+    }
+
+    let mask: u64 = (*log).slots - 1;
+    let mut slot: u64 = (block * HASH_MULTIPLIER) & mask;
+
+    while (*((*log).table + slot * 2) != 0) {
+      if (*((*log).table + slot * 2) == block + 1) {
+        return !isAfter(sequence, *((*log).table + slot * 2 + 1));
+      }
+
+      slot = (slot + 1) & mask;
+    }
+
+    return false;
+  }
+
+  /// After the passes (or for an empty journal): the journal superblock gets
+  /// `s_start` 0 and a new `s_sequence`, two past the last replayed
+  /// transaction, or one past the old one when `s_start` was 0 (as jbd2 sets
+  /// it), and `RECOVER` is cleared, with a FLUSH after both. `frame` is
+  /// scratch.
+  function closeRecovery(fs: *Ext2::FileSystem, inode: *Ext2::Inode, log: *mut Ext2::JournalLog, frame: u64): u64 {
+    let sequence: u64 = (*log).start != 0 ? (*log).endSequence + 1 : (*log).sequence + 1;
+    let reset: u64 = resetJournalSuperblock(fs, inode, sequence & SEQUENCE_MASK, frame);
+
+    if (reset != OK) {
+      return reset;
+    }
+
+    let cleared: u64 = clearRecover((*fs).disk, frame);
+
+    if (cleared != OK) {
+      return cleared;
+    }
+
+    return flushDisk((*fs).disk);
+  }
+
+  /// Writes `s_start` 0 and `s_sequence` `sequence` to the journal superblock.
+  function resetJournalSuperblock(fs: *Ext2::FileSystem, inode: *Ext2::Inode, sequence: u64, frame: u64): u64 {
+    let mut block: u64 = 0;
+    let mapped: u64 = Ext2::Reader::blockOf(fs, inode, 0, &mut block as *mut u64);
+
+    if (mapped != OK || block == 0) {
+      return mapped != OK ? mapped : CORRUPT;
+    }
+
+    let read: u64 = readRaw((*fs).disk, block, frame);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let bytes: *mut u8 = Boot::Hhdm::toVirtual(frame);
+
+    writeBig32(bytes, SB_SEQUENCE, sequence);
+    writeBig32(bytes, SB_START, 0);
+
+    return writeRaw((*fs).disk, block, frame);
+  }
+
+  /// Clears `RECOVER` in the ext superblock on `disk`; `frame` is scratch.
+  function clearRecover(disk: u64, frame: u64): u64 {
+    let read: u64 = readRaw(disk, 0, frame);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let superblock: *mut u8 = Boot::Hhdm::toVirtual(frame) + Ext2::Reader::SUPERBLOCK_OFFSET;
+
+    Ext2::Writer::write32(superblock, EXT_INCOMPAT, Ext2::Reader::read32(superblock as *u8, EXT_INCOMPAT) & ~INCOMPAT_RECOVER);
+
+    return writeRaw(disk, 0, frame);
+  }
+
+  /// Reads block `number` of the journal file into the frame at physical
+  /// `frame`, one request, through the file's own block map.
+  function readLogBlock(fs: *Ext2::FileSystem, inode: *Ext2::Inode, number: u64, frame: u64): u64 {
+    let mut block: u64 = 0;
+    let mapped: u64 = Ext2::Reader::blockOf(fs, inode, number, &mut block as *mut u64);
+
+    if (mapped != OK) {
+      return mapped;
+    }
+
+    if (block == 0) {
+      return CORRUPT;
+    }
+
+    return readRaw((*fs).disk, block, frame);
+  }
+
+  /// Reads disk block `block` into the frame at physical `frame`.
+  function readRaw(disk: u64, block: u64, frame: u64): u64 {
+    if (Virtio::Block::read(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame)
+      != Virtio::Block::OK) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// Writes the frame at physical `frame` to disk block `block`.
+  function writeRaw(disk: u64, block: u64, frame: u64): u64 {
+    if (Virtio::Block::write(disk, block * Dev::Blocks::SECTORS_PER_BLOCK, Dev::Blocks::SECTORS_PER_BLOCK, frame)
+      != Virtio::Block::OK) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// A FLUSH of `disk`, when it has one.
+  function flushDisk(disk: u64): u64 {
+    if (Virtio::Block::hasFlush(disk) && Virtio::Block::flush(disk) != Virtio::Block::OK) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// Zeroes `*log`: a recovery that found nothing.
+  function reset(log: *mut Ext2::JournalLog): void {
+    (*log).first = 0;
+    (*log).maxLength = 0;
+    (*log).start = 0;
+    (*log).sequence = 0;
+    (*log).compat = 0;
+    (*log).incompat = 0;
+    (*log).roCompat = 0;
+    (*log).endSequence = 0;
+    (*log).transactions = 0;
+    (*log).records = 0;
+    (*log).blocks = 0;
+    (*log).revoked = 0;
+    (*log).recovered = false;
+    (*log).table = null;
+    (*log).slots = 0;
+  }
+
+  /// True when the `count` bytes at `bytes` are all zero.
+  function isZero(bytes: *u8, count: u64): boolean {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      if (*(bytes + index) != 0) {
+        return false;
+      }
+
+      index += 1;
+    }
+
+    return true;
+  }
+
+  /// The big-endian 16-bit value at `bytes + offset`.
+  function readBig16(bytes: *u8, offset: u64): u64 {
+    return ((*(bytes + offset) as u64) << 8) | (*(bytes + offset + 1) as u64);
+  }
+
+  /// The big-endian 32-bit value at `bytes + offset`.
+  function readBig32(bytes: *u8, offset: u64): u64 {
+    return (readBig16(bytes, offset) << 16) | readBig16(bytes, offset + 2);
+  }
+
+  /// Stores the low 32 bits of `value` at `bytes + offset`, big endian.
+  function writeBig32(bytes: *mut u8, offset: u64, value: u64): void {
+    *(bytes + offset) = ((value >> 24) & 255) as u8;
+    *(bytes + offset + 1) = ((value >> 16) & 255) as u8;
+    *(bytes + offset + 2) = ((value >> 8) & 255) as u8;
+    *(bytes + offset + 3) = (value & 255) as u8;
+  }
+}

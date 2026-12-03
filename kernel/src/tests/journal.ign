@@ -1,0 +1,1003 @@
+//!
+//! # Journal Self-Test
+//!
+//! Checks `Ext2::Journal`, the jbd2 reader and replay of storage phase S8
+//! (task T1), without an image that has a journal: the default data disk has
+//! none, and `make replaytest` boots the images that do.
+//!
+//! ## Overview
+//!
+//! Two parts. The first works on blocks built in memory:
+//!
+//! - the big-endian readers and writers (bytes in memory order, a value wider
+//!   than 32 bits cut), `isAfter` on sequence numbers across 2^32 and `wrap`
+//!   of a log position;
+//! - descriptor tags: the 8-byte tag with and without the UUID that follows
+//!   it, the flags (ESCAPE, SAME_UUID, LAST_TAG), the end of the block, and a
+//!   UUID that runs past it (`CORRUPT`);
+//! - revoke blocks: the count of 16 to 4096 bytes and the records it holds,
+//!   and the table: a record covers its own sequence number and the ones
+//!   before it, not later ones, the latest record of a block wins, sequence
+//!   numbers wrap, blocks that all hash to one slot are told apart, no table
+//!   for no records;
+//! - the journal superblock: a valid one, then each refusal one at a time
+//!   (magic, block type, block size, length, `s_first`, `s_start`, a file too
+//!   short) and the feature words `isSupported` accepts and refuses.
+//!
+//! The second part (skipped without the scratch disk) replays journals of 12
+//! blocks that it writes to scratch blocks 200-211, through an inode record
+//! with 12 direct blocks, into blocks 220-229, which it fills with a mark
+//! first, and zeroes afterwards: a log that wraps with an escaped block, a
+//! revoke and a transaction without its commit block (the escape undone, the
+//! revoked and unfinished blocks untouched); the later copy of a block winning;
+//! a revoke older than a later copy of the block (written) and sequence numbers
+//! that wrap past 2^32; a revoke and a block of the same transaction (not
+//! written); and four defects that must be `CORRUPT` with nothing written even
+//! though a good transaction comes first (a UUID past its block, a revoke
+//! count past its block, a block number past the disk, a log that never
+//! ends). The counts of transactions, blocks written and blocks revoked are
+//! checked every time.
+//!
+//! It panics on the first violation.
+//!
+//! ```text
+//!   journal: self-test ok, big-endian fields, tags, revoke table, sequence numbers, the superblock and its refusals, replays on the scratch disk
+//!   journal: self-test ok, big-endian fields, tags, revoke table, sequence numbers, the superblock and its refusals, no replays on the scratch disk
+//! ```
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+import _ from "./ext2";
+
+/// The records the checks build, the tags of the descriptor being written and
+/// the two frames they work in.
+record JournalTestState {
+  static mut fs: Ext2::FileSystem;
+  static mut inode: Ext2::Inode;
+  static mut log: Ext2::JournalLog;
+  static mut numbers: u64[16];
+  static mut flags: u64[16];
+  static mut disk: u64 = 0;
+  static mut frame: u64 = 0;
+}
+
+namespace Tests::Journal {
+  /// The serial of the scratch disk.
+  const SCRATCH_SERIAL: str = "scratch";
+
+  /// Bytes of a block, and the blocks of the scratch disk.
+  const BLOCK: u64 = 4096;
+  const SCRATCH_BLOCKS: u64 = 256;
+
+  /// The journal of the replays: 12 blocks (0 is the superblock, which the
+  /// checks do not write: the log fields are set directly) at scratch block
+  /// 200, and the ten blocks the replays write.
+  const JOURNAL_BLOCKS: u64 = 12;
+  const JOURNAL_BASE: u64 = 200;
+  const TARGET_BASE: u64 = 220;
+  const TARGETS: u64 = 10;
+
+  /// The byte of a target block no replay wrote.
+  const MARK: u64 = 0x5E;
+
+  /// Header types of the journal blocks, as the module header of
+  /// `Ext2::Journal` names them.
+  const DESCRIPTOR: u64 = 1;
+  const COMMIT: u64 = 2;
+  const REVOKE: u64 = 5;
+
+  /// Tag flags.
+  const ESCAPE: u64 = 1;
+  const SAME_UUID: u64 = 2;
+  const LAST: u64 = 8;
+
+  /// Runs the checks. Interrupts are turned on for the scratch disk (the
+  /// driver sleeps on its interrupt) and left as found. Panics on the first
+  /// violation.
+  function run(): void {
+    let fs: *mut Ext2::FileSystem = &mut JournalTestState::fs as *mut Ext2::FileSystem;
+    let log: *mut Ext2::JournalLog = &mut JournalTestState::log as *mut Ext2::JournalLog;
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("journal self-test: no frame");
+    }
+
+    JournalTestState::frame = frame;
+
+    checkBigEndian(frame);
+    checkSequence();
+    checkWrap(log);
+    checkTags(frame);
+    checkRevokeBlocks(log, frame);
+    checkTable(log);
+    checkSuperblock(log, frame);
+
+    let wasEnabled: boolean = Arch::Cpu::interruptsEnabled();
+    let scratch: u64 = Tests::Ext2::findDisk(SCRATCH_SERIAL);
+
+    Arch::Cpu::enableInterrupts();
+
+    if (scratch == Virtio::Block::count()) {
+      Drivers::Console::writeLine("journal: self-test ok, big-endian fields, tags, revoke table, sequence numbers, the superblock and its refusals, no replays on the scratch disk");
+    } else {
+      JournalTestState::disk = scratch;
+      useFileSystem(fs, scratch);
+      checkReplays(fs, log);
+      Drivers::Console::writeLine("journal: self-test ok, big-endian fields, tags, revoke table, sequence numbers, the superblock and its refusals, replays on the scratch disk");
+    }
+
+    if (!wasEnabled) {
+      Arch::Cpu::disableInterrupts();
+    }
+
+    Mm::Pmm::freeFrame(frame);
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers.
+  // -------------------------------------------------------------------------
+
+  /// Prints `what` and panics unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("journal self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("journal self-test: a check failed");
+    }
+  }
+
+  /// The bytes of the frame at physical `frame`.
+  function bytesOf(frame: u64): *mut u8 {
+    return Boot::Hhdm::toVirtual(frame);
+  }
+
+  /// Zeroes the block at `frame`.
+  function zero(frame: u64): void {
+    Lib::Mem::fill(bytesOf(frame), 0, BLOCK);
+  }
+
+  /// Fills the block at `frame` with the pattern of `tag`: byte `i` is
+  /// `(tag * 37 + i * 7 + 3) & 255`, the first four bytes included.
+  function pattern(frame: u64, tag: u64): void {
+    let bytes: *mut u8 = bytesOf(frame);
+    let mut index: u64 = 0;
+
+    while (index < BLOCK) {
+      *(bytes + index) = ((tag * 37 + index * 7 + 3) & 255) as u8;
+      index += 1;
+    }
+  }
+
+  /// A journal header (magic, `kind`, `sequence`) at the start of the block.
+  function header(bytes: *mut u8, kind: u64, sequence: u64): void {
+    Ext2::Journal::writeBig32(bytes, 0, Ext2::Journal::MAGIC);
+    Ext2::Journal::writeBig32(bytes, 4, kind);
+    Ext2::Journal::writeBig32(bytes, 8, sequence);
+  }
+
+  /// A tag at `offset`: block `number`, `flags`.
+  function putTag(bytes: *mut u8, offset: u64, number: u64, flags: u64): void {
+    Ext2::Journal::writeBig32(bytes, offset, number);
+    *(bytes + offset + 4) = 0;
+    *(bytes + offset + 5) = 0;
+    *(bytes + offset + 6) = ((flags >> 8) & 255) as u8;
+    *(bytes + offset + 7) = (flags & 255) as u8;
+  }
+
+  // -------------------------------------------------------------------------
+  // In memory.
+  // -------------------------------------------------------------------------
+
+  /// The big-endian helpers.
+  function checkBigEndian(frame: u64): void {
+    let bytes: *mut u8 = bytesOf(frame);
+
+    zero(frame);
+    Ext2::Journal::writeBig32(bytes, 4, 0xC03B3998);
+    must(*(bytes + 4) == 0xC0 && *(bytes + 5) == 0x3B && *(bytes + 6) == 0x39 && *(bytes + 7) == 0x98,
+      "a 32-bit value is not stored most significant byte first");
+    must(Ext2::Journal::readBig32(bytes as *u8, 4) == 0xC03B3998, "a 32-bit value does not read back");
+    must(Ext2::Journal::readBig16(bytes as *u8, 4) == 0xC03B && Ext2::Journal::readBig16(bytes as *u8, 6) == 0x3998,
+      "a 16-bit value is not read most significant byte first");
+    must(*(bytes + 3) == 0 && *(bytes + 8) == 0, "a store wrote outside its four bytes");
+
+    Ext2::Journal::writeBig32(bytes, 0, 0x1AABBCCDD);
+    must(Ext2::Journal::readBig32(bytes as *u8, 0) == 0xAABBCCDD, "a value wider than 32 bits was not cut");
+
+    Ext2::Journal::writeBig32(bytes, 12, 0);
+    must(Ext2::Journal::readBig32(bytes as *u8, 12) == 0, "0 does not read back");
+
+    *(bytes + 20) = 0xFF;
+    *(bytes + 21) = 0xFF;
+    *(bytes + 22) = 0xFF;
+    *(bytes + 23) = 0xFF;
+    must(Ext2::Journal::readBig32(bytes as *u8, 20) == 0xFFFFFFFF, "0xFFFFFFFF reads with a sign");
+  }
+
+  /// `isAfter` across 2^32.
+  function checkSequence(): void {
+    must(Ext2::Journal::isAfter(1, 0), "1 is not after 0");
+    must(!Ext2::Journal::isAfter(0, 1), "0 is after 1");
+    must(!Ext2::Journal::isAfter(5, 5), "a number is after itself");
+    must(Ext2::Journal::isAfter(0, 0xFFFFFFFF), "0 is not after 0xFFFFFFFF");
+    must(!Ext2::Journal::isAfter(0xFFFFFFFF, 0), "0xFFFFFFFF is after 0");
+    must(Ext2::Journal::isAfter(0x7FFFFFFF, 0), "0x7FFFFFFF is not after 0");
+    must(!Ext2::Journal::isAfter(0x80000000, 0), "0x80000000 is after 0");
+    must(Ext2::Journal::isAfter(2, 0xFFFFFFFE), "2 is not after 0xFFFFFFFE");
+  }
+
+  /// `wrap` of a log position.
+  function checkWrap(log: *mut Ext2::JournalLog): void {
+    Ext2::Journal::reset(log);
+    (*log).first = 2;
+    (*log).maxLength = 10;
+
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 9) == 9, "the last block of the log wraps");
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 10) == 2, "the end of the journal does not wrap to s_first");
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 11) == 3, "one past the end does not wrap to s_first + 1");
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 2) == 2, "s_first wraps");
+
+    (*log).first = 1;
+    (*log).maxLength = 1024;
+
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 1024) == 1, "block 1024 of a 1024-block journal does not wrap to 1");
+    must(Ext2::Journal::wrap(log as *Ext2::JournalLog, 1023) == 1023, "block 1023 of a 1024-block journal wraps");
+  }
+
+  /// `Ext2::Journal::nextTag`: reads the tag at `*offset` and answers its
+  /// status.
+  function readTag(bytes: *u8, offset: *mut u64, number: *mut u64, flags: *mut u64): u64 {
+    return Ext2::Journal::nextTag(bytes, offset, number, flags);
+  }
+
+  /// Descriptor tags.
+  function checkTags(frame: u64): void {
+    let bytes: *mut u8 = bytesOf(frame);
+    let mut offset: u64 = 12;
+    let mut number: u64 = 0;
+    let mut flags: u64 = 0;
+
+    zero(frame);
+    header(bytes, DESCRIPTOR, 1);
+    putTag(bytes, 12, 100, 0);
+    putTag(bytes, 36, 101, SAME_UUID | ESCAPE);
+    putTag(bytes, 44, 0xFFFFFFFF, SAME_UUID | LAST);
+
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::OK
+      && number == 100 && flags == 0 && offset == 36, "a tag without SAME_UUID is not followed by its 16 bytes of UUID");
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::OK
+      && number == 101 && flags == (SAME_UUID | ESCAPE) && offset == 44, "a SAME_UUID tag is not 8 bytes");
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::OK
+      && number == 0xFFFFFFFF && flags == (SAME_UUID | LAST) && offset == 52, "the last tag is not read whole");
+
+    offset = BLOCK - 7;
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::END
+      && offset == BLOCK - 7, "a tag that does not fit is not the end of the block");
+
+    putTag(bytes, BLOCK - 8, 77, SAME_UUID);
+    offset = BLOCK - 8;
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::OK
+      && number == 77 && offset == BLOCK, "a tag in the last 8 bytes is not read");
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::END,
+      "the offset at the end of the block is not the end");
+
+    putTag(bytes, BLOCK - 24, 78, 0);
+    offset = BLOCK - 24;
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::OK
+      && offset == BLOCK, "a UUID that ends exactly at the end of the block is refused");
+
+    putTag(bytes, BLOCK - 20, 79, 0);
+    offset = BLOCK - 20;
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::CORRUPT,
+      "a UUID that runs past the block is not CORRUPT");
+
+    putTag(bytes, BLOCK - 8, 80, 0);
+    offset = BLOCK - 8;
+    must(readTag(bytes as *u8, &mut offset as *mut u64, &mut number as *mut u64, &mut flags as *mut u64) == Ext2::Reader::CORRUPT,
+      "a tag whose whole UUID is past the block is not CORRUPT");
+  }
+
+  /// A revoke block of `bytes` count `count` and then `records` records.
+  function putRevoke(bytes: *mut u8, sequence: u64, count: u64): void {
+    header(bytes, REVOKE, sequence);
+    Ext2::Journal::writeBig32(bytes, 12, count);
+  }
+
+  /// The count of a revoke block and the records it holds.
+  function checkRevokeBlocks(log: *mut Ext2::JournalLog, frame: u64): void {
+    let bytes: *mut u8 = bytesOf(frame);
+
+    zero(frame);
+    Ext2::Journal::reset(log);
+    putRevoke(bytes, 3, 16);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::OK && (*log).records == 0,
+      "a revoke block of 16 bytes has records");
+
+    putRevoke(bytes, 3, 24);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::OK && (*log).records == 2,
+      "a revoke block of 24 bytes does not have 2 records");
+
+    putRevoke(bytes, 3, BLOCK);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::OK && (*log).records == 1022,
+      "a revoke block of 4096 bytes does not have 1020 records");
+
+    putRevoke(bytes, 3, 15);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::CORRUPT,
+      "a revoke count below its header is not CORRUPT");
+
+    putRevoke(bytes, 3, 0);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::CORRUPT,
+      "a revoke count of 0 is not CORRUPT");
+
+    putRevoke(bytes, 3, BLOCK + 1);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_SCAN, bytes as *u8, 3) == Ext2::Reader::CORRUPT,
+      "a revoke count past its block is not CORRUPT");
+
+    putRevoke(bytes, 3, 0xFFFFFFFF);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_REVOKE, bytes as *u8, 3) == Ext2::Reader::CORRUPT,
+      "a huge revoke count is not CORRUPT in the revoke pass");
+
+    Ext2::Journal::reset(log);
+    (*log).records = 2;
+    must(Ext2::Journal::makeTable(log) == Ext2::Reader::OK, "the table of two records was not made");
+    putRevoke(bytes, 9, 24);
+    Ext2::Journal::writeBig32(bytes, 16, 500);
+    Ext2::Journal::writeBig32(bytes, 20, 0);
+    must(Ext2::Journal::revokeBlock(log, Ext2::Journal::PASS_REVOKE, bytes as *u8, 9) == Ext2::Reader::OK,
+      "a revoke block was refused in the revoke pass");
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 500, 9) && Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 0, 9)
+      && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 500, 10) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 1, 9),
+      "the records of a revoke block are not in the table");
+    Ext2::Journal::freeTable(log);
+  }
+
+  /// The revoke table.
+  function checkTable(log: *mut Ext2::JournalLog): void {
+    Ext2::Journal::reset(log);
+    must(Ext2::Journal::makeTable(log) == Ext2::Reader::OK && (*log).table == null && (*log).slots == 0,
+      "a table was made for no records");
+    Ext2::Journal::tableInsert(log, 5, 5);
+    must(!Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 5, 5), "a block is revoked without a table");
+
+    (*log).records = 3;
+    must(Ext2::Journal::makeTable(log) == Ext2::Reader::OK && (*log).table != null && (*log).slots == 16,
+      "the table of three records is not 16 slots");
+
+    Ext2::Journal::tableInsert(log, 10, 5);
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 5), "a record does not cover its own sequence number");
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 4), "a record does not cover an earlier sequence number");
+    must(!Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 6), "a record covers a later sequence number");
+    must(!Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 11, 5), "a record covers another block");
+
+    Ext2::Journal::tableInsert(log, 0, 7);
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 0, 7) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 0, 8),
+      "block 0 is not told from a free slot");
+
+    Ext2::Journal::tableInsert(log, 10, 9);
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 8) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 10),
+      "a later record of a block does not replace the earlier one");
+
+    Ext2::Journal::tableInsert(log, 10, 2);
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 10, 9), "an earlier record replaced a later one");
+
+    Ext2::Journal::tableInsert(log, 50, 1);
+    must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 50, 0xFFFFFFFF) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 50, 2),
+      "a record does not cover a sequence number before 2^32 that wraps to it");
+    Ext2::Journal::freeTable(log);
+    must((*log).table == null && (*log).slots == 0, "the table was not freed");
+
+    (*log).records = 100;
+    must(Ext2::Journal::makeTable(log) == Ext2::Reader::OK && (*log).slots == 256, "the table of 100 records is not 256 slots");
+
+    let mut block: u64 = 1;
+
+    while (block <= 100) {
+      Ext2::Journal::tableInsert(log, block, block);
+      block += 1;
+    }
+
+    block = 1;
+
+    while (block <= 100) {
+      must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, block, block) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, block, block + 1),
+        "one of 100 records is lost");
+      block += 1;
+    }
+
+    must(!Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 101, 1) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, 5000, 1),
+      "a block with no record is revoked");
+    Ext2::Journal::freeTable(log);
+
+    (*log).records = 20;
+    must(Ext2::Journal::makeTable(log) == Ext2::Reader::OK, "the table of 20 records was not made");
+
+    block = 1;
+
+    while (block <= 20) {
+      Ext2::Journal::tableInsert(log, block * 256, block);
+      block += 1;
+    }
+
+    block = 1;
+
+    while (block <= 20) {
+      must(Ext2::Journal::isRevoked(log as *Ext2::JournalLog, block * 256, block) && !Ext2::Journal::isRevoked(log as *Ext2::JournalLog, block * 256, block + 1),
+        "blocks that hash to one slot are mixed up");
+      block += 1;
+    }
+
+    Ext2::Journal::freeTable(log);
+  }
+
+  /// A journal superblock in `bytes`: `maxLength`, `first`, `start`, the
+  /// sequence and the three feature words, with magic, type 4, block size 4096.
+  function putSuperblock(bytes: *mut u8, maxLength: u64, first: u64, start: u64, compat: u64, incompat: u64, roCompat: u64): void {
+    Lib::Mem::fill(bytes, 0, BLOCK);
+    header(bytes, 4, 0);
+    Ext2::Journal::writeBig32(bytes, 12, 4096);
+    Ext2::Journal::writeBig32(bytes, 16, maxLength);
+    Ext2::Journal::writeBig32(bytes, 20, first);
+    Ext2::Journal::writeBig32(bytes, 24, 7);
+    Ext2::Journal::writeBig32(bytes, 28, start);
+    Ext2::Journal::writeBig32(bytes, 36, compat);
+    Ext2::Journal::writeBig32(bytes, 40, incompat);
+    Ext2::Journal::writeBig32(bytes, 44, roCompat);
+  }
+
+  /// `parseSuperblock` answers `reason` for the superblock in `bytes` and a
+  /// file of `fileBlocks` blocks.
+  function expectReason(log: *mut Ext2::JournalLog, bytes: *mut u8, fileBlocks: u64, reason: u64, what: str): void {
+    Ext2::Journal::reset(log);
+    must(Ext2::Journal::parseSuperblock(bytes as *u8, fileBlocks, log) == reason, what);
+  }
+
+  /// The journal superblock and its refusals.
+  function checkSuperblock(log: *mut Ext2::JournalLog, frame: u64): void {
+    let bytes: *mut u8 = bytesOf(frame);
+    let none: u64 = Ext2::Reader::REASON_NONE;
+    let bad: u64 = Ext2::Reader::REASON_JOURNAL_SUPERBLOCK;
+    let short: u64 = Ext2::Reader::REASON_JOURNAL_INODE;
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, none, "a valid journal superblock is refused");
+    must((*log).first == 1 && (*log).maxLength == 1024 && (*log).start == 0 && (*log).sequence == 7 && (*log).compat == 0
+      && (*log).incompat == 1 && (*log).roCompat == 0, "the fields of the journal superblock are not read");
+
+    putSuperblock(bytes, 2048, 5, 2047, 0, 0, 0);
+    expectReason(log, bytes, 4096, none, "a log with the largest start is refused");
+    must((*log).first == 5 && (*log).maxLength == 2048 && (*log).start == 2047, "s_first, s_maxlen and s_start are not read");
+
+    putSuperblock(bytes, 1024, 1, 1, 0, 0, 0);
+    expectReason(log, bytes, 1024, none, "a log that starts at s_first is refused");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    Ext2::Journal::writeBig32(bytes, 0, 0xC03B3999);
+    expectReason(log, bytes, 1024, bad, "a journal superblock with another magic is accepted");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    Ext2::Journal::writeBig32(bytes, 4, 3);
+    expectReason(log, bytes, 1024, bad, "a version 1 journal superblock is accepted");
+
+    Ext2::Journal::writeBig32(bytes, 4, 1);
+    expectReason(log, bytes, 1024, bad, "a descriptor block is accepted as a journal superblock");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    Ext2::Journal::writeBig32(bytes, 12, 1024);
+    expectReason(log, bytes, 1024, bad, "a block size of 1024 is accepted");
+
+    Ext2::Journal::writeBig32(bytes, 12, 8192);
+    expectReason(log, bytes, 1024, bad, "a block size of 8192 is accepted");
+
+    putSuperblock(bytes, 1023, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 2048, bad, "a journal of 1023 blocks is accepted");
+
+    putSuperblock(bytes, 0, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 2048, bad, "a journal of 0 blocks is accepted");
+
+    putSuperblock(bytes, 1024, 0, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_first 0 is accepted");
+
+    putSuperblock(bytes, 1024, 1024, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_first at s_maxlen is accepted");
+
+    putSuperblock(bytes, 1024, 1025, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_first past s_maxlen is accepted");
+
+    putSuperblock(bytes, 1024, 2, 1, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_start before s_first is accepted");
+
+    putSuperblock(bytes, 1024, 1, 1024, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_start at s_maxlen is accepted");
+
+    putSuperblock(bytes, 1024, 1, 0xFFFFFFFF, 0, 1, 0);
+    expectReason(log, bytes, 1024, bad, "s_start 0xFFFFFFFF is accepted");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 1023, short, "a journal longer than its file is accepted");
+
+    putSuperblock(bytes, 2048, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, short, "a journal of 2048 blocks in a file of 1024 is accepted");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, none, "the journal of the file's own length is refused");
+
+    checkFeatures(log, bytes);
+  }
+
+  /// `isSupported`.
+  function checkFeatures(log: *mut Ext2::JournalLog, bytes: *mut u8): void {
+    putSuperblock(bytes, 1024, 1, 0, 0, 0, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a journal without features is refused");
+    must(Ext2::Journal::isSupported(log as *Ext2::JournalLog), "a journal without features is not supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a journal with REVOKE is refused");
+    must(Ext2::Journal::isSupported(log as *Ext2::JournalLog), "REVOKE is not supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 1, 1, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a journal with the checksum feature is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "the compat CHECKSUM feature is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 0x2, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a 64BIT journal is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "64BIT is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 0x5, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "an ASYNC_COMMIT journal is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "ASYNC_COMMIT is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 0x8, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a CSUM_V2 journal is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "CSUM_V2 is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 0x10, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a CSUM_V3 journal is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "CSUM_V3 is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 0x20, 0);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a FAST_COMMIT journal is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "FAST_COMMIT is supported");
+
+    putSuperblock(bytes, 1024, 1, 0, 0, 1, 1);
+    expectReason(log, bytes, 1024, Ext2::Reader::REASON_NONE, "a journal with a read-only-compatible feature is refused to parse");
+    must(!Ext2::Journal::isSupported(log as *Ext2::JournalLog), "a read-only-compatible journal feature is supported");
+  }
+
+  // -------------------------------------------------------------------------
+  // Replays on the scratch disk.
+  // -------------------------------------------------------------------------
+
+  /// A file system of `SCRATCH_BLOCKS` blocks on `disk` and an inode whose 12
+  /// direct blocks are the journal's blocks.
+  function useFileSystem(fs: *mut Ext2::FileSystem, disk: u64): void {
+    let inode: *mut Ext2::Inode = &mut JournalTestState::inode as *mut Ext2::Inode;
+    let mut slot: u64 = 0;
+
+    Ext2::Reader::clear(fs);
+    (*fs).disk = disk;
+    (*fs).blockSize = BLOCK;
+    (*fs).blocksCount = SCRATCH_BLOCKS;
+
+    (*inode).number = 8;
+    (*inode).mode = Ext2::Reader::TYPE_FILE;
+    (*inode).flags = 0;
+    (*inode).size = JOURNAL_BLOCKS * BLOCK;
+
+    while (slot < 15) {
+      (*inode).blocks[slot] = 0;
+
+      if (slot < JOURNAL_BLOCKS) {
+        (*inode).blocks[slot] = (JOURNAL_BASE + slot) as u32;
+      }
+
+      slot += 1;
+    }
+  }
+
+  /// Writes the frame to scratch block `block`.
+  function putBlock(block: u64, frame: u64): void {
+    must(Virtio::Block::write(JournalTestState::disk, block * 8, 8, frame) == Virtio::Block::OK, "a scratch block did not write");
+  }
+
+  /// Reads scratch block `block` into `frame`.
+  function getBlock(block: u64, frame: u64): void {
+    must(Virtio::Block::read(JournalTestState::disk, block * 8, 8, frame) == Virtio::Block::OK, "a scratch block did not read");
+  }
+
+  /// Blanks the journal and marks the ten target blocks.
+  function resetScratch(): void {
+    let frame: u64 = JournalTestState::frame;
+    let mut block: u64 = 0;
+
+    zero(frame);
+
+    while (block < JOURNAL_BLOCKS) {
+      putBlock(JOURNAL_BASE + block, frame);
+      block += 1;
+    }
+
+    Lib::Mem::fill(bytesOf(frame), MARK as i32, BLOCK);
+    block = 0;
+
+    while (block < TARGETS) {
+      putBlock(TARGET_BASE + block, frame);
+      block += 1;
+    }
+  }
+
+  /// Zeroes what the replays used.
+  function clearScratch(): void {
+    let frame: u64 = JournalTestState::frame;
+    let mut block: u64 = 0;
+
+    zero(frame);
+
+    while (block < JOURNAL_BLOCKS) {
+      putBlock(JOURNAL_BASE + block, frame);
+      block += 1;
+    }
+
+    block = 0;
+
+    while (block < TARGETS) {
+      putBlock(TARGET_BASE + block, frame);
+      block += 1;
+    }
+  }
+
+  /// The position after `position` in the log of `JOURNAL_BLOCKS` blocks.
+  function after(position: u64): u64 {
+    return position + 1 >= JOURNAL_BLOCKS ? 1 : position + 1;
+  }
+
+  /// Writes the frame to journal block `position`.
+  function putLog(position: u64): void {
+    putBlock(JOURNAL_BASE + position, JournalTestState::frame);
+  }
+
+  /// A descriptor block at `position`, sequence `sequence`, with the `count`
+  /// tags of `JournalTestState::numbers` and `flags` (LAST is added to the last
+  /// one, a UUID follows a tag without SAME_UUID). Returns the position after.
+  function putDescriptor(position: u64, sequence: u64, count: u64): u64 {
+    let frame: u64 = JournalTestState::frame;
+    let bytes: *mut u8 = bytesOf(frame);
+    let mut offset: u64 = 12;
+    let mut index: u64 = 0;
+
+    zero(frame);
+    header(bytes, DESCRIPTOR, sequence);
+
+    while (index < count) {
+      let flags: u64 = JournalTestState::flags[index] | (index + 1 == count ? LAST : 0);
+
+      putTag(bytes, offset, JournalTestState::numbers[index], flags);
+      offset += 8;
+
+      if ((flags & SAME_UUID) == 0) {
+        offset += 16;
+      }
+
+      index += 1;
+    }
+
+    putLog(position);
+
+    return after(position);
+  }
+
+  /// A descriptor of one tag for `number` at `position`. Returns the position
+  /// after.
+  function putOne(position: u64, sequence: u64, number: u64, flags: u64): u64 {
+    JournalTestState::numbers[0] = number;
+    JournalTestState::flags[0] = flags;
+
+    return putDescriptor(position, sequence, 1);
+  }
+
+  /// A logged data block with the pattern of `tag`, escaped (first four bytes
+  /// zero, as `jbd2` logs a block that starts with its magic) when `escaped`.
+  function putData(position: u64, tag: u64, escaped: boolean): u64 {
+    let frame: u64 = JournalTestState::frame;
+
+    pattern(frame, tag);
+
+    if (escaped) {
+      Ext2::Journal::writeBig32(bytesOf(frame), 0, 0);
+    }
+
+    putLog(position);
+
+    return after(position);
+  }
+
+  /// A revoke block of `sequence` at `position` with the block numbers
+  /// `first` and, when `second` is not 0, `second`.
+  function putRevokeAt(position: u64, sequence: u64, first: u64, second: u64): u64 {
+    let frame: u64 = JournalTestState::frame;
+    let bytes: *mut u8 = bytesOf(frame);
+
+    zero(frame);
+    putRevoke(bytes, sequence, second == 0 ? 20 : 24);
+    Ext2::Journal::writeBig32(bytes, 16, first);
+    Ext2::Journal::writeBig32(bytes, 20, second);
+    putLog(position);
+
+    return after(position);
+  }
+
+  /// A commit block of `sequence` at `position`.
+  function putCommit(position: u64, sequence: u64): u64 {
+    let frame: u64 = JournalTestState::frame;
+
+    zero(frame);
+    header(bytesOf(frame), COMMIT, sequence);
+    putLog(position);
+
+    return after(position);
+  }
+
+  /// The log in `*log` as a journal of `JOURNAL_BLOCKS` blocks that starts at
+  /// `start` with `sequence`, then `recover` over it. Answers its status.
+  function replay(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, start: u64, sequence: u64): u64 {
+    Ext2::Journal::reset(log);
+    (*log).first = 1;
+    (*log).maxLength = JOURNAL_BLOCKS;
+    (*log).start = start;
+    (*log).sequence = sequence;
+    (*log).incompat = Ext2::Journal::INCOMPAT_REVOKE;
+
+    return Ext2::Journal::recover(fs as *Ext2::FileSystem, &JournalTestState::inode as *Ext2::Inode, log);
+  }
+
+  /// The counts of the last replay.
+  function expectCounts(log: *mut Ext2::JournalLog, transactions: u64, blocks: u64, revoked: u64, what: str): void {
+    must((*log).transactions == transactions && (*log).blocks == blocks && (*log).revoked == revoked, what);
+  }
+
+  /// Target block `index` holds the pattern of `tag`, the pattern of `tag`
+  /// with the jbd2 magic as its first four bytes, or the mark.
+  function expectTarget(index: u64, tag: u64, escaped: boolean, what: str): void {
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("journal self-test: no frame");
+    }
+
+    getBlock(TARGET_BASE + index, frame);
+
+    let bytes: *mut u8 = bytesOf(frame);
+    let mut offset: u64 = 0;
+    let mut same: boolean = true;
+
+    while (offset < BLOCK) {
+      let mut want: u64 = (tag * 37 + offset * 7 + 3) & 255;
+
+      if (tag == MARK) {
+        want = MARK;
+      } else if (escaped && offset < 4) {
+        want = (Ext2::Journal::MAGIC >> ((3 - offset) * 8)) & 255;
+      }
+
+      if (*(bytes + offset) as u64 != want) {
+        same = false;
+      }
+
+      offset += 1;
+    }
+
+    Mm::Pmm::freeFrame(frame);
+    must(same, what);
+  }
+
+  /// Every replay.
+  function checkReplays(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    checkWrappedLog(fs, log);
+    checkLaterCopy(fs, log);
+    checkSequenceWrap(fs, log);
+    checkSameTransaction(fs, log);
+    checkDefects(fs, log);
+    clearScratch();
+  }
+
+  /// The first byte of target block `index` as the block cache holds it,
+  /// 0xFFFF when the block cannot be read. Leaves the block cached.
+  function cachedByte(index: u64): u64 {
+    let mut entry: u64 = 0;
+
+    if (Dev::Blocks::get(JournalTestState::disk, TARGET_BASE + index, &mut entry as *mut u64) != Dev::Blocks::OK) {
+      return 0xFFFF;
+    }
+
+    let value: u64 = *(Dev::Blocks::data(entry) as *u8) as u64;
+
+    Dev::Blocks::release(entry);
+
+    return value;
+  }
+
+  /// A log that wraps with an escaped block, a revoke and an unfinished
+  /// transaction. The replay writes behind the block cache, so a block the
+  /// cache held before is stale until `Dev::Blocks::forget` drops it, which
+  /// the mount does after a replay.
+  function checkWrappedLog(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    resetScratch();
+    must(cachedByte(1) == MARK, "the block cache did not read the marked target");
+
+    JournalTestState::numbers[0] = TARGET_BASE;
+    JournalTestState::flags[0] = 0;
+    JournalTestState::numbers[1] = TARGET_BASE + 1;
+    JournalTestState::flags[1] = SAME_UUID | ESCAPE;
+
+    let mut position: u64 = putDescriptor(10, 1, 2);
+
+    position = putData(position, 1, false);
+    position = putData(position, 2, true);
+    position = putCommit(position, 1);
+    position = putRevokeAt(position, 2, TARGET_BASE, 0);
+    position = putCommit(position, 2);
+    position = putOne(position, 3, TARGET_BASE + 2, 0);
+    position = putData(position, 3, false);
+
+    must(replay(fs, log, 10, 1) == Ext2::Reader::OK, "a log that wraps was refused");
+    expectCounts(log, 2, 1, 1, "the log that wraps has other counts than 2 transactions, 1 block and 1 revoked");
+    must((*log).endSequence == 3, "the log that wraps does not end at the sequence of the unfinished transaction");
+    expectTarget(0, MARK, false, "a revoked block was written");
+    expectTarget(1, 2, true, "an escaped block that wrapped was not restored with the jbd2 magic");
+    expectTarget(2, MARK, false, "a transaction without its commit block was applied");
+
+    must(cachedByte(1) == MARK, "the block cache does not hold the copy from before the replay");
+    must(Dev::Blocks::forget(JournalTestState::disk) == 0, "forget kept a block of the scratch disk");
+    must(cachedByte(1) == 0xC0, "the block cache still holds the stale copy after forget");
+    must(Dev::Blocks::forget(JournalTestState::disk) == 0, "forget kept the block that was read again");
+  }
+
+  /// The later copy of a block wins, and a revoke of a later transaction
+  /// covers the block of an earlier one.
+  function checkLaterCopy(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    resetScratch();
+
+    JournalTestState::numbers[0] = TARGET_BASE + 3;
+    JournalTestState::flags[0] = 0;
+    JournalTestState::numbers[1] = TARGET_BASE + 4;
+    JournalTestState::flags[1] = SAME_UUID;
+
+    let mut position: u64 = putDescriptor(1, 5, 2);
+
+    position = putData(position, 1, false);
+    position = putData(position, 2, false);
+    position = putCommit(position, 5);
+    position = putOne(position, 6, TARGET_BASE + 3, 0);
+    position = putData(position, 3, false);
+    position = putCommit(position, 6);
+    position = putRevokeAt(position, 7, TARGET_BASE + 4, 0);
+    position = putCommit(position, 7);
+
+    must(replay(fs, log, 1, 5) == Ext2::Reader::OK, "a log with two copies of a block was refused");
+    expectCounts(log, 3, 2, 1, "the log with two copies has other counts than 3 transactions, 2 blocks and 1 revoked");
+    expectTarget(3, 3, false, "the earlier copy of a block won over the later one");
+    expectTarget(4, MARK, false, "a block revoked by a later transaction was written");
+  }
+
+  /// A block revoked by an earlier transaction and logged again later is
+  /// written, and the sequence numbers wrap past 2^32.
+  function checkSequenceWrap(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    resetScratch();
+
+    let mut position: u64 = putOne(1, 0xFFFFFFFF, TARGET_BASE + 5, 0);
+
+    position = putData(position, 1, false);
+    position = putCommit(position, 0xFFFFFFFF);
+    position = putRevokeAt(position, 0, TARGET_BASE + 5, 0);
+    position = putCommit(position, 0);
+    position = putOne(position, 1, TARGET_BASE + 5, 0);
+    position = putData(position, 4, false);
+    position = putCommit(position, 1);
+
+    must(replay(fs, log, 1, 0xFFFFFFFF) == Ext2::Reader::OK, "a log whose sequence numbers wrap was refused");
+    expectCounts(log, 3, 1, 1, "the log whose sequence numbers wrap has other counts than 3 transactions, 1 block and 1 revoked");
+    must((*log).endSequence == 2, "the sequence numbers did not wrap to 2 at the end");
+    expectTarget(5, 4, false, "a block logged after the revoke of an earlier copy was not written");
+  }
+
+  /// A revoke and a block of the same transaction: the block is not written.
+  function checkSameTransaction(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    resetScratch();
+
+    JournalTestState::numbers[0] = TARGET_BASE + 6;
+    JournalTestState::flags[0] = 0;
+    JournalTestState::numbers[1] = TARGET_BASE + 7;
+    JournalTestState::flags[1] = SAME_UUID;
+
+    let mut position: u64 = putRevokeAt(1, 3, TARGET_BASE + 6, 0);
+
+    position = putDescriptor(position, 3, 2);
+    position = putData(position, 1, false);
+    position = putData(position, 2, false);
+    position = putCommit(position, 3);
+
+    must(replay(fs, log, 1, 3) == Ext2::Reader::OK, "a log with a revoke and a block in one transaction was refused");
+    expectCounts(log, 1, 1, 1, "the revoke and block of one transaction have other counts than 1, 1 and 1");
+    expectTarget(6, MARK, false, "a block revoked in its own transaction was written");
+    expectTarget(7, 2, false, "a block next to a revoked one was not written");
+  }
+
+  /// A good transaction, then `defect`: the replay is `CORRUPT` and the good
+  /// transaction was not written either.
+  function expectDefect(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog, what: str): void {
+    must(replay(fs, log, 1, 1) == Ext2::Reader::CORRUPT, what);
+    expectTarget(8, MARK, false, "a transaction was written before the scan found a defect after it");
+    expectTarget(9, MARK, false, "a block was written before the scan found a defect");
+  }
+
+  /// The four defects.
+  function checkDefects(fs: *mut Ext2::FileSystem, log: *mut Ext2::JournalLog): void {
+    let frame: u64 = JournalTestState::frame;
+    let bytes: *mut u8 = bytesOf(frame);
+    let mut position: u64 = 0;
+    let mut index: u64 = 0;
+
+    resetScratch();
+    position = putOne(1, 1, TARGET_BASE + 8, 0);
+    position = putData(position, 1, false);
+    position = putCommit(position, 1);
+
+    zero(frame);
+    header(bytes, DESCRIPTOR, 2);
+
+    while (index < 509) {
+      putTag(bytes, 12 + index * 8, TARGET_BASE + 9, SAME_UUID);
+      index += 1;
+    }
+
+    putTag(bytes, 12 + index * 8, TARGET_BASE + 9, 0);
+    putLog(position);
+    expectDefect(fs, log, "a tag whose UUID runs past its descriptor block was accepted");
+
+    resetScratch();
+    position = putOne(1, 1, TARGET_BASE + 8, 0);
+    position = putData(position, 1, false);
+    position = putCommit(position, 1);
+    zero(frame);
+    putRevoke(bytes, 2, 5000);
+    putLog(position);
+    expectDefect(fs, log, "a revoke count past its block was accepted");
+
+    resetScratch();
+    position = putOne(1, 1, TARGET_BASE + 8, 0);
+    position = putData(position, 1, false);
+    position = putCommit(position, 1);
+    position = putOne(position, 2, SCRATCH_BLOCKS, 0);
+    position = putData(position, 2, false);
+    position = putCommit(position, 2);
+    expectDefect(fs, log, "a block number past the file system was accepted");
+
+    resetScratch();
+    JournalTestState::numbers[0] = TARGET_BASE + 8;
+    JournalTestState::flags[0] = 0;
+    index = 1;
+
+    while (index < 20) {
+      JournalTestState::numbers[index] = TARGET_BASE + 9;
+      JournalTestState::flags[index] = SAME_UUID;
+      index += 1;
+    }
+
+    position = putDescriptor(1, 1, 20);
+    index = 0;
+
+    while (index < 20) {
+      position = after(position);
+      index += 1;
+    }
+
+    position = putCommit(position, 1);
+    expectDefect(fs, log, "a log longer than the journal was accepted");
+  }
+}

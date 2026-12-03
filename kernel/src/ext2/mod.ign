@@ -9,15 +9,17 @@
 //! |--------------------|-----------------|------------------------------------------------------------------|
 //! | `Ext2::FileSystem` | `reader.ign`    | a mounted file system: disk, sizes, group table, flags, reason   |
 //! | `Ext2::Inode`      | `reader.ign`    | the fields of an inode the kernel models                         |
-//! | `Ext2::Reader`     | `reader.ign`    | `mount`, `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
+//! | `Ext2::Reader`     | `reader.ign`    | `mount` (which replays a pending journal first), `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
 //! | `Ext2::Extents`    | `extents.ign`   | `usesExtents`, `find`, `map`: the extent tree of an inode with the extents flag, read at any depth up to 5 (`Ext2::ExtentPath`); `mapNew`, `insert`, `freeFrom`: the tree written (joined, split, grown, cut back) behind `Ext2::Writer::mapBlock` and `truncate` |
+//! | `Ext2::Journal`    | `journal.ign`   | `recoverAtMount`, `recover`: the jbd2 journal of an image replayed at mount (scan, revoke and replay passes, escape, wrap), `parseSuperblock`; no transactions are written |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
 //! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync`, block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
 //! | `Ext2::Writer`     | `entries.ign`   | `addEntry`, `removeEntry`, `createFile`, `makeDirectory`, `unlinkFile`, `removeDirectory` over directory inodes |
 //!
 //! Only revision 1, 4 KiB blocks, 128-byte inodes and the `filetype` and
 //! `extent` incompatible features are accepted. A mount is read-write
-//! (`readOnly` false) unless `readOnlyReason` is a journal or an unknown
+//! (`readOnly` false) unless `readOnlyReason` is a journal (a pending one is
+//! replayed first and the mount is read-only all the same) or an unknown
 //! read-only compatible feature; `Ext2::Writer` changes only such a
 //! mount, and the VFS (`Fs::Vfs`) sends every change under `/disk` through
 //! it. An inode with the extents flag keeps its blocks in an extent tree, which
@@ -39,7 +41,7 @@
 //! | Imports  | Why                                      |
 //! |----------|------------------------------------------|
 //! | `Dev`    | metadata blocks through the block cache  |
-//! | `Virtio` | file blocks into a caller's frame, disk size |
+//! | `Virtio` | file blocks into a caller's frame, disk size, the journal's raw reads and writes |
 //! | `Mm`     | a frame to zero the tail of a truncated block |
 //! | `Boot`   | direct-map pointers to frames            |
 //! | `Lib`    | `fill` and `copy`                        |
@@ -48,6 +50,7 @@
 
 import _ from "./reader";
 import _ from "./extents";
+import _ from "./journal";
 import _ from "./directory";
 import _ from "./writer";
 import _ from "./entries";

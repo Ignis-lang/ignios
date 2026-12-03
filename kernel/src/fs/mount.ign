@@ -21,6 +21,7 @@
 //! feature is mounted read-only, and every change under it is `READ_ONLY`.
 //!
 //! ```text
+//!   ext2: journal recovered, T transactions, B blocks written, R blocks revoked
 //!   vfs: mounted ext2 at /disk, N blocks, read-write
 //!   vfs: mounted ext2 at /disk, N blocks, read-only
 //!   vfs: /disk is read-only, the file system REASON
@@ -28,9 +29,11 @@
 //!   vfs: nothing mounted at /disk, the data disk REASON
 //! ```
 //!
-//! `REASON` is `Ext2::Reader::describe` of the refusal, or of what keeps a mount
-//! read-only (a journal, an unknown read-only compatible feature), or why `/disk`
-//! could not be used (`input/output error` when the disk could not be marked
+//! The first line is there when the mount replayed a pending jbd2 journal
+//! (`Ext2::Journal`): the image is then mounted read-only, with the journal
+//! reason, as one with a clean journal is. `REASON` is `Ext2::Reader::describe`
+//! of the refusal, or of what keeps a mount read-only (a journal, an unknown
+//! read-only compatible feature), or why `/disk` could not be used (`input/output error` when the disk could not be marked
 //! in use). Without a mount, `/disk` does not exist unless the initramfs has
 //! it. The mount point cannot be removed (`BUSY`). The disk is marked clean
 //! again only by the sync of `reboot` and `shutdown`.
@@ -86,6 +89,10 @@ namespace Fs::Mount {
       return;
     }
 
+    if ((*fs).journalRecovered) {
+      reportRecovery(fs as *Ext2::FileSystem);
+    }
+
     let mut status: u64 = Fs::Vfs::OK;
 
     if (!(*fs).readOnly && Ext2::Writer::begin(fs as *Ext2::FileSystem, Fs::Vfs::NO_CLOCK) != Ext2::Writer::OK) {
@@ -114,6 +121,17 @@ namespace Fs::Mount {
       Drivers::Console::write("vfs: /disk is read-only, the file system ");
       Drivers::Console::writeLine(Ext2::Reader::describe((*fs).readOnlyReason));
     }
+  }
+
+  /// Logs what the mount recovered from the journal of `fs`.
+  function reportRecovery(fs: *Ext2::FileSystem): void {
+    Drivers::Console::write("ext2: journal recovered, ");
+    Drivers::Console::writeDecimal((*fs).journalTransactions);
+    Drivers::Console::write(" transactions, ");
+    Drivers::Console::writeDecimal((*fs).journalBlocks);
+    Drivers::Console::write(" blocks written, ");
+    Drivers::Console::writeDecimal((*fs).journalRevoked);
+    Drivers::Console::writeLine(" blocks revoked");
   }
 
   /// Makes `/disk` the root of `fs`: an empty directory the initramfs has,

@@ -21,8 +21,10 @@
 # the data disk), `make twobootest` (boots twice on one data disk image; the
 # second boot runs the program the first boot copied with the shell),
 # `make journaltest` (a data disk with a journal mounts read-only and stays
-# unchanged), `make compattest` (an image with an htree directory and files
-# that carry extended attributes, which the kernel changes and `e2fsck -fn`
+# unchanged), `make replaytest` (images with a pending jbd2 journal: the
+# kernel replays them at mount, and `e2fsck -fn` accepts what it leaves),
+# `make compattest` (an image with an htree directory and files that carry
+# extended attributes, which the kernel changes and `e2fsck -fn`
 # accepts), `make extenttest` (the seeded tree on an image made with the
 # `extent` feature, trees of depth 1 and 2, holes and unwritten extents; the
 # kernel mounts it read-write, the read-write suites run on it and the host
@@ -196,6 +198,18 @@ JOURNAL_SUM := $(BUILD)/journal.sha256
 JOURNAL_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(JOURNAL_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
+# `replaytest` (storage S8, T1): scripts/journalgate.sh builds one image per
+# case (a pending journal with committed, revoked, escaped, wrapped and
+# uncommitted transactions, and the journals the kernel must refuse), boots
+# each as the data disk until the shell prompt and checks the image and the
+# boot log. Each case has a UUID of its own, REPLAY_UUID with the case's number
+# added to its last byte, which no self-test knows, so only the mount and the
+# suites that need no seeded image run.
+REPLAY_IMAGE := $(BUILD)/replay.img
+REPLAY_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a
+REPLAY_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(REPLAY_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
 # `compattest` (storage S5, D14 and D15): an image with features the writer
 # does not model, `dir_index` (a directory with an htree index) and `ext_attr`
 # (files that carry extended attributes, some sharing a block), which the
@@ -247,7 +261,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest replaytest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -578,6 +592,28 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^user: programs on /disk ran as those of /bin do on a read-only mount' $(SERIAL_LOG)
 	! grep -q 'read-write' $(SERIAL_LOG)
 	grep -q '^> ' $(SERIAL_LOG)
+
+# Boots every image of scripts/journalgate.sh (storage S8, T1) as the data
+# disk: the journals the kernel replays at mount (committed transactions,
+# a later copy of a block, a revoked block, an escaped block, a log that wraps,
+# a transaction without its commit block, a journal in an extent inode) and
+# the ones it must refuse or leave alone. After each boot the gate requires
+# `e2fsck -fn` to return 0 on a replayed image, the logged blocks byte for
+# byte, the revoked and unfinished ones untouched, the journal empty and the
+# image the same block for block as the one `e2fsck -fy` replays in a copy; and
+# an image the kernel refuses or leaves alone unchanged.
+replaytest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	number=0; \
+	for case in $$(scripts/journalgate.sh cases); do \
+		rm -f $(REPLAY_IMAGE) $(REPLAY_IMAGE).before $(SERIAL_LOG); \
+		scripts/journalgate.sh build $$case $(REPLAY_IMAGE) $$(printf '$(REPLAY_UUID)%02x' $$((0x70 + number))) \
+			$(DATA_HASH_SEED) $(DISKROOT) || exit 1; \
+		scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(REPLAY_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		scripts/journalgate.sh check $$case $(REPLAY_IMAGE) $(SERIAL_LOG) || { cat $(SERIAL_LOG); exit 1; }; \
+		number=$$((number + 1)); \
+	done
 
 # Boots the extent image twice, without rebuilding it between the boots
 # (storage S7, D9): `scripts/twoboottest.sh` with DISK_FORMAT=extent, so
