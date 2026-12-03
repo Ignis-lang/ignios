@@ -172,8 +172,24 @@ namespace Tests::VirtioBlock {
   const DELAY_DEADLINE_TICKS: u64 = 50;
   const DELAY_TICKS: u64 = 10;
 
+  /// How long `run` gives the interrupt of its last request to be counted
+  /// after the request was seen complete: 100 ms.
+  const INTERRUPT_SETTLE_TICKS: u64 = 10;
+
   /// Most one-sector reads `readUntilParked` tries.
   const MAX_EXTRA_READS: u64 = 256;
+
+  /// Waits, for at most `INTERRUPT_SETTLE_TICKS`, until `disk` has counted
+  /// `wanted` interrupts. The device publishes a completion in the used ring
+  /// before it raises the line, so a waiter that reads the ring first returns
+  /// before the interrupt of its own request is counted.
+  function awaitInterrupts(disk: u64, wanted: u64): void {
+    let deadline: u64 = Time::Timer::ticks() + INTERRUPT_SETTLE_TICKS;
+
+    while (Virtio::Block::interruptCount(disk) < wanted && Time::Timer::ticks() < deadline) {
+      Arch::Cpu::pause();
+    }
+  }
 
   /// Runs the checks with interrupts on, and turns them off again (the boot
   /// thread runs with them off). Panics on the first violation.
@@ -217,8 +233,11 @@ namespace Tests::VirtioBlock {
       @panic("virtio self-test: the requests took a timeout's time, the interrupt did not wake the waiter");
     }
 
-    let interrupts: u64 = Virtio::Block::interruptCount(disk) - interruptsBefore;
     let requests: u64 = 2 * TEST_SECTORS / Virtio::Block::MAX_SECTORS;
+
+    awaitInterrupts(disk, interruptsBefore + requests);
+
+    let interrupts: u64 = Virtio::Block::interruptCount(disk) - interruptsBefore;
 
     if (interrupts < requests) {
       @panic("virtio self-test: fewer interrupts than requests");
