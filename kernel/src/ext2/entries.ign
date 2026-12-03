@@ -84,6 +84,7 @@
 //! | `BAD_NAME`       | an empty name, a `/` or zero byte, `.` or `..` to rmdir or `removeEntry` | `EINVAL` |
 //! | `TOO_MANY_LINKS` | mkdir in a directory that has `LINK_MAX` links       | `EMLINK`     |
 //! | `UNSUPPORTED`    | unlink of an inode that is neither a file nor a directory | `EPERM`  |
+//! | `MORE`           | `unlinkFile` or `removeDirectory` on a journaled mount: the name is gone and the inode is on the orphan list with some blocks left (`Ext2::Orphans::resume`) | (not an error) |
 //! | `IO`, `CORRUPT`, `BAD_INODE`, `TOO_LARGE`, `NO_MEMORY` | disk failure, an impossible structure, a directory past the block map | `EIO` (`TOO_LARGE`: `ENOSPC`) |
 
 import Dev from "@dev";
@@ -402,7 +403,7 @@ namespace Ext2::Writer {
     (*inode).linksCount -= 1;
 
     if ((*inode).linksCount == 0) {
-      return Ext2::Writer::destroyInode(fs, inode, false, now);
+      return Ext2::Writer::destroyInSteps(fs, inode, false, now);
     }
 
     (*inode).changeTime = now;
@@ -476,7 +477,7 @@ namespace Ext2::Writer {
       return linked;
     }
 
-    return Ext2::Writer::destroyInode(fs, inode, true, now);
+    return Ext2::Writer::destroyInSteps(fs, inode, true, now);
   }
 
   /// The checks every operation that adds a name makes: `directory` is a

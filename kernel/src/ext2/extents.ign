@@ -670,7 +670,10 @@ namespace Ext2::Extents {
   /// node fits in the root takes that node's entries, as many times as it can
   /// (the tree shrinks back, down to the root alone). A failure to free a block
   /// stops the work with the extent shortened by the blocks freed so far.
-  /// `CORRUPT` for a tree the walk refuses, `IO`.
+  /// `CORRUPT` for a tree the walk refuses, `IO`, and `Ext2::Writer::MORE` when
+  /// a journaled mount's running transaction has no room for the next block
+  /// (`Ext2::Journal::stepIsFull`): what was freed is freed and the tree is
+  /// consistent.
   function freeFrom(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, keep: u64, freed: *mut u64): u64 {
     let before: u64 = *freed;
     let mut result: u64 = Ext2::Reader::OK;
@@ -1173,11 +1176,15 @@ namespace Ext2::Extents {
 
     // The blocks from the end down, so a failure leaves a shorter extent.
     while (remaining > cut && result == Ext2::Reader::OK) {
-      result = Ext2::Writer::freeBlock(fs, begin + remaining - 1);
+      if (Ext2::Journal::stepIsFull(fs)) {
+        result = Ext2::Writer::MORE;
+      } else {
+        result = Ext2::Writer::freeBlock(fs, begin + remaining - 1);
 
-      if (result == Ext2::Reader::OK) {
-        *freed += 1;
-        remaining -= 1;
+        if (result == Ext2::Reader::OK) {
+          *freed += 1;
+          remaining -= 1;
+        }
       }
     }
 

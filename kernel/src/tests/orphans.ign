@@ -1,0 +1,1196 @@
+//!
+//! # Orphans Self-Test
+//!
+//! Checks the operations larger than a transaction and the orphan list
+//! (storage phase S8, task T3): `Ext2::Orphans`, the stepwise truncation and
+//! removal of `Ext2::Writer` and the room check of the VFS entries. It runs on
+//! the data disk of `make journaltest` and `make journalextenttest` (a journaled
+//! mount of the seeded image, indirect and with extents) and panics on the first
+//! violation.
+//!
+//! ## Overview
+//!
+//! `run` works in the directory `/disk/otest`, which it makes and removes, with
+//! the VFS lock held:
+//!
+//! - the bound: the largest number of dirty blocks any of the VFS operations
+//!   leaves (create, mkdir, a write, a write far past the end, truncate,
+//!   remove, rmdir) is at most `Ext2::Journal::OPERATION_BLOCKS`;
+//! - no operation meets `FULL` after it dirtied its first block: with the hold
+//!   limit lowered from 1 to 9, `create`, `mkdir`, `write`, `truncate` and
+//!   `remove` either work or are `IO` with the node as it was, nothing dirty and
+//!   nothing written; with the limit at the bound plus one they all work; and a
+//!   transaction that holds all but three blocks of its limit is committed
+//!   before a `remove` starts (the failure the verifier of T2 found);
+//! - the stages of a truncation and of a removal driven by hand
+//!   (`truncateInSteps`, `unlinkFile`, `resume`): the orphan list is on the
+//!   superblock, in the cache and on the disk after each commit, with the inode's
+//!   size and link count, and off it at the end; two inodes on the list come
+//!   off it in either order;
+//! - the VFS truncate and remove of files that take several transactions (a step
+//!   limit set with `Ext2::Journal::setStepBlocks`, and a transaction that has
+//!   no room left), with the data that stays read back and the free counts back
+//!   at their values;
+//! - an operation that fits in one transaction leaves the list alone and commits
+//!   nothing, and `truncate` and `destroyInode` never answer `MORE`;
+//! - the mount's pass (`Ext2::Orphans::finish`) on a list with a truncated and a
+//!   removed inode, on one a commit stopped in the middle of a removal and of a
+//!   truncation left, and on lists it must refuse (a number out of range, a loop),
+//!   which it leaves untouched.
+//!
+//! ```text
+//!   orphans: self-test ok, ...
+//!   orphans: self-test skipped, nothing mounted at /disk
+//!   orphans: self-test skipped, the data disk mounts without a journal
+//!   orphans: self-test skipped, the data disk is not the seeded image
+//! ```
+//!
+//! `runCrash` is for the image of `make orphancrashtest` only
+//! (`Tests::Seeded::isOrphan`): the first boot makes a file of 1280 blocks and
+//! one of 15, cuts the first and removes the second in steps of 50 blocks,
+//! stops the commit after step 2 of the fifth transaction (or the step and
+//! transaction the kernel command line of the test names, see `CASES` in the
+//! Makefile) and halts; the second boot's mount finishes the orphan list and the
+//! test checks what is left. See `scripts/journalgate.sh`.
+
+import Arch from "@arch";
+import Boot from "@boot";
+import Dev from "@dev";
+import Drivers from "@drivers";
+import Ext2 from "@ext2";
+import Fs from "@fs";
+import Lib from "@lib";
+import Mm from "@mm";
+import Virtio from "@virtio";
+
+/// The buffers and records the checks use.
+record OrphanTestState {
+  static mut buffer: u8[4096];
+  static mut parent: Ext2::Inode;
+  static mut first: Ext2::Inode;
+  static mut second: Ext2::Inode;
+  static mut inode: Ext2::Inode;
+  static mut report: Ext2::OrphanReport;
+  static mut frame: u64 = 0;
+  static mut maxDirty: u64 = 0;
+}
+
+namespace Tests::Orphans {
+  /// Bytes of a block.
+  const BLOCK: u64 = 4096;
+
+  /// The directory the checks work in, and the names of their files.
+  const DIRECTORY: str = "otest";
+  const DIRECTORY_LENGTH: u64 = 5;
+  const BIG: str = "obig";
+  const SMALL: str = "osmall";
+  const STAGE: str = "ostage";
+  const OTHER: str = "oother";
+
+  /// The extended superblock field that holds the head of the orphan list.
+  const SUPERBLOCK: u64 = 1024;
+
+  /// Blocks of the files the checks make.
+  const SMALL_BLOCKS: u64 = 3;
+  const MEDIUM_BLOCKS: u64 = 40;
+  const LARGE_BLOCKS: u64 = 1100;
+
+  /// Runs the checks on the data disk when it is mounted with a journal.
+  function run(): void {
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("orphans: self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
+
+    if (!(*fs).journaled) {
+      Drivers::Console::writeLine("orphans: self-test skipped, the data disk mounts without a journal");
+      return;
+    }
+
+    if (!Tests::Seeded::isSeeded((*fs).disk)) {
+      Drivers::Console::writeLine("orphans: self-test skipped, the data disk is not the seeded image");
+      return;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("orphans self-test: no frame");
+    }
+
+    OrphanTestState::frame = frame;
+    OrphanTestState::maxDirty = 0;
+
+    Arch::Cpu::enableInterrupts();
+    Fs::Vfs::lock();
+    checkAll(root, fs);
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    Mm::Pmm::freeFrame(frame);
+
+    Drivers::Console::write("orphans: self-test ok, no operation above ");
+    Drivers::Console::writeDecimal(OrphanTestState::maxDirty);
+    Drivers::Console::write(" dirty blocks, refused with room for none, committed first with room for a few, stages of a truncation and a removal on the orphan list, several transactions for one operation, the mount's pass on a clean, a stopped and a corrupt list\n");
+  }
+
+  /// Every check, with the VFS lock held.
+  function checkAll(root: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let mut directory: *mut Fs::Node = null;
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Dev::Blocks::dirtyCount((*fs).disk) == 0, "the sync before the checks failed");
+    must(Fs::Vfs::create(root, DIRECTORY as *u8, DIRECTORY_LENGTH, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE,
+      &mut directory as *mut *mut Fs::Node) == Fs::Vfs::OK, "the test directory was not made");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the test directory failed");
+
+    let baseline: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+
+    checkBound(directory, fs);
+    checkUnchanged(directory, fs);
+    checkRefused(directory, fs);
+    checkCommitFirst(directory, fs);
+    checkStages(directory, fs);
+    checkChain(directory, fs);
+    checkVfsSteps(directory, fs);
+    checkStopped(directory, fs);
+    checkFinish(directory, fs);
+    checkCorrupt(directory, fs);
+
+    must(Fs::Vfs::remove(directory) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the test directory was not removed");
+    must(headOf(fs) == 0, "the orphan list is not empty at the end");
+
+    // The directory's own block is freed with it, so the count is what it was
+    // before the directory was made, plus nothing.
+    must(freeBlocks(fs) == baseline + 1 && freeInodeCount(fs) == freeInodes + 1, "the checks left blocks or inodes allocated");
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers.
+  // -------------------------------------------------------------------------
+
+  /// Prints `what` and panics unless `condition` holds.
+  function must(condition: boolean, what: str): void {
+    if (!condition) {
+      Drivers::Console::write("orphans self-test: ");
+      Drivers::Console::writeLine(what);
+      @panic("orphans self-test: a check failed");
+    }
+  }
+
+  /// The byte `column` of page `page` of the files the checks write.
+  function patternByte(page: u64, column: u64): u64 {
+    return (page * 131 + column * 7 + 1) & 255;
+  }
+
+  /// Fills the buffer with the pattern of page `page`.
+  function fillPage(page: u64): *u8 {
+    let buffer: *mut u8 = &mut OrphanTestState::buffer[0] as *mut u8;
+    let mut column: u64 = 0;
+
+    while (column < BLOCK) {
+      *(buffer + column) = patternByte(page, column) as u8;
+      column += 1;
+    }
+
+    return buffer as *u8;
+  }
+
+  /// Makes `name` in `directory` with `pages` pages of the pattern and syncs.
+  function makeFile(directory: *mut Fs::Node, name: str, length: u64, pages: u64): *mut Fs::Node {
+    let mut node: *mut Fs::Node = null;
+    let mut page: u64 = 0;
+
+    must(Fs::Vfs::create(directory, name as *u8, length, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK,
+      "a test file was not made");
+
+    while (page < pages) {
+      must(Fs::Vfs::write(node, page * BLOCK, fillPage(page), BLOCK) == Fs::Vfs::OK, "a test file was not written");
+      page += 1;
+    }
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after a test file failed");
+
+    return node;
+  }
+
+  /// True when the first `pages` pages of `node` hold the pattern and the file
+  /// is exactly that long.
+  function pagesAre(node: *mut Fs::Node, pages: u64): boolean {
+    let buffer: *mut u8 = &mut OrphanTestState::buffer[0] as *mut u8;
+    let mut page: u64 = 0;
+
+    if ((*node).size != pages * BLOCK) {
+      return false;
+    }
+
+    while (page < pages) {
+      let mut copied: u64 = 0;
+
+      if (Fs::Vfs::read(node, page * BLOCK, buffer, BLOCK, &mut copied as *mut u64) != Fs::Vfs::OK || copied != BLOCK) {
+        return false;
+      }
+
+      let mut column: u64 = 0;
+
+      while (column < BLOCK) {
+        if (*(buffer + column) as u64 != patternByte(page, column)) {
+          return false;
+        }
+
+        column += 1;
+      }
+
+      page += 1;
+    }
+
+    return true;
+  }
+
+  /// The head of the orphan list as the cache has it.
+  function headOf(fs: *Ext2::FileSystem): u64 {
+    let mut head: u64 = 0;
+
+    must(Ext2::Orphans::headOf(fs, &mut head as *mut u64) == Ext2::Orphans::OK, "the orphan list head did not read");
+
+    return head;
+  }
+
+  /// The head of the orphan list as the disk has it (the last commit).
+  function diskHead(fs: *Ext2::FileSystem): u64 {
+    must(Virtio::Block::read((*fs).disk, 0, 8, OrphanTestState::frame) == Virtio::Block::OK, "block 0 did not read");
+
+    return Ext2::Reader::read32(Boot::Hhdm::toVirtual(OrphanTestState::frame) as *u8 + SUPERBLOCK, Ext2::Orphans::SB_LAST_ORPHAN);
+  }
+
+  /// A field of the superblock as the cache has it.
+  function superField(fs: *Ext2::FileSystem, offset: u64): u64 {
+    let mut entry: u64 = 0;
+
+    must(Ext2::Writer::load(fs, 0, &mut entry as *mut u64) == Ext2::Writer::OK, "block 0 did not load");
+
+    let value: u64 = Ext2::Writer::read32(Dev::Blocks::data(entry) + SUPERBLOCK, offset);
+
+    Dev::Blocks::release(entry);
+
+    return value;
+  }
+
+  function freeBlocks(fs: *Ext2::FileSystem): u64 {
+    return superField(fs, Ext2::Writer::SB_FREE_BLOCKS);
+  }
+
+  function freeInodeCount(fs: *Ext2::FileSystem): u64 {
+    return superField(fs, Ext2::Writer::SB_FREE_INODES);
+  }
+
+  /// Reads inode `number` into the scratch record `inode`.
+  function readInode(fs: *Ext2::FileSystem, number: u64, inode: *mut Ext2::Inode): void {
+    must(Ext2::Reader::readInode(fs, number, inode) == Ext2::Reader::OK, "an inode did not read");
+  }
+
+  /// The commits the journal has finished.
+  function commits(fs: *Ext2::FileSystem): u64 {
+    return Ext2::Journal::commitCount((*fs).disk);
+  }
+
+  /// Notes the dirty blocks the last operation left, for the bound.
+  function noteDirty(fs: *Ext2::FileSystem, what: str): void {
+    let dirty: u64 = Dev::Blocks::dirtyCount((*fs).disk);
+
+    if (dirty > OrphanTestState::maxDirty) {
+      OrphanTestState::maxDirty = dirty;
+    }
+
+    must(dirty <= Ext2::Journal::OPERATION_BLOCKS, what);
+  }
+
+  /// True when `block` is free in its group's bitmap.
+  function isFreeBlock(fs: *Ext2::FileSystem, block: u64): boolean {
+    let mut bitmap: u64 = 0;
+    let mut entry: u64 = 0;
+
+    must(Ext2::Writer::bitmapOf(fs, block / (*fs).blocksPerGroup, Ext2::Writer::GD_BLOCK_BITMAP, &mut bitmap as *mut u64) == Ext2::Writer::OK
+      && Ext2::Writer::load(fs, bitmap, &mut entry as *mut u64) == Ext2::Writer::OK, "a block bitmap did not load");
+
+    let free: boolean = !Ext2::Writer::bitIsSet(Dev::Blocks::data(entry) as *u8, block % (*fs).blocksPerGroup);
+
+    Dev::Blocks::release(entry);
+
+    return free;
+  }
+
+  /// Dirties `count` blocks from the end of the disk, which no file owns, with
+  /// the bytes they hold: the running transaction holds them, and they change
+  /// nothing on the disk.
+  function fillDirty(fs: *Ext2::FileSystem, count: u64): void {
+    let mut index: u64 = 0;
+
+    while (index < count) {
+      let block: u64 = (*fs).blocksCount - 1 - index;
+      let mut entry: u64 = 0;
+
+      must(isFreeBlock(fs, block), "a filler block is in use");
+      must(Dev::Blocks::get((*fs).disk, block, &mut entry as *mut u64) == Dev::Blocks::OK, "a filler block did not read");
+      Dev::Blocks::markDirty(entry);
+      Dev::Blocks::release(entry);
+      index += 1;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // The bound and the refusals.
+  // -------------------------------------------------------------------------
+
+  /// The dirty blocks each operation leaves are at most the bound.
+  function checkBound(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let mut node: *mut Fs::Node = null;
+    let mut made: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(directory, SMALL as *u8, 6, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut node as *mut *mut Fs::Node) == Fs::Vfs::OK, "create failed");
+    noteDirty(fs, "a create dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::OK,
+      "mkdir failed");
+    noteDirty(fs, "a mkdir dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::write(node, 0, fillPage(0), BLOCK) == Fs::Vfs::OK, "write failed");
+    noteDirty(fs, "a write dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::write(node, (Ext2::Reader::DOUBLE_START + 5) * BLOCK, fillPage(1), BLOCK) == Fs::Vfs::OK, "the far write failed");
+    noteDirty(fs, "a write into the double indirect range dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::truncate(node, BLOCK) == Fs::Vfs::OK, "truncate failed");
+    noteDirty(fs, "a truncate dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "remove failed");
+    noteDirty(fs, "a remove dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    must(Fs::Vfs::remove(made) == Fs::Vfs::OK, "rmdir failed");
+    noteDirty(fs, "an rmdir dirtied more than the bound");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+  }
+
+  /// What small operations did before still holds: no commit, nothing on the
+  /// orphan list, the blocks freed, and `truncate` and `destroyInode` never
+  /// answer `MORE` even when the step hook asks to stop at every block.
+  function checkUnchanged(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let base: u64 = freeBlocks(fs);
+    let node: *mut Fs::Node = makeFile(directory, SMALL, 6, MEDIUM_BLOCKS);
+    let before: u64 = commits(fs);
+    let free: u64 = freeBlocks(fs);
+
+    must(Fs::Vfs::truncate(node, SMALL_BLOCKS * BLOCK) == Fs::Vfs::OK, "a small truncate failed");
+    must(commits(fs) == before && headOf(fs) == 0 && Dev::Blocks::dirtyCount(disk) != 0, "a small truncate committed or used the orphan list");
+    must(freeBlocks(fs) >= free + MEDIUM_BLOCKS - SMALL_BLOCKS && pagesAre(node, SMALL_BLOCKS), "a small truncate did not free its blocks or lost the bytes that stay");
+
+    must(Fs::Vfs::truncate(node, MEDIUM_BLOCKS * BLOCK) == Fs::Vfs::OK && (*node).size == MEDIUM_BLOCKS * BLOCK, "a growth failed");
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "a small remove failed");
+    must(commits(fs) == before && headOf(fs) == 0, "a small remove committed or used the orphan list");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base, "a small remove did not free every block");
+
+    checkPlainNeverStages(directory, fs);
+  }
+
+  /// With the step hook at one block, `Ext2::Writer::truncate` and `destroyInode`
+  /// still free everything in the running transaction.
+  function checkPlainNeverStages(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let parent: *mut Ext2::Inode = &mut OrphanTestState::parent as *mut Ext2::Inode;
+    let inode: *mut Ext2::Inode = &mut OrphanTestState::inode as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+
+    readInode(fs, Fs::Vfs::inodeNumber(directory), parent);
+    must(Ext2::Writer::createFile(fs, parent, OTHER as *u8, 6, 0, &mut number as *mut u64) == Ext2::Writer::OK, "createFile failed");
+    readInode(fs, number, inode);
+    growTo(fs, inode, MEDIUM_BLOCKS);
+
+    Ext2::Journal::setStepBlocks(disk, 1);
+
+    must(Ext2::Writer::truncate(fs, inode, BLOCK) == Ext2::Writer::OK && (*inode).size == BLOCK, "truncate answered MORE or failed with the step hook");
+    must(headOf(fs) == 0, "truncate used the orphan list");
+    must(Ext2::Writer::destroyInode(fs, inode, false, 0) == Ext2::Writer::OK, "destroyInode answered MORE or failed with the step hook");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(headOf(fs) == 0, "destroyInode used the orphan list");
+
+    // The name is still in the directory: remove it the plain way.
+    must(Ext2::Writer::removeEntry(fs, parent, OTHER as *u8, 6, &mut number as *mut u64) == Ext2::Writer::OK, "the name was not removed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+  }
+
+  /// Allocates blocks 0 to `pages - 1` of `*inode` and sets its size.
+  function growTo(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, pages: u64): void {
+    let mut page: u64 = 0;
+
+    while (page < pages) {
+      let mut block: u64 = 0;
+
+      must(Ext2::Writer::mapBlock(fs, inode, page, &mut block as *mut u64) == Ext2::Writer::OK, "mapBlock failed");
+      page += 1;
+    }
+
+    (*inode).size = pages * BLOCK;
+
+    must(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) == Ext2::Writer::OK, "writeInode failed");
+  }
+
+  /// With the hold limit lowered from 1 to 9 no operation changes anything: each
+  /// is `IO`, the node is as it was, nothing is dirty and nothing was written.
+  /// With a limit that has room for them they all work.
+  function checkRefused(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let limit: u64 = Ext2::Journal::limitCount(disk);
+    let node: *mut Fs::Node = makeFile(directory, SMALL, 6, SMALL_BLOCKS);
+    let mut found: *mut Fs::Node = null;
+    let mut small: u64 = 1;
+
+    while (small < 10) {
+      let writes: u64 = Virtio::Block::writeCount(disk);
+      let mut made: *mut Fs::Node = null;
+      let mut done: u64 = 0;
+
+      Dev::Blocks::hold(disk, small);
+
+      must(Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::IO, "a create with no room was not IO");
+      must(Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::IO,
+        "a mkdir with no room was not IO");
+      must(Fs::Vfs::writeAt(node, SMALL_BLOCKS * BLOCK, fillPage(9), BLOCK, &mut done as *mut u64) == Fs::Vfs::IO && done == 0, "a write with no room was not IO");
+      must(Fs::Vfs::truncate(node, BLOCK) == Fs::Vfs::IO, "a truncate with no room was not IO");
+      must(Fs::Vfs::remove(node) == Fs::Vfs::IO, "a remove with no room was not IO");
+
+      Dev::Blocks::hold(disk, limit);
+
+      must(Fs::Vfs::lookup(directory, STAGE as *u8, 6, &mut found as *mut *mut Fs::Node) == Fs::Vfs::NOT_FOUND, "an operation with no room left a node");
+      must(Fs::Vfs::lookup(directory, SMALL as *u8, 6, &mut found as *mut *mut Fs::Node) == Fs::Vfs::OK && found == node && pagesAre(node, SMALL_BLOCKS),
+        "an operation with no room changed the file");
+      must(Dev::Blocks::dirtyCount(disk) == 0 && Virtio::Block::writeCount(disk) == writes, "an operation with no room dirtied a block or wrote one");
+
+      small += 1;
+    }
+
+    checkJustRoom(directory, fs, node);
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the cleanup after the refusals failed");
+  }
+
+  /// With the limit at the room a freeing operation needs plus one (the larger
+  /// bound) the five operations work.
+  function checkJustRoom(directory: *mut Fs::Node, fs: *Ext2::FileSystem, node: *mut Fs::Node): void {
+    let disk: u64 = (*fs).disk;
+    let limit: u64 = Ext2::Journal::limitCount(disk);
+    let mut made: *mut Fs::Node = null;
+    let mut done: u64 = 0;
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync failed");
+
+    Dev::Blocks::hold(disk, Ext2::Journal::STEP_RESERVE + 1);
+
+    must(Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::OK, "a create at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::remove(made) == Fs::Vfs::OK, "the remove of the create at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::DIRECTORY, Fs::Vfs::DIRECTORY_MODE,
+      &mut made as *mut *mut Fs::Node) == Fs::Vfs::OK, "a mkdir at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::remove(made) == Fs::Vfs::OK, "the rmdir of the mkdir at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::writeAt(node, SMALL_BLOCKS * BLOCK, fillPage(3), BLOCK, &mut done as *mut u64) == Fs::Vfs::OK
+      && done == BLOCK, "a write at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::truncate(node, SMALL_BLOCKS * BLOCK) == Fs::Vfs::OK, "a truncate at the bound failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the operations at the bound failed");
+
+    Dev::Blocks::hold(disk, limit);
+
+    must(pagesAre(node, SMALL_BLOCKS), "the operations at the bound changed the file");
+  }
+
+  /// A transaction that holds all but three blocks of its limit is committed
+  /// before a `remove` starts: the remove works, the commit is one more, and
+  /// the removed file's blocks are free.
+  function checkCommitFirst(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let limit: u64 = Ext2::Journal::limitCount(disk);
+    let node: *mut Fs::Node = makeFile(directory, SMALL, 6, 1);
+    let free: u64 = freeBlocks(fs);
+
+    fillDirty(fs, limit - 3);
+
+    let before: u64 = commits(fs);
+
+    must(Dev::Blocks::dirtyCount(disk) == limit - 3, "the filler did not dirty what it should");
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "a remove in a transaction with no room for it failed");
+    must(commits(fs) == before + 1, "the remove did not commit the full transaction first");
+    must(freeBlocks(fs) == free + 1 && headOf(fs) == 0, "the remove did not free its block");
+
+    // The same for a create, a write, a truncate and a mkdir.
+    let mut made: *mut Fs::Node = null;
+
+    fillDirty(fs, limit - 3);
+    must(Fs::Vfs::create(directory, STAGE as *u8, 6, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut made as *mut *mut Fs::Node) == Fs::Vfs::OK
+      && commits(fs) > before + 1, "a create in a full transaction failed or did not commit first");
+
+    fillDirty(fs, limit - 3);
+
+    let after: u64 = commits(fs);
+
+    must(Fs::Vfs::write(made, 0, fillPage(0), BLOCK) == Fs::Vfs::OK && commits(fs) > after, "a write in a full transaction failed or did not commit first");
+
+    fillDirty(fs, limit - 3);
+
+    let then: u64 = commits(fs);
+
+    must(Fs::Vfs::truncate(made, 0) == Fs::Vfs::OK && commits(fs) > then, "a truncate in a full transaction failed or did not commit first");
+    must(Fs::Vfs::remove(made) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the cleanup after the commits first failed");
+  }
+
+  // -------------------------------------------------------------------------
+  // The orphan list, stage by stage.
+  // -------------------------------------------------------------------------
+
+  /// True when inode `number` is free in its group's bitmap.
+  function isFreeInode(fs: *Ext2::FileSystem, number: u64): boolean {
+    let mut bitmap: u64 = 0;
+    let mut entry: u64 = 0;
+
+    must(Ext2::Writer::bitmapOf(fs, (number - 1) / (*fs).inodesPerGroup, Ext2::Writer::GD_INODE_BITMAP, &mut bitmap as *mut u64) == Ext2::Writer::OK
+      && Ext2::Writer::load(fs, bitmap, &mut entry as *mut u64) == Ext2::Writer::OK, "an inode bitmap did not load");
+
+    let free: boolean = !Ext2::Writer::bitIsSet(Dev::Blocks::data(entry) as *u8, (number - 1) % (*fs).inodesPerGroup);
+
+    Dev::Blocks::release(entry);
+
+    return free;
+  }
+
+  /// The parent record, read afresh from the directory node.
+  function parentOf(directory: *mut Fs::Node, fs: *Ext2::FileSystem): *mut Ext2::Inode {
+    let parent: *mut Ext2::Inode = &mut OrphanTestState::parent as *mut Ext2::Inode;
+
+    readInode(fs, Fs::Vfs::inodeNumber(directory), parent);
+
+    return parent;
+  }
+
+  /// Makes the regular file `name` of `MEDIUM_BLOCKS` blocks with the writer
+  /// and syncs; puts its inode in `*inode` and returns its number.
+  function makeInode(directory: *mut Fs::Node, fs: *Ext2::FileSystem, name: str, inode: *mut Ext2::Inode): u64 {
+    let mut number: u64 = 0;
+
+    must(Ext2::Writer::createFile(fs, parentOf(directory, fs), name as *u8, 6, 0, &mut number as *mut u64) == Ext2::Writer::OK, "createFile failed");
+    readInode(fs, number, inode);
+    growTo(fs, inode, MEDIUM_BLOCKS);
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after a test inode failed");
+
+    return number;
+  }
+
+  /// Commits and takes one more step of the orphan `number` until it is off the
+  /// list; every commit leaves the list on the disk, with `number` on it. Returns
+  /// the steps it took.
+  function finishByHand(fs: *Ext2::FileSystem, number: u64, deleted: *mut boolean): u64 {
+    let mut steps: u64 = 1;
+    let mut status: u64 = Ext2::Writer::MORE;
+
+    while (status == Ext2::Writer::MORE) {
+      must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the commit between two steps failed");
+      must(diskHead(fs) != 0, "the orphan list is not on the disk between two steps");
+
+      status = Ext2::Orphans::resume(fs, number, 0, deleted);
+      steps += 1;
+
+      must(steps < 400, "an orphan took more than 400 steps");
+    }
+
+    must(status == Ext2::Orphans::OK, "the last step of an orphan failed");
+
+    return steps;
+  }
+
+  /// A truncation and a removal driven by hand: the list holds the inode from the
+  /// step that stops until the step that ends, in the cache at once and on the
+  /// disk at each commit.
+  function checkStages(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let inode: *mut Ext2::Inode = &mut OrphanTestState::first as *mut Ext2::Inode;
+    let stored: *mut Ext2::Inode = &mut OrphanTestState::second as *mut Ext2::Inode;
+    let base: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let number: u64 = makeInode(directory, fs, STAGE, inode);
+    let mut deleted: boolean = true;
+
+    must(headOf(fs) == 0 && diskHead(fs) == 0, "the list was not empty before the stages");
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+
+    must(Ext2::Writer::truncateInSteps(fs, inode, SMALL_BLOCKS * BLOCK) == Ext2::Writer::MORE, "a truncation of 37 blocks in steps of 7 did not answer MORE");
+    must(headOf(fs) == number && diskHead(fs) == 0, "the inode is not on the list in the cache only after the first step");
+
+    readInode(fs, number, stored);
+    must((*stored).size == SMALL_BLOCKS * BLOCK && (*stored).linksCount == 1 && (*stored).deleteTime == 0, "the stored inode of a truncation does not have its size and the end of the list");
+
+    let steps: u64 = finishByHand(fs, number, &mut deleted as *mut boolean);
+
+    must(steps >= 5 && !deleted, "the truncation took fewer than 5 steps or was taken for a removal");
+    must(headOf(fs) == 0, "the list is not empty after the truncation");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && diskHead(fs) == 0, "the list is not empty on the disk after the truncation");
+
+    readInode(fs, number, stored);
+    must((*stored).size == SMALL_BLOCKS * BLOCK && (*stored).linksCount == 1 && (*stored).deleteTime == 0, "the truncated inode is not a live inode");
+    must(stagedRemoval(directory, fs, number, stored), "the removal in steps failed");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base && freeInodeCount(fs) == freeInodes, "the stages left blocks or inodes allocated");
+  }
+
+  /// The removal of the inode `number` (a file of `STAGE`) in steps.
+  function stagedRemoval(directory: *mut Fs::Node, fs: *Ext2::FileSystem, number: u64, stored: *mut Ext2::Inode): boolean {
+    let inode: *mut Ext2::Inode = &mut OrphanTestState::first as *mut Ext2::Inode;
+    let mut deleted: boolean = false;
+
+    readInode(fs, number, inode);
+    growTo(fs, inode, MEDIUM_BLOCKS);
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync before the removal failed");
+
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), STAGE as *u8, 6, 0) == Ext2::Writer::MORE, "an unlink of 40 blocks in steps of 7 did not answer MORE");
+    must(headOf(fs) == number, "the removed inode is not on the list after the first step");
+
+    readInode(fs, number, stored);
+    must((*stored).linksCount == 0 && (*stored).size == 0 && (*stored).deleteTime == 0, "the stored inode of a removal is not at the end of the list with no links");
+    must(!isFreeInode(fs, number), "the inode was freed with the first step");
+
+    let steps: u64 = finishByHand(fs, number, &mut deleted as *mut boolean);
+
+    readInode(fs, number, stored);
+
+    return steps >= 5 && deleted && headOf(fs) == 0 && isFreeInode(fs, number) && (*stored).linksCount == 0 && (*stored).deleteTime == (*fs).inodesCount;
+  }
+
+  /// Two inodes on the list: the later one at the head, linked to the earlier;
+  /// the earlier one, which is not at the head, comes off first, then the other.
+  function checkChain(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let first: *mut Ext2::Inode = &mut OrphanTestState::first as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut OrphanTestState::inode as *mut Ext2::Inode;
+    let stored: *mut Ext2::Inode = &mut OrphanTestState::second as *mut Ext2::Inode;
+    let base: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let one: u64 = makeInode(directory, fs, OTHER, first);
+    let two: u64 = makeInode(directory, fs, STAGE, second);
+    let mut deleted: boolean = false;
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), OTHER as *u8, 6, 0) == Ext2::Writer::MORE, "the first removal did not answer MORE");
+    must(Ext2::Writer::truncateInSteps(fs, second, SMALL_BLOCKS * BLOCK) == Ext2::Writer::MORE, "the truncation did not answer MORE");
+    must(headOf(fs) == two && (*second).deleteTime == one, "the later orphan is not at the head, linked to the earlier");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && diskHead(fs) == two, "the list is not on the disk");
+
+    readInode(fs, one, stored);
+    must((*stored).deleteTime == 0, "the earlier orphan does not end the list");
+
+    finishByHand(fs, one, &mut deleted as *mut boolean);
+
+    must(deleted && headOf(fs) == two, "the earlier orphan did not come off the list, or took the later one with it");
+    readInode(fs, two, stored);
+    must((*stored).deleteTime == 0 && (*stored).linksCount == 1, "the later orphan does not end the list after the earlier one came off");
+
+    finishByHand(fs, two, &mut deleted as *mut boolean);
+
+    must(!deleted && headOf(fs) == 0, "the later orphan did not come off the list");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), STAGE as *u8, 6, 0) == Ext2::Writer::OK, "the unlink of the truncated inode failed");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base && freeInodeCount(fs) == freeInodes, "the chain left blocks or inodes allocated");
+  }
+
+  // -------------------------------------------------------------------------
+  // Operations of the VFS that take several transactions.
+  // -------------------------------------------------------------------------
+
+  /// Truncates and removes files whose blocks do not fit in one transaction: by
+  /// the step hook, by a transaction with no room left, and by a file through the
+  /// double indirect range.
+  function checkVfsSteps(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let base: u64 = freeBlocks(fs);
+    let node: *mut Fs::Node = makeFile(directory, BIG, 4, MEDIUM_BLOCKS);
+    let mut before: u64 = commits(fs);
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+
+    must(Fs::Vfs::truncate(node, SMALL_BLOCKS * BLOCK) == Fs::Vfs::OK, "a truncate in steps failed");
+    must(commits(fs) >= before + 4 && headOf(fs) == 0 && pagesAre(node, SMALL_BLOCKS), "a truncate in steps did not take several transactions or lost the bytes that stay");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && diskHead(fs) == 0, "the list is not empty on the disk after the truncate");
+
+    let other: *mut Fs::Node = makeFile(directory, SMALL, 6, MEDIUM_BLOCKS);
+
+    before = commits(fs);
+
+    must(Fs::Vfs::remove(other) == Fs::Vfs::OK, "a remove in steps failed");
+    must(commits(fs) >= before + 4 && headOf(fs) == 0, "a remove in steps did not take several transactions");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base, "the blocks of the removed files are not free");
+
+    checkNoRoomLeft(directory, fs);
+    checkLarge(directory, fs);
+  }
+
+  /// A transaction that has room to start an operation and none for its next
+  /// block: the operation commits in the middle and goes on. The first commit is
+  /// stopped, so the test sees the operation in the middle (the inode on the
+  /// orphan list; the commit that follows an operation is no proof of it), and the
+  /// pass of the mount finishes it.
+  function checkNoRoomLeft(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let limit: u64 = Ext2::Journal::limitCount(disk);
+    let report: *mut Ext2::OrphanReport = &mut OrphanTestState::report as *mut Ext2::OrphanReport;
+    let base: u64 = freeBlocks(fs);
+    let node: *mut Fs::Node = makeFile(directory, BIG, 4, MEDIUM_BLOCKS);
+    let other: *mut Fs::Node = makeFile(directory, SMALL, 6, MEDIUM_BLOCKS);
+
+    fillDirty(fs, limit - Ext2::Journal::STEP_RESERVE - 2);
+    Ext2::Journal::armStopAfter(disk, 1, 0);
+
+    must(Fs::Vfs::truncate(node, SMALL_BLOCKS * BLOCK) != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == 1,
+      "a truncate in a transaction with no room for its next block did not commit in the middle");
+    must(headOf(fs) != 0 && (*node).size == SMALL_BLOCKS * BLOCK, "that truncate is not on the orphan list with its size");
+
+    Ext2::Journal::armStop(disk, 0);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).truncated == 1,
+      "the pass did not finish that truncate");
+    must(headOf(fs) == 0 && pagesAre(node, SMALL_BLOCKS), "that truncate did not end with the list empty and the bytes that stay");
+
+    fillDirty(fs, limit - Ext2::Journal::STEP_RESERVE - 2);
+    Ext2::Journal::armStopAfter(disk, 1, 0);
+
+    must(Fs::Vfs::remove(other) != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == 1 && headOf(fs) != 0,
+      "a remove in a transaction with no room for its next block did not commit in the middle");
+
+    Ext2::Journal::armStop(disk, 0);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).deleted == 1,
+      "the pass did not finish that remove");
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base, "the cleanup after the full transactions failed");
+
+    // A commit that merely follows the operation is not what ends it: with room
+    // to spare nothing is on the list at any commit.
+    let free: u64 = freeBlocks(fs);
+    let small: *mut Fs::Node = makeFile(directory, SMALL, 6, MEDIUM_BLOCKS);
+
+    Ext2::Journal::armStopAfter(disk, 1, 0);
+
+    must(Fs::Vfs::remove(small) == Fs::Vfs::OK && headOf(fs) == 0, "a remove with room used the orphan list");
+
+    Ext2::Journal::armStop(disk, 0);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == free, "the cleanup after the remove with room failed");
+  }
+
+  /// A file through the double indirect range, truncated and removed in steps of
+  /// 100 blocks.
+  function checkLarge(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let base: u64 = freeBlocks(fs);
+    let node: *mut Fs::Node = makeFile(directory, BIG, 4, LARGE_BLOCKS);
+    let mut page: u64 = 10;
+    let mut before: u64 = commits(fs);
+
+    Ext2::Journal::setStepBlocks(disk, 100);
+
+    must(Fs::Vfs::truncate(node, 10 * BLOCK) == Fs::Vfs::OK, "the cut of a large file failed");
+    must(commits(fs) >= before + 10 && headOf(fs) == 0 && pagesAre(node, 10), "the cut of a large file did not take ten transactions or lost its bytes");
+
+    while (page < LARGE_BLOCKS) {
+      must(Fs::Vfs::write(node, page * BLOCK, fillPage(page), BLOCK) == Fs::Vfs::OK, "a large file was not written again");
+      page += 1;
+    }
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && pagesAre(node, LARGE_BLOCKS), "the large file is not what was written");
+
+    before = commits(fs);
+
+    must(Fs::Vfs::remove(node) == Fs::Vfs::OK, "the removal of a large file failed");
+    must(commits(fs) >= before + 10 && headOf(fs) == 0, "the removal of a large file did not take ten transactions");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base, "the blocks of the large file are not free");
+  }
+
+  // -------------------------------------------------------------------------
+  // The mount's pass.
+  // -------------------------------------------------------------------------
+
+  /// A commit stopped between two steps of a removal and of a truncation, then
+  /// the pass of the mount.
+  function checkStopped(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let report: *mut Ext2::OrphanReport = &mut OrphanTestState::report as *mut Ext2::OrphanReport;
+    let base: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let node: *mut Fs::Node = makeFile(directory, BIG, 4, MEDIUM_BLOCKS);
+    let other: *mut Fs::Node = makeFile(directory, SMALL, 6, MEDIUM_BLOCKS);
+    let mut found: *mut Fs::Node = null;
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+    Ext2::Journal::armStopAfter(disk, 2, 1);
+
+    must(Fs::Vfs::remove(node) != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == 2, "the removal did not stop after step 2 of its second commit");
+    must(Fs::Vfs::lookup(directory, BIG as *u8, 4, &mut found as *mut *mut Fs::Node) == Fs::Vfs::NOT_FOUND, "the removed name is still there");
+
+    Ext2::Journal::armStop(disk, 0);
+
+    must(headOf(fs) != 0, "the half-removed inode is not on the list");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the stopped commit was not completed");
+    must(Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).deleted == 1 && (*report).truncated == 0 && (*report).failed == 0,
+      "the pass did not finish the removal");
+    must(headOf(fs) == 0, "the list is not empty after the pass");
+
+    Ext2::Journal::armStopAfter(disk, 3, 1);
+
+    must(Fs::Vfs::truncate(other, SMALL_BLOCKS * BLOCK) != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == 3, "the truncation did not stop after step 3 of its second commit");
+
+    Ext2::Journal::armStop(disk, 0);
+
+    must(headOf(fs) != 0 && (*other).size == SMALL_BLOCKS * BLOCK, "the half-cut inode is not on the list or its size is not the target");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the stopped commit was not completed");
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+    must(Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).truncated == 1 && (*report).deleted == 0 && (*report).failed == 0,
+      "the pass did not finish the truncation");
+    must(headOf(fs) == 0 && pagesAre(other, SMALL_BLOCKS), "the truncation did not end with the list empty and the bytes that stay");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Fs::Vfs::remove(other) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the cleanup after the stops failed");
+    must(freeBlocks(fs) == base && freeInodeCount(fs) == freeInodes, "the stops left blocks or inodes allocated");
+  }
+
+  /// The pass on a list with a removed file, a removed directory of many blocks
+  /// and a truncated file, and on an empty list.
+  function checkFinish(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let report: *mut Ext2::OrphanReport = &mut OrphanTestState::report as *mut Ext2::OrphanReport;
+    let first: *mut Ext2::Inode = &mut OrphanTestState::first as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut OrphanTestState::inode as *mut Ext2::Inode;
+    let base: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let links: u64 = (*parentOf(directory, fs)).linksCount;
+
+    must(Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).truncated + (*report).deleted + (*report).failed == 0,
+      "the pass on an empty list did something");
+
+    let one: u64 = makeInode(directory, fs, OTHER, first);
+    let two: u64 = makeInode(directory, fs, STAGE, second);
+
+    makeBigDirectory(directory, fs);
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), OTHER as *u8, 6, 0) == Ext2::Writer::MORE, "the removal did not answer MORE");
+    must(Ext2::Writer::truncateInSteps(fs, second, SMALL_BLOCKS * BLOCK) == Ext2::Writer::MORE, "the truncation did not answer MORE");
+    must(Ext2::Writer::removeDirectory(fs, parentOf(directory, fs), BIG as *u8, 4, 0) == Ext2::Writer::MORE, "the removal of the directory did not answer MORE");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync before the pass failed");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).deleted == 2 && (*report).truncated == 1 && (*report).failed == 0,
+      "the pass did not finish the removals and the truncation");
+    must(headOf(fs) == 0 && isFreeInode(fs, one), "the list is not empty or an inode is not free after the pass");
+
+    readInode(fs, two, second);
+    must((*second).size == SMALL_BLOCKS * BLOCK && (*second).linksCount == 1 && (*second).deleteTime == 0 && (*parentOf(directory, fs)).linksCount == links,
+      "the pass left the truncated inode or the parent as they should not be");
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), STAGE as *u8, 6, 0) == Ext2::Writer::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the cleanup failed");
+    must(freeBlocks(fs) == base && freeInodeCount(fs) == freeInodes, "the pass left blocks or inodes allocated");
+  }
+
+  /// Makes the directory `BIG` of `MEDIUM_BLOCKS` blocks, every one a single
+  /// unused record, with the writer.
+  function makeBigDirectory(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let inode: *mut Ext2::Inode = &mut OrphanTestState::parent as *mut Ext2::Inode;
+    let mut number: u64 = 0;
+    let mut page: u64 = 1;
+
+    must(Ext2::Writer::makeDirectory(fs, parentOf(directory, fs), BIG as *u8, 4, 0, &mut number as *mut u64) == Ext2::Writer::OK, "makeDirectory failed");
+
+    let kept: Ext2::Inode = *inode;
+
+    readInode(fs, number, inode);
+
+    while (page < MEDIUM_BLOCKS) {
+      let mut block: u64 = 0;
+      let mut entry: u64 = 0;
+
+      must(Ext2::Writer::mapBlock(fs, inode, page, &mut block as *mut u64) == Ext2::Writer::OK
+        && Ext2::Writer::load(fs, block, &mut entry as *mut u64) == Ext2::Writer::OK, "a directory block was not made");
+      Lib::Mem::fill(Dev::Blocks::data(entry), 0, BLOCK);
+      Ext2::Writer::write16(Dev::Blocks::data(entry), 4, BLOCK);
+      Dev::Blocks::markDirty(entry);
+      Dev::Blocks::release(entry);
+      page += 1;
+    }
+
+    (*inode).size = MEDIUM_BLOCKS * BLOCK;
+
+    must(Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) == Ext2::Writer::OK, "the directory inode was not written");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the directory failed");
+
+    OrphanTestState::parent = kept;
+  }
+
+  /// Lists the pass must refuse: a number out of range, below the first inode
+  /// and a loop. It touches nothing and answers `CORRUPT`; once the list is
+  /// mended it finishes it.
+  function checkCorrupt(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let report: *mut Ext2::OrphanReport = &mut OrphanTestState::report as *mut Ext2::OrphanReport;
+    let first: *mut Ext2::Inode = &mut OrphanTestState::first as *mut Ext2::Inode;
+    let second: *mut Ext2::Inode = &mut OrphanTestState::inode as *mut Ext2::Inode;
+    let base: u64 = freeBlocks(fs);
+    let freeInodes: u64 = freeInodeCount(fs);
+    let one: u64 = makeInode(directory, fs, OTHER, first);
+    let two: u64 = makeInode(directory, fs, STAGE, second);
+
+    Ext2::Journal::setStepBlocks(disk, 7);
+
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), OTHER as *u8, 6, 0) == Ext2::Writer::MORE, "the removal did not answer MORE");
+    must(Ext2::Writer::truncateInSteps(fs, second, SMALL_BLOCKS * BLOCK) == Ext2::Writer::MORE, "the truncation did not answer MORE");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync before the corrupt lists failed");
+
+    Ext2::Journal::setStepBlocks(disk, 0);
+
+    must(Ext2::Orphans::setHead(fs, (*fs).inodesCount + 1) == Ext2::Orphans::OK, "the head was not set");
+    must(refused(fs, report, Ext2::Orphans::REASON_RANGE), "a list that starts past the inodes was not refused");
+    must(Ext2::Orphans::setHead(fs, 5) == Ext2::Orphans::OK, "the head was not set");
+    must(refused(fs, report, Ext2::Orphans::REASON_RANGE), "a list that starts below the first inode was not refused");
+    must(Ext2::Orphans::setHead(fs, two) == Ext2::Orphans::OK && Ext2::Orphans::setNext(fs, one, two) == Ext2::Orphans::OK, "the loop was not made");
+    must(refused(fs, report, Ext2::Orphans::REASON_LOOP), "a loop was not refused");
+    must(Ext2::Orphans::setNext(fs, one, one) == Ext2::Orphans::OK, "the self loop was not made");
+    must(refused(fs, report, Ext2::Orphans::REASON_LOOP), "a self loop was not refused");
+    must(Ext2::Orphans::setNext(fs, one, (*fs).inodesCount + 1) == Ext2::Orphans::OK, "the bad link was not made");
+    must(refused(fs, report, Ext2::Orphans::REASON_RANGE), "a link past the inodes was not refused");
+    must(Ext2::Orphans::setNext(fs, one, 0) == Ext2::Orphans::OK, "the list was not mended");
+
+    must(Ext2::Orphans::finish(fs, 0, report) == Ext2::Orphans::OK && (*report).deleted == 1 && (*report).truncated == 1 && headOf(fs) == 0,
+      "the mended list was not finished");
+    must(Ext2::Writer::unlinkFile(fs, parentOf(directory, fs), STAGE as *u8, 6, 0) == Ext2::Writer::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the cleanup failed");
+    must(freeBlocks(fs) == base && freeInodeCount(fs) == freeInodes, "the corrupt lists left blocks or inodes allocated");
+  }
+
+  /// True when the pass answers `CORRUPT` with `reason` and changes no block,
+  /// no inode and not the list.
+  function refused(fs: *Ext2::FileSystem, report: *mut Ext2::OrphanReport, reason: u64): boolean {
+    let free: u64 = freeBlocks(fs);
+    let head: u64 = headOf(fs);
+    let dirty: u64 = Dev::Blocks::dirtyCount((*fs).disk);
+    let result: u64 = Ext2::Orphans::finish(fs, 0, report);
+
+    return result == Ext2::Orphans::CORRUPT && (*report).reason == reason && (*report).truncated + (*report).deleted + (*report).failed == 0
+      && freeBlocks(fs) == free && headOf(fs) == head && Dev::Blocks::dirtyCount((*fs).disk) == dirty;
+  }
+}
+
+namespace Tests::Orphans {
+  /// The files of the crash image: the case file the host wrote, the marker the
+  /// first boot makes before it starts, and the file the operation works on
+  /// (1280 blocks, through the double indirect range, byte `i` is
+  /// `(i * 7 + 3) & 255`).
+  const CASE: str = "case";
+  const STARTED: str = "started";
+  const HUGE: str = "huge";
+  const HUGE_BLOCKS: u64 = 1280;
+
+  /// Blocks the operation frees in each transaction, and the pages `truncate`
+  /// keeps.
+  const CRASH_STEP_BLOCKS: u64 = 100;
+  const KEPT_PAGES: u64 = 2;
+
+  /// The operation a case names.
+  const UNLINK: u64 = 0;
+  const TRUNCATE: u64 = 1;
+
+  /// On the image of `make orphancrashtest`: the first boot starts an operation
+  /// that takes several transactions and stops the machine in the middle of it,
+  /// the next finds the file system the mount's pass made of what it left (see
+  /// the module header). Does nothing on any other disk.
+  function runCrash(): void {
+    let disk: u64 = Tests::Ext2::findDisk("data");
+
+    if (disk == Virtio::Block::count() || !Tests::Seeded::isOrphan(disk)) {
+      return;
+    }
+
+    if (!Fs::Mount::isMounted()) {
+      Drivers::Console::writeLine("orphans: crash self-test skipped, nothing mounted at /disk");
+      return;
+    }
+
+    let root: *mut Fs::Node = Fs::Mount::node();
+    let fs: *Ext2::FileSystem = (*root).fileSystem as *Ext2::FileSystem;
+
+    if (!(*fs).journaled) {
+      Drivers::Console::writeLine("orphans: crash self-test skipped, the data disk mounts without a journal");
+      return;
+    }
+
+    let frame: u64 = Mm::Pmm::allocateFrame();
+
+    if (frame == Mm::Pmm::NO_FRAME) {
+      @panic("orphans self-test: no frame");
+    }
+
+    OrphanTestState::frame = frame;
+
+    Arch::Cpu::enableInterrupts();
+    Fs::Vfs::lock();
+    crashCase(root, fs);
+    Fs::Vfs::unlock();
+    Arch::Cpu::disableInterrupts();
+
+    Mm::Pmm::freeFrame(frame);
+  }
+
+  /// The case of the image, with the VFS lock held: the second boot finds the
+  /// marker and checks, the first one starts.
+  function crashCase(root: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let mut caseNode: *mut Fs::Node = null;
+    let mut marker: *mut Fs::Node = null;
+    let buffer: *mut u8 = &mut OrphanTestState::buffer[0] as *mut u8;
+    let mut copied: u64 = 0;
+
+    if (Fs::Vfs::lookup(root, CASE as *u8, 4, &mut caseNode as *mut *mut Fs::Node) != Fs::Vfs::OK) {
+      Drivers::Console::writeLine("orphans: crash self-test skipped, the image has no case file");
+      return;
+    }
+
+    must(Fs::Vfs::read(caseNode, 0, buffer, 63, &mut copied as *mut u64) == Fs::Vfs::OK && copied > 0, "the case file did not read");
+    *(buffer + copied) = 0;
+
+    let mut at: u64 = 0;
+    let operation: u64 = *buffer as u64 == 117 ? UNLINK : TRUNCATE;
+    let step: u64 = parseNumber(buffer as *u8, &mut at as *mut u64);
+    let skip: u64 = parseNumber(buffer as *u8, &mut at as *mut u64);
+
+    if (Fs::Vfs::lookup(root, STARTED as *u8, 7, &mut marker as *mut *mut Fs::Node) == Fs::Vfs::OK) {
+      checkFinished(root, fs, operation);
+      return;
+    }
+
+    must(step >= 1 && step <= 4, "the case names a step that is not 1 to 4");
+    stopInTheMiddle(root, fs, operation, step, skip);
+  }
+
+  /// The decimal number in `text` at or after `*at` (past a word and spaces);
+  /// `*at` is left after it.
+  function parseNumber(text: *u8, at: *mut u64): u64 {
+    let mut value: u64 = 0;
+
+    while (*(text + *at) != 0 && (*(text + *at) < 48 || *(text + *at) > 57)) {
+      *at += 1;
+    }
+
+    while (*(text + *at) >= 48 && *(text + *at) <= 57) {
+      value = value * 10 + (*(text + *at) as u64 - 48);
+      *at += 1;
+    }
+
+    return value;
+  }
+
+  /// The first boot: marks the start, then removes or cuts `/huge` in steps of
+  /// `CRASH_STEP_BLOCKS` blocks and stops the commit after `step` of the commit
+  /// that follows `skip` others. Halts the machine.
+  function stopInTheMiddle(root: *mut Fs::Node, fs: *Ext2::FileSystem, operation: u64, step: u64, skip: u64): void {
+    let disk: u64 = (*fs).disk;
+    let mut marker: *mut Fs::Node = null;
+    let mut huge: *mut Fs::Node = null;
+
+    must(Fs::Vfs::create(root, STARTED as *u8, 7, Fs::Vfs::FILE, Fs::Vfs::FILE_MODE, &mut marker as *mut *mut Fs::Node) == Fs::Vfs::OK
+      && Fs::Vfs::syncAll() == Fs::Vfs::OK, "the marker of the first boot was not made");
+    must(Fs::Vfs::lookup(root, HUGE as *u8, 4, &mut huge as *mut *mut Fs::Node) == Fs::Vfs::OK && (*huge).size == HUGE_BLOCKS * BLOCK, "the image has no /huge of 1280 blocks");
+
+    Ext2::Journal::setStepBlocks(disk, CRASH_STEP_BLOCKS);
+    Ext2::Journal::armStopAfter(disk, step, skip);
+
+    let status: u64 = operation == UNLINK ? Fs::Vfs::remove(huge) : Fs::Vfs::truncate(huge, KEPT_PAGES * BLOCK);
+
+    must(status != Fs::Vfs::OK && Ext2::Journal::stoppedAt(disk) == step, "the operation did not stop where the case says");
+
+    Drivers::Console::write("orphans: stopped after step ");
+    Drivers::Console::writeDecimal(step);
+    Drivers::Console::write(" of commit ");
+    Drivers::Console::writeDecimal(skip + 1);
+    Drivers::Console::writeLine(operation == UNLINK ? " of a removal of 1280 blocks" : " of a truncation of 1280 blocks");
+    Arch::Cpu::haltForever();
+  }
+
+  /// The second boot, after the mount's pass: the list is empty, and `/huge` is
+  /// whole (the first transaction of the operation was lost), gone (a removal)
+  /// or the first two pages of what it was (a truncation).
+  function checkFinished(root: *mut Fs::Node, fs: *Ext2::FileSystem, operation: u64): void {
+    let mut huge: *mut Fs::Node = null;
+    let found: u64 = Fs::Vfs::lookup(root, HUGE as *u8, 4, &mut huge as *mut *mut Fs::Node);
+
+    must(headOf(fs) == 0, "the orphan list is not empty after the mount");
+
+    if (found != Fs::Vfs::OK) {
+      must(operation == UNLINK, "a truncation lost /huge");
+      must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the second boot failed");
+      Drivers::Console::writeLine("orphans: crash image finished, /huge is gone and the list is empty");
+      return;
+    }
+
+    must((*huge).size == KEPT_PAGES * BLOCK || (*huge).size == HUGE_BLOCKS * BLOCK, "/huge is neither whole nor cut");
+    must(hugeBytesAre(huge, KEPT_PAGES), "the bytes of /huge are not the ones it had");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK, "the sync after the second boot failed");
+
+    if ((*huge).size == KEPT_PAGES * BLOCK) {
+      Drivers::Console::writeLine("orphans: crash image finished, /huge is the first 8192 bytes and the list is empty");
+    } else {
+      Drivers::Console::writeLine("orphans: crash image finished, /huge is whole and the list is empty");
+    }
+  }
+
+  /// True when the first `pages` pages of `/huge` are what the image was made
+  /// with: byte `i` is `(i * 7 + 3) & 255`.
+  function hugeBytesAre(huge: *mut Fs::Node, pages: u64): boolean {
+    let buffer: *mut u8 = &mut OrphanTestState::buffer[0] as *mut u8;
+    let mut page: u64 = 0;
+
+    while (page < pages) {
+      let mut copied: u64 = 0;
+      let mut column: u64 = 0;
+
+      if (Fs::Vfs::read(huge, page * BLOCK, buffer, BLOCK, &mut copied as *mut u64) != Fs::Vfs::OK || copied != BLOCK) {
+        return false;
+      }
+
+      while (column < BLOCK) {
+        if (*(buffer + column) as u64 != (((page * BLOCK + column) * 7 + 3) & 255)) {
+          return false;
+        }
+
+        column += 1;
+      }
+
+      page += 1;
+    }
+
+    return true;
+  }
+}
+

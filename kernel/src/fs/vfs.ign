@@ -124,10 +124,22 @@
 //!
 //! On a journaled disk (`Ext2::Journal`) the entries that change the disk (`create`,
 //! `remove`, `write`, `truncate` and the first store to a mapped page) also take
-//! care of the running transaction: before one that may allocate blocks, a
-//! commit when what is free is only what the transaction freed
+//! care of the running transaction: before one starts, a commit when the
+//! transaction has less room than the operation may dirty (`ensureRoom`, with
+//! `Ext2::Journal::OPERATION_BLOCKS` or, for one that frees block after block,
+//! `STEP_RESERVE`), so no operation meets `Dev::Blocks::FULL` after it dirtied its
+//! first block, and `IO` with nothing changed when even an empty transaction has
+//! no room (a limit lowered below the bound); before one that may allocate
+//! blocks, a commit when what is free is only what the transaction freed
 //! (`reserveBlocks`); after it, a commit when the transaction holds more than its
-//! threshold of dirty blocks (`settleDisk`). Every commit (`commitDisk`, also
+//! threshold of dirty blocks (`settleDisk`). A `write` that spans many pages
+//! checks the room before each page and, when it must commit, saves the size
+//! so far first. A `truncate` or `remove` that frees more blocks than the
+//! transaction has room for (`Ext2::Writer::MORE`) is finished by `finishOrphan`:
+//! a commit and a step of `Ext2::Orphans::resume` until the inode is off the
+//! orphan list; the name of a removed node is gone from the tree and the disk
+//! after the first step, and a commit that fails in the middle leaves the rest
+//! to the next mount. Every commit (`commitDisk`, also
 //! `syncNode`, which on such a disk syncs the whole disk) writes the dirty pages
 //! of every file of the disk first, so the file data a transaction depends on is
 //! on the disk before the transaction is (ordered mode). A commit that fails at
@@ -1327,6 +1339,12 @@ namespace Fs::Vfs {
 
     (*parentNode).size = (*parent).size;
 
+    if (removed == Ext2::Writer::MORE) {
+      *gone = 1;
+
+      return finishOrphan(fs, (*node).inode);
+    }
+
     if (removed == Ext2::Writer::OK) {
       *gone = 1;
       return OK;
@@ -1383,7 +1401,11 @@ namespace Fs::Vfs {
       let chunk: u64 = pageChunk(position, count - written);
       let mut frame: u64 = 0;
 
-      status = cachePage(node, page, &mut frame as *mut u64);
+      status = ensureRoomForWrite(node, inode, position, written);
+
+      if (status == OK) {
+        status = cachePage(node, page, &mut frame as *mut u64);
+      }
 
       if (status == OK && !ensureMarks(node)) {
         status = NO_MEMORY;
@@ -1479,6 +1501,12 @@ namespace Fs::Vfs {
       return BUSY;
     }
 
+    let room: u64 = ensureRoom(node, Ext2::Journal::STEP_RESERVE);
+
+    if (room != OK) {
+      return room;
+    }
+
     if (length > old) {
       let zeroed: u64 = zeroGrowthTail(node, inode as *Ext2::Inode, old);
 
@@ -1489,11 +1517,11 @@ namespace Fs::Vfs {
       zeroCached(node, old, length - old);
     }
 
-    let result: u64 = Ext2::Writer::truncate(fs, inode, length);
+    let result: u64 = Ext2::Writer::truncateInSteps(fs, inode, length);
 
     (*node).size = (*inode).size;
 
-    if (result == Ext2::Writer::OK && length < old) {
+    if ((result == Ext2::Writer::OK || result == Ext2::Writer::MORE) && length < old) {
       let tail: u64 = length % PAGE_SIZE;
 
       if (tail != 0) {
@@ -1503,7 +1531,80 @@ namespace Fs::Vfs {
       releasePages(node, (length + PAGE_SIZE - 1) / PAGE_SIZE);
     }
 
+    if (result == Ext2::Writer::MORE) {
+      return finishOrphan(fs, (*node).inode);
+    }
+
     return statusOfDisk(result);
+  }
+
+  /// Finishes an operation of `Ext2::Writer` that answered `MORE`: the inode
+  /// `number` is on the orphan list with part of its blocks freed in the running
+  /// transaction. Commits (`commitDisk`, so the file data goes first) and frees
+  /// more (`Ext2::Orphans::resume`) until the inode is off the list. `OK` when it
+  /// is, `IO` when a commit or a step failed: the inode stays on the list, which
+  /// the next mount finishes. The lock is held.
+  function finishOrphan(fs: *Ext2::FileSystem, number: u64): u64 {
+    let mut status: u64 = Ext2::Writer::MORE;
+    let mut deleted: boolean = false;
+
+    while (status == Ext2::Writer::MORE) {
+      if (commitDisk(fs) != OK) {
+        return IO;
+      }
+
+      status = Ext2::Orphans::resume(fs, number, NO_CLOCK, &mut deleted as *mut boolean);
+    }
+
+    return statusOfDisk(status);
+  }
+
+  /// Before a change of the disk of `node` that may dirty up to `bound` blocks
+  /// (`Ext2::Journal::OPERATION_BLOCKS`, or `STEP_RESERVE` for one that frees
+  /// block after block, so that its first step frees at least one): on a
+  /// journaled disk whose running transaction has less room than that, commits it
+  /// first, so the change cannot meet `Dev::Blocks::FULL` after it dirtied its
+  /// first block. `IO` when even the empty transaction has no room (a limit
+  /// lowered below the bound), with nothing changed. The lock is held.
+  function ensureRoom(node: *mut Fs::Node, bound: u64): u64 {
+    if ((*node).backing != EXT2) {
+      return OK;
+    }
+
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+
+    if (Ext2::Journal::hasRoom(fs, bound)) {
+      return OK;
+    }
+
+    if (commitDisk(fs) != OK || !Ext2::Journal::hasRoom(fs, bound)) {
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// `ensureRoom` for the next page of a write that has written `written` bytes
+  /// from `offset` into the file `node` (`*inode` is its inode): when the commit
+  /// is needed, the size reaches the inode first, so the blocks the commit makes
+  /// durable are never past `i_size` there.
+  function ensureRoomForWrite(node: *mut Fs::Node, inode: *mut Ext2::Inode, end: u64, written: u64): u64 {
+    let fs: *Ext2::FileSystem = (*node).fileSystem as *Ext2::FileSystem;
+
+    if (Ext2::Journal::hasRoom(fs, Ext2::Journal::OPERATION_BLOCKS)) {
+      return OK;
+    }
+
+    if (written > 0 && end > (*node).size) {
+      (*inode).size = end;
+      (*node).size = end;
+
+      if (Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false) != Ext2::Writer::OK) {
+        return IO;
+      }
+    }
+
+    return ensureRoom(node, Ext2::Journal::OPERATION_BLOCKS);
   }
 
   /// Zeroes the bytes of the last block of the disk file `node` (`*inode`)
@@ -1573,6 +1674,11 @@ namespace Fs::Vfs {
     }
 
     let mut block: u64 = 0;
+    let room: u64 = ensureRoom(node, Ext2::Journal::OPERATION_BLOCKS);
+
+    if (room != OK) {
+      return room;
+    }
 
     reserveBlocks(node, MAP_BLOCKS);
 
@@ -2411,6 +2517,12 @@ namespace Fs::Vfs {
     }
 
     if ((*directory).backing == EXT2) {
+      let room: u64 = ensureRoom(directory, Ext2::Journal::OPERATION_BLOCKS);
+
+      if (room != OK) {
+        return room;
+      }
+
       reserveBlocks(directory, CREATE_BLOCKS);
 
       let created: u64 = createOnDisk(directory, name, length, kind, result);
@@ -2468,6 +2580,11 @@ namespace Fs::Vfs {
 
     if ((*node).backing == EXT2) {
       let mut gone: u64 = 0;
+      let room: u64 = ensureRoom(node, Ext2::Journal::STEP_RESERVE);
+
+      if (room != OK) {
+        return room;
+      }
 
       result = removeFromDisk(node, &mut gone as *mut u64);
 

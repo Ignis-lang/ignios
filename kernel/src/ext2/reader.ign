@@ -33,7 +33,9 @@
 //!
 //! `readOnlyReason` says what keeps the mount read-only (`REASON_NONE` when
 //! nothing does), and `readOnly` is true exactly then: `Ext2::Writer` writes
-//! only a mount that left it false. A journal the kernel does not write
+//! only a mount that left it false. `Fs::Mount` also makes a mount read-only,
+//! with `REASON_ORPHAN_LIST`, when the orphan list cannot be trusted
+//! (`Ext2::Orphans`). A journal the kernel does not write
 //! (features it does not know, an external or malformed one) is named before
 //! another read-only compatible feature. Reasons are
 //! `REASON_*` codes; `describe` gives their text.
@@ -110,7 +112,9 @@ namespace Ext2 {
     public readOnly: boolean;
 
     /// Why the mount is read-only: `Ext2::Reader::REASON_JOURNAL` (a journal
-    /// the kernel does not write), `REASON_RO_COMPAT_OTHER` or `REASON_NONE`.
+    /// the kernel does not write), `REASON_RO_COMPAT_OTHER`, `REASON_ORPHAN_LIST`
+    /// (the mount found an orphan list it cannot finish, `Ext2::Orphans`) or
+    /// `REASON_NONE`.
     public readOnlyReason: u64;
 
     /// Why the mount was refused (`Ext2::Reader::REASON_*`); `REASON_NONE`
@@ -230,6 +234,7 @@ namespace Ext2::Reader {
   const REASON_JOURNAL_CORRUPT: u64 = 26;
   const REASON_JOURNAL_FAILED: u64 = 27;
   const REASON_NO_MEMORY: u64 = 28;
+  const REASON_ORPHAN_LIST: u64 = 29;
 
   /// The only accepted values.
   const MAGIC: u64 = 0xEF53;
@@ -562,6 +567,10 @@ namespace Ext2::Reader {
 
     if (reason == REASON_NO_MEMORY) {
       return "cannot be mounted, out of memory";
+    }
+
+    if (reason == REASON_ORPHAN_LIST) {
+      return "has an orphan list that cannot be trusted";
     }
 
     return "unknown reason";

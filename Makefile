@@ -29,7 +29,10 @@
 # and did not checkpoint, which the host's `e2fsck -fy` and the kernel's next
 # mount replay to the same blocks), `make replaytest` (images with a pending
 # jbd2 journal: the kernel replays them at mount, and `e2fsck -fn` accepts what
-# it leaves),
+# it leaves), `make orphantest` (images whose orphan list the host made: the
+# mount finishes it, or refuses it, and `e2fsck -fy` on a copy is the oracle),
+# `make orphancrashtest` (the machine stopped in the middle of a truncation or a
+# removal that takes several transactions, then booted again),
 # `make compattest` (an image with an htree directory and files that carry
 # extended attributes, which the kernel changes and `e2fsck -fn`
 # accepts), `make extenttest` (the seeded tree on an image made with the
@@ -232,6 +235,30 @@ REPLAY_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a
 REPLAY_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(REPLAY_IMAGE),format=raw \
 	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
 
+# `orphancrashtest` (storage S8, T3): `scripts/journalgate.sh orphancrashbuild`
+# makes, for each of CRASH_CASES, the journaled image (or the one with extents,
+# with the prefix `extent:`) with ORPHAN_UUID, which `Tests::Seeded::ORPHAN_HIGH`
+# must match, and the file /case, `OPERATION STEP SKIP`. The first boot
+# (`Tests::Orphans::runCrash`) removes or cuts /huge in transactions of 100
+# blocks and stops the commit after step STEP of the commit that follows SKIP
+# others; the host reads the journal that leaves, copies the image, and the
+# second boot's mount finishes the orphan list. The gate requires the journal
+# empty, `e2fsck -fn` 0 and the free counts, bitmaps and files of what
+# `e2fsck -fy` makes of the copy.
+ORPHAN_UUID := 6a1f0e2c-5d3b-4e8a-9c7f-1b2d3e4f5a69
+ORPHAN_IMAGE := $(BUILD)/orphan.img
+CRASH_CASES ?= unlink:1:0 unlink:2:0 unlink:3:3 unlink:4:5 truncate:2:2 truncate:3:4 truncate:1:3 extent:unlink:2:6 extent:truncate:3:3
+ORPHAN_DISK := $(SCRATCH_ONLY) -drive if=none,id=data,file=$(ORPHAN_IMAGE),format=raw \
+	-device virtio-blk-pci,drive=data,disable-legacy=on,serial=data
+
+# `orphantest` (storage S8, T3): scripts/journalgate.sh builds one image per
+# case of ORPHAN_CASES (an orphan list of a truncated and a removed inode, with
+# and without extents; lists the mount must refuse; a list on a read-only mount),
+# boots each as the data disk and checks the image and the boot log. The cases
+# take the UUID REPLAY_UUID with the case's number added to 0x90, which no
+# self-test knows.
+ORPHAN_CASES ?= $(shell scripts/journalgate.sh orphancases)
+
 # `compattest` (storage S5, D14 and D15): an image with features the writer
 # does not model, `dir_index` (a directory with an htree index) and `ext_attr`
 # (files that carry extended attributes, some sharing a block), which the
@@ -283,7 +310,7 @@ USER_LDFLAGS := -m elf_x86_64 -nostdlib -static --no-dynamic-linker \
 
 # Targets that name an action, not a file. `make` with no target builds
 # `all`, the boot image.
-.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest journalextenttest journaltwobootest commitreplaytest replaytest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
+.PHONY: all kernel user esp image scratch datadisk run run-headless baddisktest journaltest journalextenttest journaltwobootest commitreplaytest replaytest orphantest orphancrashtest compattest extenttest extenttwobootest mixedtest twobootest screenshot keytest shelltest powertest font clean
 
 all: image
 
@@ -603,6 +630,8 @@ journaltest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^journal: self-test ok, ' $(SERIAL_LOG)
 	grep -q '^commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit' $(SERIAL_LOG)
 	grep -q '^commit: mounted self-test ok, data on the disk and metadata in the journal after step 1, in place and the journal empty after the commit, no room is IO and writes nothing' $(SERIAL_LOG)
+	grep -q '^orphans: self-test ok, no operation above [0-9]* dirty blocks, ' $(SERIAL_LOG)
+	! grep -q '^ext2: orphan list' $(SERIAL_LOG)
 	grep -q '^mount: self-test ok' $(SERIAL_LOG)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
 	grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG)
@@ -639,6 +668,8 @@ journalextenttest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 	grep -q '^journal: self-test ok, ' $(SERIAL_LOG)
 	grep -q '^commit: self-test ok, steps 1 and 2 as the replay reads them, escape, 3 descriptor blocks, frozen blocks, the held disk and a transaction that does not fit' $(SERIAL_LOG)
 	grep -q '^commit: mounted self-test ok, data on the disk and metadata in the journal after step 1, in place and the journal empty after the commit, no room is IO and writes nothing' $(SERIAL_LOG)
+	grep -q '^orphans: self-test ok, no operation above [0-9]* dirty blocks, ' $(SERIAL_LOG)
+	! grep -q '^ext2: orphan list' $(SERIAL_LOG)
 	grep -q '^mount: self-test ok' $(SERIAL_LOG)
 	grep -q '^eviction: self-test ok, a lowered limit held' $(SERIAL_LOG)
 	grep -q '^disk program: self-test ok, two spaces of /disk/fstest share their text frames' $(SERIAL_LOG)
@@ -719,6 +750,52 @@ replaytest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
 			|| { cat $(SERIAL_LOG); exit 1; }; \
 		scripts/journalgate.sh check $$case $(REPLAY_IMAGE) $(SERIAL_LOG) || { cat $(SERIAL_LOG); exit 1; }; \
 		number=$$((number + 1)); \
+	done
+
+# Boots every image of the orphan cases of scripts/journalgate.sh (storage S8,
+# T3) as the data disk: the list of a truncated and a removed inode the mount
+# finishes (indirect and with extents), the lists it refuses (a number past the
+# inodes or below the first one, a loop, a self loop, a link past the inodes: the
+# mount is read-only and the image byte for byte unchanged) and a list on a
+# mount that is read-only anyway (left alone). After a finished list the gate
+# requires `e2fsck -fn` 0, an empty journal, /huge cut to its first 8192 bytes,
+# /big gone, and the free counts, bitmaps and files of what `e2fsck -fy` makes
+# of a copy of the image before the boot.
+orphantest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	number=0; \
+	for case in $(ORPHAN_CASES); do \
+		rm -f $(REPLAY_IMAGE) $(REPLAY_IMAGE).before $(SERIAL_LOG); \
+		scripts/journalgate.sh build $$case $(REPLAY_IMAGE) $$(printf '$(REPLAY_UUID)%02x' $$((0x90 + number))) \
+			$(DATA_HASH_SEED) $(DISKROOT) || exit 1; \
+		scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(REPLAY_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		scripts/journalgate.sh check $$case $(REPLAY_IMAGE) $(SERIAL_LOG) || { cat $(SERIAL_LOG); exit 1; }; \
+		number=$$((number + 1)); \
+	done
+
+# Stops the machine in the middle of an operation that takes several
+# transactions and boots again (storage S8, T3; the cases and what the gate
+# requires are with ORPHAN_UUID above): for each of CRASH_CASES the first boot
+# prints `orphans: stopped after step S of commit N`, the host checks the
+# journal that step leaves, copies the image, the second boot's mount finishes
+# the orphan list and the host compares the result with `e2fsck -fy` on the copy.
+orphancrashtest: $(IMAGE) $(OVMF_VARS_COPY) scratch $(DISKROOT_STAMP)
+	for spec in $(CRASH_CASES); do \
+		rm -f $(ORPHAN_IMAGE) $(ORPHAN_IMAGE).crashed $(SERIAL_LOG) $(SERIAL_LOG).crash; \
+		scripts/journalgate.sh orphancrashbuild $(ORPHAN_IMAGE) $(ORPHAN_UUID) $(DATA_HASH_SEED) $(DISKROOT) $$spec || exit 1; \
+		BOOT_PATTERN='^orphans: stopped after step' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(ORPHAN_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		cp $(SERIAL_LOG) $(SERIAL_LOG).crash; \
+		scripts/journalgate.sh orphancrashstate $(ORPHAN_IMAGE) $(SERIAL_LOG).crash $$spec || exit 1; \
+		cp $(ORPHAN_IMAGE) $(ORPHAN_IMAGE).crashed; \
+		BOOT_PATTERN='^orphans: crash image finished' scripts/journalgate.sh boot $(SERIAL_LOG) $(HEADLESS_SECONDS) -- \
+			$(QEMU) $(QEMU_BASE) $(ORPHAN_DISK) -no-reboot -display none -serial file:$(SERIAL_LOG) \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		scripts/journalgate.sh orphancrashcheck $(ORPHAN_IMAGE) $(ORPHAN_IMAGE).crashed $(SERIAL_LOG) $$spec \
+			|| { cat $(SERIAL_LOG); exit 1; }; \
+		echo "orphancrashtest: $$spec ok"; \
 	done
 
 # Boots the extent image twice, without rebuilding it between the boots

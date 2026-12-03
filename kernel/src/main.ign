@@ -254,8 +254,10 @@ function kmain(): void {
   // becomes /disk. Reads sleep on the driver's interrupt, as above.
   Fs::Mount::mountData();
   Tests::Commit::runCrash();
+  Tests::Orphans::runCrash();
   Tests::Mount::run();
   Tests::Commit::runMounted();
+  Tests::Orphans::run();
   Tests::Eviction::run();
   Tests::DiskProgram::runImages();
   Tests::DiskMapping::runKernel();

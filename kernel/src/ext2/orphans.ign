@@ -1,0 +1,474 @@
+//!
+//! # Orphans
+//!
+//! The orphan list of an ext4 image (storage phase S8, task T3): the inodes
+//! whose truncation or removal is not finished, so that an operation larger
+//! than a transaction can stop between two transactions and be finished by the
+//! next mount, and so that the list an image made by Linux carries is finished
+//! too.
+//!
+//! ## Format
+//!
+//! `s_last_orphan` (offset 0xE8 of the ext superblock) is the number of the
+//! first inode of the list, 0 for an empty list. Each inode on it links to the
+//! next one through its `i_dtime` (offset 20 of the inode), 0 at the end. A new
+//! orphan goes at the head: its `i_dtime` takes the old `s_last_orphan` and
+//! `s_last_orphan` takes its number. An inode with a link count of 0 is a file
+//! that was removed and whose blocks and bit are not freed yet; one with links
+//! is a file whose size was cut and whose blocks past `i_size` are not freed
+//! yet. `e2fsck` and Linux finish the same list the same way (checked with
+//! `e2fsck -fy` on an image with such a list: it truncates the one with links
+//! to `i_size` and clears the other).
+//!
+//! ## Operations larger than a transaction
+//!
+//! On a journaled mount (`Ext2::Journal`) a truncation or an unlink frees its
+//! blocks in steps (`Ext2::Writer::truncateInSteps`, `destroyInSteps`): the
+//! freeing loops stop with `Ext2::Writer::MORE` when the running transaction
+//! has no room for `STEP_RESERVE` more blocks. The step that stops puts the
+//! inode on the list (`add`) in the same transaction as the blocks it freed, with
+//! `i_size` set to the size the file is cut to (0 for a removal) and the link
+//! count 0 for a removal, writes the inode and answers `MORE`; the VFS commits
+//! and calls `resume`, which frees more, and so on. The step that frees the last
+//! block takes the inode off the list (`unlink`), and for a removal sets
+//! `i_dtime`, releases the attribute block and frees the inode's bit
+//! (`Ext2::Writer::finishDestroy`), all in its own transaction. A power cut
+//! between two transactions leaves the inode on the list, the committed blocks
+//! freed and the others not, which is consistent for `e2fsck -fy` and for
+//! `finish` at the next mount. An operation that fits in one transaction never
+//! touches the list: the transaction is atomic by itself.
+//!
+//! `resume` frees one step of one listed inode: `MORE` when more is left (and
+//! some blocks were freed: a step that frees nothing is `IO`, so the caller's
+//! loop ends), `OK` when the inode is off the list, an error otherwise. An
+//! inode whose block map cannot be freed (`CORRUPT`) comes off the list all the
+//! same, as `Ext2::Writer::destroyInode` ends an inode whose blocks it cannot
+//! free: the blocks stay allocated, which is lost space, and the next mount
+//! does not meet the inode again. An `IO` failure leaves the inode on the list.
+//!
+//! ## The mount
+//!
+//! `finish` is the pass of `Fs::Mount` over a read-write mount, after the
+//! journal replay and `Ext2::Writer::begin`: it checks the whole list first,
+//! then finishes the inodes one by one from the head, each as `resume` does,
+//! committing between steps and at the end (`Ext2::Writer::sync`). The mount asks `validate`,
+//! which is that check alone, before `begin` writes anything. The list of a
+//! read-only mount is left alone. A list that cannot be trusted is not touched
+//! at all and `finish` and `validate` answer `CORRUPT` with a reason in the
+//! report:
+//!
+//! ```text
+//!   REASON_RANGE        an inode number below `s_first_ino` or past `s_inodes_count`
+//!   REASON_LOOP         the list is longer than the file system has inodes
+//!   REASON_UNREADABLE   an inode of the list cannot be read
+//! ```
+//!
+//! The mount then goes on read-only (`Ext2::Reader::REASON_ORPHAN_LIST`), with
+//! nothing written to the image: a kernel that cannot finish the list must not
+//! add to it.
+//!
+//! ## Locking
+//!
+//! None of its own: the VFS lock is held by the callers that run with a mounted
+//! file system, and the mount pass runs on the boot thread before the VFS can
+//! reach the disk. The one scratch inode is guarded the same way.
+
+import Dev from "@dev";
+
+namespace Ext2 {
+  /// What `Ext2::Orphans::finish` did: the inodes it truncated, the removed
+  /// ones it freed, the ones it could not finish (their blocks stay allocated),
+  /// and why it stopped when it answered a failure.
+  @cLayout
+  record OrphanReport {
+    public truncated: u64;
+    public deleted: u64;
+    public failed: u64;
+    public reason: u64;
+  }
+}
+
+/// The inode `check` and `resume` read.
+record OrphanState {
+  static mut inode: Ext2::Inode;
+}
+
+namespace Ext2::Orphans {
+  /// Results shared with `Ext2::Writer`.
+  const OK: u64 = Ext2::Reader::OK;
+  const IO: u64 = Ext2::Reader::IO;
+  const CORRUPT: u64 = Ext2::Reader::CORRUPT;
+
+  /// `s_last_orphan` in the ext superblock and `i_dtime` in an inode.
+  const SB_LAST_ORPHAN: u64 = 0xE8;
+  const INODE_DTIME: u64 = 20;
+
+  /// Why `finish` stopped (`OrphanReport.reason`).
+  const REASON_NONE: u64 = 0;
+  const REASON_RANGE: u64 = 1;
+  const REASON_LOOP: u64 = 2;
+  const REASON_UNREADABLE: u64 = 3;
+  const REASON_IO: u64 = 4;
+
+  /// The inode at the head of the list, 0 for an empty list.
+  function headOf(fs: *Ext2::FileSystem, head: *mut u64): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, 0, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    *head = Ext2::Writer::read32(Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET, SB_LAST_ORPHAN);
+    Dev::Blocks::release(entry);
+
+    return OK;
+  }
+
+  /// Makes `head` the first inode of the list.
+  function setHead(fs: *Ext2::FileSystem, head: u64): u64 {
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, 0, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    Ext2::Writer::write32(Dev::Blocks::data(entry) + Ext2::Reader::SUPERBLOCK_OFFSET, SB_LAST_ORPHAN, head);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return OK;
+  }
+
+  /// The `i_dtime` of inode `number`, as it is in the inode table.
+  function nextOf(fs: *Ext2::FileSystem, number: u64, next: *mut u64): u64 {
+    let mut block: u64 = 0;
+    let mut offset: u64 = 0;
+    let located: u64 = Ext2::Writer::locate(fs, number, &mut block as *mut u64, &mut offset as *mut u64);
+
+    if (located != OK) {
+      return located;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    *next = Ext2::Writer::read32(Dev::Blocks::data(entry) + offset, INODE_DTIME);
+    Dev::Blocks::release(entry);
+
+    return OK;
+  }
+
+  /// Sets the `i_dtime` of inode `number` in the inode table, and nothing else
+  /// of it.
+  function setNext(fs: *Ext2::FileSystem, number: u64, next: u64): u64 {
+    let mut block: u64 = 0;
+    let mut offset: u64 = 0;
+    let located: u64 = Ext2::Writer::locate(fs, number, &mut block as *mut u64, &mut offset as *mut u64);
+
+    if (located != OK) {
+      return located;
+    }
+
+    let mut entry: u64 = 0;
+    let loaded: u64 = Ext2::Writer::load(fs, block, &mut entry as *mut u64);
+
+    if (loaded != OK) {
+      return loaded;
+    }
+
+    Ext2::Writer::write32(Dev::Blocks::data(entry) + offset, INODE_DTIME, next);
+    Dev::Blocks::markDirty(entry);
+    Dev::Blocks::release(entry);
+
+    return OK;
+  }
+
+  /// Puts `*inode` at the head of the list: `s_last_orphan` becomes its number
+  /// and its `i_dtime`, in the record only, the old head. The caller writes
+  /// the inode (`Ext2::Writer::writeInode`). Nothing changes on a failure.
+  function add(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode): u64 {
+    let mut head: u64 = 0;
+    let read: u64 = headOf(fs, &mut head as *mut u64);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let set: u64 = setHead(fs, (*inode).number);
+
+    if (set != OK) {
+      return set;
+    }
+
+    (*inode).deleteTime = head;
+
+    return OK;
+  }
+
+  /// Takes `*inode` (whose `i_dtime` is the next inode of the list, as
+  /// `readInode` filled it) off the list: the head moves on, or the inode that
+  /// links to it takes its link. The inode itself is the caller's to write.
+  /// `CORRUPT` when the inode is not on the list, which changes nothing.
+  function unlink(fs: *Ext2::FileSystem, inode: *Ext2::Inode): u64 {
+    let mut head: u64 = 0;
+    let read: u64 = headOf(fs, &mut head as *mut u64);
+
+    if (read != OK) {
+      return read;
+    }
+
+    if (head == (*inode).number) {
+      return setHead(fs, (*inode).deleteTime);
+    }
+
+    let mut cursor: u64 = head;
+    let mut steps: u64 = 0;
+
+    while (cursor != 0 && (*fs).inodesCount > steps) {
+      let mut following: u64 = 0;
+      let seen: u64 = nextOf(fs, cursor, &mut following as *mut u64);
+
+      if (seen != OK) {
+        return seen;
+      }
+
+      if (following == (*inode).number) {
+        return setNext(fs, cursor, (*inode).deleteTime);
+      }
+
+      cursor = following;
+      steps += 1;
+    }
+
+    return CORRUPT;
+  }
+
+  /// One step of finishing inode `number`, which is on the list: frees what the
+  /// running transaction has room for (`Ext2::Writer::cut`, to 0 for a removed
+  /// inode and to `i_size` for one that has links). `MORE` when blocks are left
+  /// and some were freed in this step: commit, then call again. `OK` when the
+  /// inode is off the list and, for a removed one, freed (`now` is its
+  /// `i_dtime`). `*deleted` tells which kind it was. See the module header for
+  /// the failures.
+  function resume(fs: *Ext2::FileSystem, number: u64, now: u64, deleted: *mut boolean): u64 {
+    let inode: *mut Ext2::Inode = &mut OrphanState::inode as *mut Ext2::Inode;
+    let read: u64 = Ext2::Reader::readInode(fs, number, inode);
+
+    if (read != OK) {
+      return read;
+    }
+
+    let before: u64 = (*inode).sectors;
+    let removed: boolean = (*inode).linksCount == 0;
+    let directory: boolean = Ext2::Reader::isDirectory(inode as *Ext2::Inode);
+    let target: u64 = removed ? 0 : (*inode).size;
+
+    *deleted = removed;
+
+    let result: u64 = Ext2::Writer::cut(fs, inode, target, true, true);
+
+    if (result == Ext2::Writer::MORE) {
+      return (*inode).sectors < before ? Ext2::Writer::MORE : IO;
+    }
+
+    if (result == IO) {
+      return IO;
+    }
+
+    let unlinked: u64 = unlink(fs, inode as *Ext2::Inode);
+
+    if (unlinked != OK) {
+      return unlinked;
+    }
+
+    if (removed) {
+      return Ext2::Writer::finishDestroy(fs, inode, directory, now, result);
+    }
+
+    (*inode).deleteTime = 0;
+
+    let written: u64 = Ext2::Writer::writeInode(fs, inode as *Ext2::Inode, false);
+
+    return result != OK ? result : written;
+  }
+
+  /// The pass of the mount over a read-write file system, after the journal
+  /// replay: checks the list, then finishes every inode on it (the module
+  /// header). `now` is the `i_dtime` of the inodes it frees. `OK` for an empty
+  /// list and a finished one (inodes it could not free are counted in
+  /// `(*report).failed`), `CORRUPT` for a list it did not touch, `IO` for a
+  /// disk that failed, with `(*report).reason` set.
+  function finish(fs: *Ext2::FileSystem, now: u64, report: *mut Ext2::OrphanReport): u64 {
+    (*report).truncated = 0;
+    (*report).deleted = 0;
+    (*report).failed = 0;
+    (*report).reason = REASON_NONE;
+
+    let mut head: u64 = 0;
+    let read: u64 = headOf(fs, &mut head as *mut u64);
+
+    if (read != OK) {
+      (*report).reason = REASON_IO;
+      return read;
+    }
+
+    if (head == 0) {
+      return OK;
+    }
+
+    let checked: u64 = walk(fs, head, report);
+
+    if (checked != OK) {
+      return checked;
+    }
+
+    return finishAll(fs, now, report);
+  }
+
+  /// The check of `finish` alone, which changes nothing: `OK` for an empty list
+  /// and a list `finish` would accept, `CORRUPT` (with `(*report).reason`) for
+  /// one it would refuse, `IO` for a disk that failed. The mount asks before it
+  /// writes anything, so a list it cannot trust leaves the image as it was.
+  function validate(fs: *Ext2::FileSystem, report: *mut Ext2::OrphanReport): u64 {
+    (*report).truncated = 0;
+    (*report).deleted = 0;
+    (*report).failed = 0;
+    (*report).reason = REASON_NONE;
+
+    let mut head: u64 = 0;
+    let read: u64 = headOf(fs, &mut head as *mut u64);
+
+    if (read != OK) {
+      (*report).reason = REASON_IO;
+      return read;
+    }
+
+    return walk(fs, head, report);
+  }
+
+  /// Walks the list from `head` without changing anything: every number must be
+  /// an inode a file can have, the list must end (it cannot have more inodes
+  /// than the file system), and every inode must read.
+  function walk(fs: *Ext2::FileSystem, head: u64, report: *mut Ext2::OrphanReport): u64 {
+    let inode: *mut Ext2::Inode = &mut OrphanState::inode as *mut Ext2::Inode;
+    let mut number: u64 = head;
+    let mut steps: u64 = 0;
+
+    while (number != 0) {
+      if ((*fs).firstInode > number || number > (*fs).inodesCount) {
+        (*report).reason = REASON_RANGE;
+        return CORRUPT;
+      }
+
+      if (steps >= (*fs).inodesCount) {
+        (*report).reason = REASON_LOOP;
+        return CORRUPT;
+      }
+
+      let read: u64 = Ext2::Reader::readInode(fs, number, inode);
+
+      if (read == IO) {
+        (*report).reason = REASON_IO;
+        return IO;
+      }
+
+      if (read != OK) {
+        (*report).reason = REASON_UNREADABLE;
+        return CORRUPT;
+      }
+
+      number = (*inode).deleteTime;
+      steps += 1;
+    }
+
+    return OK;
+  }
+
+  /// Finishes the inodes of a list `walk` accepted, head first, committing
+  /// between the steps of one that takes several transactions. Ends when the
+  /// list is empty; `guard` keeps a bug from looping for ever.
+  function finishAll(fs: *Ext2::FileSystem, now: u64, report: *mut Ext2::OrphanReport): u64 {
+    let mut guard: u64 = (*fs).inodesCount + (*fs).blocksCount + 16;
+
+    while (guard > 0) {
+      guard -= 1;
+
+      let mut head: u64 = 0;
+      let read: u64 = headOf(fs, &mut head as *mut u64);
+
+      if (read != OK) {
+        (*report).reason = REASON_IO;
+        return read;
+      }
+
+      if (head == 0) {
+        return settle(fs, report);
+      }
+
+      let mut deleted: boolean = false;
+      let result: u64 = resume(fs, head, now, &mut deleted as *mut boolean);
+
+      if (result == Ext2::Writer::MORE) {
+        if (Ext2::Writer::sync(fs) != Ext2::Writer::OK) {
+          (*report).reason = REASON_IO;
+          return IO;
+        }
+      } else if (result == IO) {
+        (*report).reason = REASON_IO;
+        return IO;
+      } else if (result != OK) {
+        (*report).failed += 1;
+      } else if (deleted) {
+        (*report).deleted += 1;
+      } else {
+        (*report).truncated += 1;
+      }
+    }
+
+    (*report).reason = REASON_LOOP;
+
+    return CORRUPT;
+  }
+
+  /// The end of the pass: when it finished any inode, commits the last step, so
+  /// what the mount leaves on the disk is the file system without the list.
+  function settle(fs: *Ext2::FileSystem, report: *mut Ext2::OrphanReport): u64 {
+    if ((*report).truncated + (*report).deleted + (*report).failed == 0) {
+      return OK;
+    }
+
+    if (Ext2::Writer::sync(fs) != Ext2::Writer::OK) {
+      (*report).reason = REASON_IO;
+      return IO;
+    }
+
+    return OK;
+  }
+
+  /// The text of an `OrphanReport.reason`.
+  function describe(reason: u64): str {
+    if (reason == REASON_RANGE) {
+      return "an inode of the list is not one a file can have";
+    }
+
+    if (reason == REASON_LOOP) {
+      return "the list is longer than the file system has inodes";
+    }
+
+    if (reason == REASON_UNREADABLE) {
+      return "an inode of the list cannot be read";
+    }
+
+    if (reason == REASON_IO) {
+      return "the disk failed";
+    }
+
+    return "";
+  }
+}

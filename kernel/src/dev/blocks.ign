@@ -68,8 +68,11 @@
 //! finds `limit` dirty blocks of it fails with `FULL`, so a transaction cannot
 //! outgrow the journal or leave the cache without a block to read into;
 //! `dirtyCount` and `dirtyBlocks` tell the commit what the transaction holds,
-//! and `lookup` is `get` for a block that must already be cached. A disk that
-//! is not held behaves as before.
+//! `holdLimit` tells how many it may, which an operation compares with its own
+//! bound before it starts (`Ext2::Journal::hasRoom`), and `lookup` is `get` for
+//! a block that must already be cached. A hit never fails, so the count can pass
+//! the limit by blocks that were cached clean and are dirtied. A disk that is
+//! not held behaves as before.
 //!
 //! ## Locking
 //!
@@ -402,6 +405,16 @@ namespace Dev::Blocks {
     Sched::Mutex::unlock(lockOf());
 
     return held;
+  }
+
+  /// The dirty blocks `disk` may hold while it is held (`hold`), 0 when it is
+  /// not.
+  function holdLimit(disk: u64): u64 {
+    Sched::Mutex::lock(lockOf());
+    let limit: u64 = BlocksState::held[disk] != 0 ? BlocksState::heldLimit[disk] : 0;
+    Sched::Mutex::unlock(lockOf());
+
+    return limit;
   }
 
   /// The dirty blocks of `disk`.

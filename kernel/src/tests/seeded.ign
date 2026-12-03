@@ -36,6 +36,12 @@
 //! `isSeeded`: no seeded self-test runs on it, and `Tests::Commit::runCrash`
 //! changes it and stops the machine after step 2 of a commit.
 //!
+//! The images of `make orphancrashtest` (storage S8, T3) are the journaled
+//! indirect image and the journaled one with extents with the UUID
+//! `ORPHAN_UUID` (`...5a69`); `isOrphan` tells them. They are not `isSeeded`:
+//! `Tests::Orphans::runCrash` is the only test that runs on them, and stops the
+//! machine in the middle of an operation that takes several transactions.
+//!
 //! The image of `make mixedtest` (storage S7: an image made indirect and then
 //! converted with `tune2fs -O extent`, so its files are indirect and the
 //! files the kernel creates have extents) has `MIXED_UUID`, `...5a65`, and
@@ -78,6 +84,9 @@ namespace Tests::Seeded {
   /// The image of `make commitreplaytest` (`CRASH_UUID`).
   const CRASH_HIGH: u64 = 0x685A4F3E2D1B7F9C;
 
+  /// The image of `make orphancrashtest` (`ORPHAN_UUID`).
+  const ORPHAN_HIGH: u64 = 0x695A4F3E2D1B7F9C;
+
   /// The image of `make mixedtest` (`MIXED_UUID`): the seeded image made
   /// indirect and converted with `tune2fs -O extent`.
   const MIXED_HIGH: u64 = 0x655A4F3E2D1B7F9C;
@@ -109,6 +118,11 @@ namespace Tests::Seeded {
   /// True when `disk` holds the UUID of the image of `make commitreplaytest`.
   function isCrash(disk: u64): boolean {
     return hasUuid(disk, UUID_LOW, CRASH_HIGH);
+  }
+
+  /// True when `disk` holds the UUID of the image of `make orphancrashtest`.
+  function isOrphan(disk: u64): boolean {
+    return hasUuid(disk, UUID_LOW, ORPHAN_HIGH);
   }
 
   /// True when `disk` holds the UUID of the compatibility image.

@@ -13,8 +13,40 @@
 #
 # `rwbuild` and `rwcheck` serve `make journaltest`, `journaltwobootest` and
 # `journalextenttest`; `crashstate` and `crashcheck` serve `make
-# commitreplaytest` (see the comments of those functions); the rest serves
-# `make replaytest`.
+# commitreplaytest` (see the comments of those functions); `orphancases`, and
+# `build` and `check` with one of its cases, serve `make orphantest`, and
+# `orphancrashbuild`, `orphancrashstate` and `orphancrashcheck` serve `make
+# orphancrashtest`; the rest serves `make replaytest`.
+#
+# Usage of the orphan actions:
+#        journalgate.sh orphancases
+#        journalgate.sh orphancrashbuild IMAGE UUID HASH-SEED DISKROOT CASE
+#        journalgate.sh orphancrashstate IMAGE SERIAL-LOG CASE
+#        journalgate.sh orphancrashcheck IMAGE CRASHED-IMAGE SERIAL-LOG CASE
+#
+# The orphan cases (storage S8, T3) are images of the same shape whose orphan
+# list `debugfs` made, the later orphan first: /huge cut to 8192 bytes with its
+# blocks still mapped (links 1) and /big with its name gone, no links and its
+# blocks still allocated, as a crash in the middle of a truncation and of an
+# unlink leaves them (`e2fsck -fy` finishes them, which is the oracle):
+#
+#   orphan, orphanext   the list the mount finishes, indirect and with extents:
+#                 `e2fsck -fn` 0, an empty journal, /huge its first 8192 bytes,
+#                 /big gone, and the free counts, bitmaps and files of what
+#                 `e2fsck -fy` makes of a copy of the image before the boot
+#   orphanrange, orphanlow, orphanloop, orphanself, orphannext
+#                 `s_last_orphan` past the inodes, below the first inode; a loop
+#                 of two inodes; an inode that links to itself; a link past the
+#                 inodes: the image byte for byte unchanged, a read-only mount
+#                 and the reason in the boot log
+#   orphanro      a good list on a mount that is read-only anyway (an unknown
+#                 read-only-compatible feature): the image unchanged, the list
+#                 left alone
+#
+# `orphancrashbuild` makes the image of a case of `make orphancrashtest`
+# (OPERATION:STEP:SKIP, with the prefix `extent:` for the image with extents); the
+# kernel stops the commit it names, and the two checks read what the stop leaves
+# and what the next mount makes of it.
 #
 # The kernel replays the jbd2 journal of an image at mount (`Ext2::Journal`,
 # kernel/src/ext2/journal.ign). Every case is an image of 64 MiB (4 KiB
@@ -125,7 +157,7 @@
 set -uo pipefail
 
 usage() {
-  echo "usage: journalgate.sh cases | rwbuild IMAGE UUID HASH-SEED DISKROOT | rwcheck IMAGE | crashstate IMAGE SERIAL-LOG | crashcheck IMAGE CRASHED BEFORE SERIAL-LOG | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
+  echo "usage: journalgate.sh cases | orphancases | orphancrashbuild IMAGE UUID HASH-SEED DISKROOT CASE | orphancrashstate IMAGE SERIAL-LOG CASE | orphancrashcheck IMAGE CRASHED SERIAL-LOG CASE | rwbuild IMAGE UUID HASH-SEED DISKROOT | rwcheck IMAGE | crashstate IMAGE SERIAL-LOG | crashcheck IMAGE CRASHED BEFORE SERIAL-LOG | build CASE IMAGE UUID HASH-SEED DISKROOT | boot SERIAL-LOG SECONDS -- QEMU... | check CASE IMAGE SERIAL-LOG" >&2
   exit 2
 }
 
@@ -195,6 +227,22 @@ TORN = ["f1desc", "f1revoke", "f1range"]
 SHAPES = ["twodesc", "manyrevoke", "uuidmid"]
 REPLAYED = ["replay", "noflag", "extent", "emptyrecover", "wrapdesc", "wrapdata"] + TORN + SHAPES + ["f2cache"]
 STALE_LINE = "vfs: nothing mounted at /disk, the data disk input/output error"
+
+# The orphan list (T3). `orphan` and `orphanext` hold a truncated and a removed
+# inode, which the mount finishes; the next ones a list the mount must refuse
+# (the image stays as it was and the mount is read-only); `orphanro` a good list
+# on a mount that is read-only anyway, which is left alone.
+ORPHAN_PROCESSED = ["orphan", "orphanext"]
+ORPHAN_RANGE = "an inode of the list is not one a file can have"
+ORPHAN_LOOP = "the list is longer than the file system has inodes"
+ORPHAN_CORRUPT = {
+    "orphanrange": ORPHAN_RANGE,
+    "orphanlow": ORPHAN_RANGE,
+    "orphanloop": ORPHAN_LOOP,
+    "orphanself": ORPHAN_LOOP,
+    "orphannext": ORPHAN_RANGE,
+}
+ORPHAN_CASES = ORPHAN_PROCESSED + list(ORPHAN_CORRUPT) + ["orphanro"]
 CLEAN_WRITABLE = ["clean"]
 UNTOUCHED_MOUNTED = ["cleanfeature", "cleanrocompat"]
 ALL = REPLAYED + CLEAN_WRITABLE + UNTOUCHED_MOUNTED + list(REFUSED)
@@ -570,8 +618,48 @@ def inode_field(ctx, offset, size, value):
     ctx.image.write(table, value.to_bytes(size, "little"), base + offset)
 
 
+def inode_of(ctx, path):
+    match = re.search(r"Inode: (\d+)", debugfs(ctx.path, ["stat " + path], ctx.work, write=False))
+    if not match:
+        fail("no inode for %s" % path)
+    return int(match.group(1))
+
+
+def orphan_list(ctx, name):
+    """The orphan list a crash in the middle of an unlink and of a truncation
+    leaves: /huge cut to 8192 bytes with its blocks still mapped and /big with
+    its name gone, no links and its blocks still allocated, linked from
+    `s_last_orphan` through `i_dtime`, the later orphan first (the shapes
+    `e2fsck -fy` finishes: checked with it)."""
+    huge = inode_of(ctx, "/huge")
+    big = inode_of(ctx, "/big")
+    head = huge
+    link = big
+    removed = ["unlink /big", "set_inode_field <%d> links_count 0" % big]
+    big_next = 0
+    if name == "orphanrange":
+        head = 99999
+    elif name == "orphanlow":
+        head = 5
+    elif name == "orphanloop":
+        big_next = huge
+    elif name == "orphanself":
+        link = huge
+        removed = []
+    elif name == "orphannext":
+        link = 99999
+        removed = []
+    commands = ["set_inode_field <%d> size 8192" % huge, "set_inode_field <%d> dtime %d" % (huge, link)] + removed
+    if removed:
+        commands.append("set_inode_field <%d> dtime %d" % (big, big_next))
+    commands.append("set_super_value last_orphan %d" % head)
+    debugfs(ctx.path, commands, ctx.work)
+    if name == "orphanro":
+        ctx.set_ext(EXT_RO_COMPAT, ctx.get_ext(EXT_RO_COMPAT) | 0x10)
+
+
 def build_case(name, ctx, uuid, seed, root):
-    extent = name == "extent"
+    extent = name in ("extent", "orphanext")
     make_base(ctx, uuid, seed, root, extent=extent, journal=name != "nojournal")
 
     if name == "replay":
@@ -628,6 +716,8 @@ def build_case(name, ctx, uuid, seed, root):
         hand_log(ctx, revoke_overrun)
     elif name == "blockrange":
         hand_log(ctx, block_range)
+    elif name in ORPHAN_CASES:
+        orphan_list(ctx, name)
     elif name == "journaldev":
         ctx.set_ext(EXT_INCOMPAT, ctx.get_ext(EXT_INCOMPAT) | 8)
     elif name == "nojournal":
@@ -789,6 +879,84 @@ def check_untouched(name, path, lines):
             fail("%s: a read-write mount" % name)
 
 
+def listing(path, directory):
+    """(name, size, inode) of every entry of `directory`."""
+    out = run(["debugfs", "-R", "ls -l " + directory, path], check=False)
+    entries = []
+    for line in out.splitlines():
+        match = re.match(r"^\s*(\d+)\s+\d+\s+\(\d+\)\s+\d+\s+\d+\s+(\d+)\s+\S+\s+\S+\s+(.*)$", line)
+        if match:
+            entries.append((match.group(3), int(match.group(2)), int(match.group(1))))
+    return sorted(entries)
+
+
+def fs_state(path):
+    """What two images of the same files must share: the free counts of the
+    superblock and the group, both bitmaps byte for byte and the listing of the
+    directories."""
+    image = Image(path)
+    inode_bitmap = image.u32(1, 4)
+    block_bitmap = image.u32(1, 0)
+    return {
+        "superblock": (image.u32(0, SUPERBLOCK + 12), image.u32(0, SUPERBLOCK + 16)),
+        "group": struct.unpack("<HHH", image.read(1, 12, 6)),
+        "block bitmap": image.read(block_bitmap),
+        "inode bitmap": image.read(inode_bitmap),
+        "root": listing(path, "/"),
+        "dir": listing(path, "/dir"),
+    }
+
+
+def check_orphan(name, path, lines):
+    before = path + ".before"
+    if name in ORPHAN_CORRUPT:
+        if sha(path) != sha(before):
+            fail("%s: the image changed (first differences %r)" % (name, block_diff(before, path, {})[:5]))
+        check_log(name, lines, ["ext2: orphan list not finished, " + ORPHAN_CORRUPT[name],
+                                "vfs: mounted ext2 at /disk, 16384 blocks, read-only",
+                                "vfs: /disk is read-only, the file system has an orphan list that cannot be trusted"])
+        if any(line.startswith("ext2: orphan list finished") for line in lines):
+            fail("%s: the kernel finished a list it refused" % name)
+        return
+    if name == "orphanro":
+        if sha(path) != sha(before):
+            fail("%s: the image changed (first differences %r)" % (name, block_diff(before, path, {})[:5]))
+        check_log(name, lines, [READ_ONLY_LINES[0],
+                                "vfs: /disk is read-only, the file system has a read-only-compatible feature other than SPARSE_SUPER"])
+        if any(line.startswith("ext2: orphan list") for line in lines):
+            fail("%s: the kernel touched the list of a read-only mount" % name)
+        return
+
+    work = tempfile.mkdtemp(prefix="journalgate.")
+    try:
+        check_log(name, lines, READ_WRITE_LINES + ["ext2: orphan list finished, 1 truncated, 1 removed, 0 not freed"])
+        if subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            fail("%s: e2fsck -fn %s does not return 0:\n%s" % (name, path, run(["e2fsck", "-fn", path], check=False)))
+        check_empty_journal(name, path)
+        if "First orphan inode" in run(["dumpe2fs", "-h", path], check=False):
+            fail("%s: the superblock still has an orphan list" % name)
+        if Image(path).u32(0, SUPERBLOCK + 0xE8) != 0:
+            fail("%s: s_last_orphan is not 0" % name)
+
+        original = subprocess.run(["debugfs", "-R", "cat /huge", before], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        if subprocess.run(["debugfs", "-R", "cat /huge", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout != original[:8192] or len(original) < 8192:
+            fail("%s: /huge is not the first 8192 bytes of what it was" % name)
+        if "File not found" not in run(["debugfs", "-R", "stat /big", path], check=False):
+            fail("%s: /big is still there" % name)
+
+        shutil.copyfile(before, os.path.join(work, "oracle.img"))
+        oracle = subprocess.run(["e2fsck", "-fy", os.path.join(work, "oracle.img")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if oracle.returncode > 1 or b"Truncating orphaned inode" not in oracle.stdout or b"Clearing orphaned inode" not in oracle.stdout:
+            fail("%s: e2fsck -fy on a copy of the image before the boot returned %d:\n%s" % (name, oracle.returncode, oracle.stdout.decode()))
+        ours = fs_state(path)
+        theirs = fs_state(os.path.join(work, "oracle.img"))
+        for key in ours:
+            if ours[key] != theirs[key]:
+                fail("%s: the kernel and e2fsck -fy differ in the %s: %r against %r" % (name, key, ours[key] if key not in ("block bitmap", "inode bitmap") else "(bitmap)", theirs[key] if key not in ("block bitmap", "inode bitmap") else "(bitmap)"))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def check_replayed(name, path, lines):
     work = tempfile.mkdtemp(prefix="journalgate.")
     try:
@@ -840,10 +1008,19 @@ def main(argv):
     action = argv[1]
     if action == "cases":
         print(" ".join(ALL))
+    elif action == "orphancases":
+        print(" ".join(ORPHAN_CASES))
+    elif action == "statediff":
+        ours = fs_state(argv[2])
+        theirs = fs_state(argv[3])
+        for key in ours:
+            if ours[key] != theirs[key]:
+                fail("the kernel's image and the one e2fsck -fy makes differ in the %s" % key)
+        print("journal gate: the kernel's image and the one e2fsck -fy makes have the same free counts, bitmaps and files")
     elif action == "build":
         name, image, uuid, seed, root = argv[2:7]
-        if name not in ALL:
-            fail("no case %r (the cases: %s)" % (name, " ".join(ALL)))
+        if name not in ALL and name not in ORPHAN_CASES:
+            fail("no case %r (the cases: %s %s)" % (name, " ".join(ALL), " ".join(ORPHAN_CASES)))
         work = tempfile.mkdtemp(prefix="journalgate.")
         try:
             if os.path.exists(image):
@@ -854,7 +1031,9 @@ def main(argv):
     elif action == "check":
         name, image, log = argv[2:5]
         lines = log_lines(log)
-        if name in REPLAYED:
+        if name in ORPHAN_CASES:
+            check_orphan(name, image, lines)
+        elif name in REPLAYED:
             check_replayed(name, image, lines)
         elif name in CLEAN_WRITABLE:
             check_clean(name, image, lines)
@@ -1114,9 +1293,171 @@ PYTHON
   echo "journal gate: the replay of the kernel equals the replay of e2fsck, and the files of the committed transaction are there"
 }
 
+# The image of one case of `make orphancrashtest` (storage S8, T3): the journaled
+# image of `rwbuild` (or, with the prefix `extent:`, the one `extentgate.sh`
+# builds with a journal), the UUID UUID, and the file /case that tells the
+# kernel what to do: `OPERATION STEP SKIP`, with OPERATION `unlink` or
+# `truncate` (of /huge, 1280 blocks, in transactions of 100 blocks), and the
+# commit stopped after step STEP of the commit that follows SKIP others.
+orphancrashbuild() {
+  local image=$1 uuid=$2 seed=$3 root=$4 spec=$5 flavor=indirect operation step skip work
+
+  case $spec in
+  extent:*)
+    flavor=extent
+    spec=${spec#extent:}
+    ;;
+  esac
+
+  IFS=: read -r operation step skip <<< "$spec"
+
+  case $operation in
+  unlink | truncate) ;;
+  *)
+    echo "journal gate: the case '$spec' names no operation (unlink or truncate)" >&2
+    return 1
+    ;;
+  esac
+
+  rm -f "$image"
+
+  if [ "$flavor" = extent ]; then
+    JOURNAL=1 "$(dirname "$0")/extentgate.sh" build "$image" "$uuid" "$seed" "$root" > /dev/null || return 1
+  else
+    rwbuild "$image" "$uuid" "$seed" "$root" || return 1
+  fi
+
+  work=$(mktemp -d) || return 1
+  printf '%s %s %s\n' "$operation" "$step" "$skip" > "$work/case"
+  debugfs -w -R "write $work/case case" "$image" > /dev/null 2>&1 || {
+    echo "journal gate: debugfs could not write /case in $image" >&2
+    return 1
+  }
+  rm -rf "$work"
+
+  e2fsck -fn "$image" > /dev/null 2>&1 || {
+    echo "journal gate: e2fsck -fn $image failed after the build" >&2
+    return 1
+  }
+}
+
+# After the first boot of one case, which stopped the machine in the middle of
+# a commit (the kernel printed the step and the commit): the superblock says
+# needs_recovery, and the journal is what the step leaves: no commit block after
+# step 1, a descriptor block, its blocks and a commit block after steps 2 and 3
+# (`logdump` reads them), nothing in it after step 4.
+orphancrashstate() {
+  local image=$1 log=$2 spec=$3 step dump
+
+  spec=${spec#extent:}
+  step=$(printf '%s' "$spec" | cut -d: -f2)
+
+  if ! tr -d '\r' < "$log" | grep -q "^orphans: stopped after step $step of commit "; then
+    echo "journal gate: no 'stopped after step $step' line in $log" >&2
+    return 1
+  fi
+
+  if ! dumpe2fs -h "$image" 2> /dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+    echo "journal gate: $image does not say needs_recovery after the stop" >&2
+    return 1
+  fi
+
+  dump=$(debugfs -R 'logdump -a' "$image" 2>&1)
+
+  case $step in
+  1)
+    if printf '%s\n' "$dump" | grep -q 'type 2 (commit block)'; then
+      echo "journal gate: logdump finds a commit block after a stop at step 1" >&2
+      return 1
+    fi
+    ;;
+  2 | 3)
+    if ! printf '%s\n' "$dump" | grep -q 'Found expected sequence .*, type 2 (commit block)'; then
+      echo "journal gate: logdump finds no commit block after a stop at step $step:" >&2
+      printf '%s\n' "$dump" >&2
+      return 1
+    fi
+    ;;
+  4)
+    if ! printf '%s\n' "$dump" | grep -q 'Journal starts at block 0'; then
+      echo "journal gate: the journal is not empty after a stop at step 4" >&2
+      return 1
+    fi
+    ;;
+  esac
+
+  echo "journal gate: the journal is what a stop after step $step leaves"
+}
+
+# After the second boot of one case: the mount's pass finished the orphan list
+# the first boot left (the boot log says so exactly when the first transaction
+# of the operation was durable: SKIP or more commits before the stop, or a stop
+# after step 2 or later of the first), the journal is empty, `e2fsck -fn`
+# returns 0, and the kernel's image has the free counts, bitmaps and files of
+# what `e2fsck -fy` makes of a copy of the crashed image.
+orphancrashcheck() {
+  local image=$1 crashed=$2 log=$3 spec=$4 operation step skip work status expected
+
+  spec=${spec#extent:}
+  IFS=: read -r operation step skip <<< "$spec"
+
+  if [ "$skip" -ge 1 ] || [ "$step" -ge 2 ]; then
+    if [ "$operation" = unlink ]; then
+      expected='ext2: orphan list finished, 0 truncated, 1 removed, 0 not freed'
+    else
+      expected='ext2: orphan list finished, 1 truncated, 0 removed, 0 not freed'
+    fi
+
+    if ! tr -d '\r' < "$log" | grep -q "^$expected\$"; then
+      echo "journal gate: the second boot did not print '$expected':" >&2
+      grep '^ext2:\|^orphans:\|^vfs:' "$log" >&2
+      return 1
+    fi
+  elif tr -d '\r' < "$log" | grep -q '^ext2: orphan list'; then
+    echo "journal gate: the second boot found an orphan list after a transaction that was never committed" >&2
+    return 1
+  fi
+
+  if tr -d '\r' < "$log" | grep -q '^ext2: orphan list not finished'; then
+    echo "journal gate: the second boot could not finish the list" >&2
+    return 1
+  fi
+
+  work=$(mktemp -d) || return 1
+  cp "$crashed" "$work/oracle.img"
+  e2fsck -fy "$work/oracle.img" > "$work/oracle.log" 2>&1
+  status=$?
+
+  if [ "$status" -gt 1 ]; then
+    echo "journal gate: e2fsck -fy on the crashed image returned $status:" >&2
+    cat "$work/oracle.log" >&2
+    return 1
+  fi
+
+  rwcheck "$image" > /dev/null || { rwcheck "$image"; return 1; }
+  py statediff "$image" "$work/oracle.img" || return 1
+  rm -rf "$work"
+  echo "journal gate: the kernel finished what the stop left, as e2fsck -fy does"
+}
+
 case $1 in
 cases)
   py cases
+  ;;
+orphancases)
+  py orphancases
+  ;;
+orphancrashbuild)
+  [ $# -eq 6 ] || usage
+  orphancrashbuild "$2" "$3" "$4" "$5" "$6"
+  ;;
+orphancrashstate)
+  [ $# -eq 4 ] || usage
+  orphancrashstate "$2" "$3" "$4"
+  ;;
+orphancrashcheck)
+  [ $# -eq 5 ] || usage
+  orphancrashcheck "$2" "$3" "$4" "$5"
   ;;
 rwbuild)
   [ $# -eq 5 ] || usage

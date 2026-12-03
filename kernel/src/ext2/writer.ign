@@ -123,7 +123,12 @@
 //! a caller that caches that block must zero its copy too) and keeps
 //! `i_blocks` equal to 512 sectors per allocated block. Raising it leaves
 //! holes. The inode is written, also after a failure, so the record and the
-//! disk agree on the blocks freed so far.
+//! disk agree on the blocks freed so far. `truncateInSteps` and `destroyInSteps`
+//! (`unlinkFile` and `removeDirectory` use the second) do the same on a journaled
+//! mount when the cut may be larger than a transaction: they answer `MORE` with
+//! part of the blocks freed and the inode on the orphan list (`Ext2::Orphans`)
+//! when the running transaction has no room for more, and the caller commits and
+//! calls `Ext2::Orphans::resume`. `truncate` and `destroyInode` never do.
 //!
 //! `i_blocks` counts 512-byte sectors of data and indirect blocks: 8 per
 //! 4 KiB block.
@@ -170,8 +175,8 @@
 //!
 //! `OK`, `IO`, `CORRUPT`, `BAD_INODE` and `TOO_LARGE` are the
 //! `Ext2::Reader` codes with their values; the writer adds `NO_SPACE` (no
-//! free block or inode), `READ_ONLY` (`begin` of a read-only mount) and `NO_MEMORY` (no frame for the
-//! tail of a truncated block).
+//! free block or inode), `READ_ONLY` (`begin` of a read-only mount), `NO_MEMORY` (no frame for the
+//! tail of a truncated block) and `MORE` (a cut in steps that is not finished).
 
 import Boot from "@boot";
 import Dev from "@dev";
@@ -205,6 +210,14 @@ namespace Ext2::Writer {
 
   /// No frame for the tail of a truncated block.
   const NO_MEMORY: u64 = 12;
+
+  /// `truncateInSteps`, `destroyInSteps` and the operations that end with them
+  /// (`unlinkFile`, `removeDirectory`) answer `MORE` on a journaled mount when
+  /// the running transaction has no room to go on: part of the blocks are freed,
+  /// the inode is written and on the orphan list (`Ext2::Orphans`), and the
+  /// caller commits and calls `Ext2::Orphans::resume`. Never answered for a disk
+  /// that is not journaled, nor by `truncate` and `destroyInode`.
+  const MORE: u64 = 20;
 
   /// Superblock fields, offsets from the start of the superblock.
   const SB_FREE_BLOCKS: u64 = 12;
@@ -672,6 +685,20 @@ namespace Ext2::Writer {
   /// one of `truncate`. A failure to write the inode or to release the
   /// attribute block leaves the inode allocated.
   function destroyInode(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64): u64 {
+    return destroy(fs, inode, directory, now, false);
+  }
+
+  /// `destroyInode` for an operation that may be larger than a transaction
+  /// (`unlinkFile`, `removeDirectory`): when the blocks cannot all be freed in
+  /// the running transaction it answers `MORE`, as `truncateInSteps` does, with
+  /// the link count 0 and the inode on the orphan list, and the caller commits
+  /// and calls `Ext2::Orphans::resume`.
+  function destroyInSteps(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64): u64 {
+    return destroy(fs, inode, directory, now, true);
+  }
+
+  /// `destroyInode` and `destroyInSteps`.
+  function destroy(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64, staged: boolean): u64 {
     let attributes: u64 = (*inode).fileAcl;
 
     if (attributes != 0) {
@@ -682,9 +709,26 @@ namespace Ext2::Writer {
       }
     }
 
-    let truncated: u64 = truncate(fs, inode, 0);
-
     (*inode).linksCount = 0;
+
+    let truncated: u64 = cut(fs, inode, 0, false, staged);
+
+    if (truncated == MORE) {
+      return MORE;
+    }
+
+    return finishDestroy(fs, inode, directory, now, truncated);
+  }
+
+  /// The end of `destroyInode` once the blocks are freed (`truncated` is the
+  /// status of that, `OK` or the failure that left blocks allocated): `i_dtime`,
+  /// the attribute block, the inode written and its bit freed. `Ext2::Orphans`
+  /// calls it for an inode whose destruction took several transactions, after
+  /// it took the inode off the orphan list.
+  function finishDestroy(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, directory: boolean, now: u64,
+    truncated: u64): u64 {
+    let attributes: u64 = (*inode).fileAcl;
+
     (*inode).deleteTime = (*fs).inodesCount > now ? (*fs).inodesCount : now;
 
     if (attributes != 0) {
@@ -855,8 +899,38 @@ namespace Ext2::Writer {
   /// past the block map. An inode with the extents flag is cut by
   /// `Ext2::Extents::freeFrom` (the extent tree, its nodes included).
   /// The inode is written also after a failure, with the blocks freed so
-  /// far.
+  /// far. It never answers `MORE`: the whole cut is in the running transaction
+  /// (the callers that must not stage a cut: the rollback of a failed change,
+  /// the self-tests).
   function truncate(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): u64 {
+    return cut(fs, inode, size, false, false);
+  }
+
+  /// `truncate` for an operation that may be larger than a transaction. On a
+  /// journaled mount whose running transaction has no room for the rest
+  /// (`Ext2::Journal::stepIsFull`) the answer is `MORE`: the blocks freed so far
+  /// are freed, the tail is zeroed, `i_size` is `size` and the inode is on the
+  /// orphan list (`Ext2::Orphans`), so a commit at this point leaves a state
+  /// that `Ext2::Orphans::resume` finishes, also at the next mount.
+  function truncateInSteps(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64): u64 {
+    return cut(fs, inode, size, false, true);
+  }
+
+  /// `truncate` and `truncateInSteps`, with `listed` true for an inode that is
+  /// already on the orphan list (the later steps of a truncation that answered
+  /// `MORE`): it is not added again.
+  function cut(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64, listed: boolean, staged: boolean): u64 {
+    Ext2::Journal::setStepping(fs, staged);
+
+    let result: u64 = cutBlocks(fs, inode, size, listed);
+
+    Ext2::Journal::setStepping(fs, false);
+
+    return result;
+  }
+
+  /// `cut` with the stepping switch set.
+  function cutBlocks(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64, listed: boolean): u64 {
     if (size > Ext2::Reader::MAX_FILE_SIZE) {
       return TOO_LARGE;
     }
@@ -875,6 +949,10 @@ namespace Ext2::Writer {
 
     (*inode).sectors = (*inode).sectors > released ? (*inode).sectors - released : 0;
 
+    if (result == MORE) {
+      return pause(fs, inode, size, listed);
+    }
+
     if (result == OK && (*inode).size > size && size % Ext2::Reader::BLOCK_SIZE != 0) {
       result = zeroTail(fs, inode as *Ext2::Inode, size);
     }
@@ -888,6 +966,34 @@ namespace Ext2::Writer {
     return result != OK ? result : written;
   }
 
+  /// The end of a step of `cut` that ran out of room: zeroes the tail of the
+  /// last block that stays, puts the inode on the orphan list unless it is
+  /// there, sets its size and writes it. `MORE` when all of that worked, else
+  /// the failure, with the size as it was when the inode could not be listed.
+  function pause(fs: *Ext2::FileSystem, inode: *mut Ext2::Inode, size: u64, listed: boolean): u64 {
+    let mut result: u64 = OK;
+
+    if ((*inode).size > size && size % Ext2::Reader::BLOCK_SIZE != 0) {
+      result = zeroTail(fs, inode as *Ext2::Inode, size);
+    }
+
+    if (result == OK && !listed) {
+      result = Ext2::Orphans::add(fs, inode);
+    }
+
+    if (result == OK) {
+      (*inode).size = size;
+    }
+
+    let written: u64 = writeInode(fs, inode as *Ext2::Inode, false);
+
+    if (result != OK) {
+      return result;
+    }
+
+    return written != OK ? written : MORE;
+  }
+
   /// Frees every data block of file blocks `keep` and up, and the indirect
   /// blocks that no longer hold a kept block, adding to `*freed` one per
   /// block freed. Updates `i_block` of `*inode`, not `i_blocks`.
@@ -898,7 +1004,9 @@ namespace Ext2::Writer {
     while (index < Ext2::Reader::DIRECT_BLOCKS && result == OK) {
       let target: u64 = (*inode).blocks[index] as u64;
 
-      if (target != 0) {
+      if (target != 0 && Ext2::Journal::stepIsFull(fs)) {
+        result = MORE;
+      } else if (target != 0) {
         (*inode).blocks[index] = 0;
         result = freeBlock(fs, target);
 
@@ -1004,7 +1112,9 @@ namespace Ext2::Writer {
     while (index < Ext2::Reader::POINTERS && result == OK) {
       let target: u64 = read32(bytes, index * 4);
 
-      if (target != 0) {
+      if (target != 0 && Ext2::Journal::stepIsFull(fs)) {
+        result = MORE;
+      } else if (target != 0) {
         write32(bytes, index * 4, 0);
         Dev::Blocks::markDirty(entry);
         result = freeBlock(fs, target);

@@ -12,6 +12,7 @@
 //! | `Ext2::Reader`     | `reader.ign`    | `mount` (which replays a pending journal first), `checkSuperblock`, `readInode`, `blockOf`, `readFileBlock` |
 //! | `Ext2::Extents`    | `extents.ign`   | `usesExtents`, `find`, `map`: the extent tree of an inode with the extents flag, read at any depth up to 5 (`Ext2::ExtentPath`); `mapNew`, `insert`, `freeFrom`: the tree written (joined, split, grown, cut back) behind `Ext2::Writer::mapBlock` and `truncate` |
 //! | `Ext2::Journal`    | `journal.ign`   | `recoverAtMount`, `recover`: the jbd2 journal of an image replayed at mount (scan, revoke and replay passes, escape, wrap), `parseSuperblock`; `open`, `commit`: a journal the kernel understands is written, one transaction of the dirty metadata blocks at a sync or when it grows (descriptor blocks, the blocks with escaping, the commit block, FLUSH, the blocks in place, the journal marked empty) |
+//! | `Ext2::Orphans`    | `orphans.ign`   | the orphan list (`s_last_orphan`, linked through `i_dtime`): `add`, `unlink`, `resume` (one step of an inode a truncation or removal left half done), `validate` and `finish` (the mount's pass) |
 //! | `Ext2::Directory`  | `directory.ign` | `open`, `next` over directory records, `lookup` of a name        |
 //! | `Ext2::Writer`     | `writer.ign`    | `begin`, `sync` (the commit on a journaled mount), block and inode allocators, `writeInode`, `mapBlock`, `truncate` (the caller holds the VFS lock) |
 //! | `Ext2::Writer`     | `entries.ign`   | `addEntry`, `removeEntry`, `createFile`, `makeDirectory`, `unlinkFile`, `removeDirectory` over directory inodes |
@@ -51,6 +52,7 @@
 import _ from "./reader";
 import _ from "./extents";
 import _ from "./journal";
+import _ from "./orphans";
 import _ from "./directory";
 import _ from "./writer";
 import _ from "./entries";

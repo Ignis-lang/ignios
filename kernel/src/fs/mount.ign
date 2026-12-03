@@ -25,6 +25,8 @@
 //!
 //! ```text
 //!   ext2: journal recovered, T transactions, B blocks written, R blocks revoked
+//!   ext2: orphan list finished, T truncated, D removed, F not freed
+//!   ext2: orphan list not finished, REASON
 //!   vfs: mounted ext2 at /disk, N blocks, read-write
 //!   vfs: mounted ext2 at /disk, N blocks, read-only
 //!   vfs: /disk is read-only, the file system REASON
@@ -34,7 +36,13 @@
 //!
 //! The first line is there when the mount replayed a pending jbd2 journal
 //! (`Ext2::Journal`), before the image is mounted read-write as one with a
-//! clean journal is. `REASON` is `Ext2::Reader::describe`
+//! clean journal is. The orphan lines come after it, on a read-write mount that
+//! found inodes on the orphan list (`Ext2::Orphans`): the first says how many it
+//! truncated to their size, how many removed files it freed and how many it
+//! could not free (their blocks stay allocated); the second, that the list is
+//! corrupt (the mount is then read-only, `vfs: /disk is read-only, the file
+//! system has an orphan list that cannot be trusted`) or the disk failed. The
+//! list of a read-only mount is left alone. `REASON` is `Ext2::Reader::describe`
 //! of the refusal, or of what keeps a mount read-only (a journal, an unknown
 //! read-only compatible feature), or why `/disk` could not be used (`input/output error` when the disk could not be marked
 //! in use). Without a mount, `/disk` does not exist unless the initramfs has
@@ -98,8 +106,16 @@ namespace Fs::Mount {
 
     let mut status: u64 = Fs::Vfs::OK;
 
+    if (!(*fs).readOnly) {
+      checkOrphans(fs);
+    }
+
     if (!(*fs).readOnly && Ext2::Writer::begin(fs as *Ext2::FileSystem, Fs::Vfs::NO_CLOCK) != Ext2::Writer::OK) {
       status = Fs::Vfs::IO;
+    }
+
+    if (status == Fs::Vfs::OK && !(*fs).readOnly) {
+      finishOrphans(fs);
     }
 
     if (status == Fs::Vfs::OK) {
@@ -124,6 +140,58 @@ namespace Fs::Mount {
       Drivers::Console::write("vfs: /disk is read-only, the file system ");
       Drivers::Console::writeLine(Ext2::Reader::describe((*fs).readOnlyReason));
     }
+  }
+
+  /// Before anything is written to the read-write mount `fs`: checks its orphan
+  /// list (`Ext2::Orphans::validate`). A list that cannot be trusted is left as
+  /// it is, the mount becomes read-only with `Ext2::Reader::REASON_ORPHAN_LIST`
+  /// and the reason is logged; a failed disk is logged and the mount goes on.
+  function checkOrphans(fs: *mut Ext2::FileSystem): void {
+    let mut report: Ext2::OrphanReport;
+    let result: u64 = Ext2::Orphans::validate(fs as *Ext2::FileSystem, &mut report as *mut Ext2::OrphanReport);
+
+    if (result == Ext2::Reader::OK) {
+      return;
+    }
+
+    Drivers::Console::write("ext2: orphan list not finished, ");
+    Drivers::Console::writeLine(Ext2::Orphans::describe(report.reason));
+
+    if (result == Ext2::Reader::CORRUPT) {
+      (*fs).readOnly = true;
+      (*fs).readOnlyReason = Ext2::Reader::REASON_ORPHAN_LIST;
+    }
+  }
+
+  /// Finishes the inodes on the orphan list of the read-write mount `fs`, which
+  /// `checkOrphans` accepted (`Ext2::Orphans::finish`), and logs what it did. A
+  /// failed disk is logged and the mount goes on, the list still there for the
+  /// next one.
+  function finishOrphans(fs: *mut Ext2::FileSystem): void {
+    let mut report: Ext2::OrphanReport;
+    let result: u64 = Ext2::Orphans::finish(fs as *Ext2::FileSystem, Fs::Vfs::NO_CLOCK, &mut report as *mut Ext2::OrphanReport);
+
+    if (result == Ext2::Reader::OK) {
+      if (report.truncated + report.deleted + report.failed != 0) {
+        reportOrphans(&report as *Ext2::OrphanReport);
+      }
+
+      return;
+    }
+
+    Drivers::Console::write("ext2: orphan list not finished, ");
+    Drivers::Console::writeLine(Ext2::Orphans::describe(report.reason));
+  }
+
+  /// Logs the inodes the mount took off the orphan list.
+  function reportOrphans(report: *Ext2::OrphanReport): void {
+    Drivers::Console::write("ext2: orphan list finished, ");
+    Drivers::Console::writeDecimal((*report).truncated);
+    Drivers::Console::write(" truncated, ");
+    Drivers::Console::writeDecimal((*report).deleted);
+    Drivers::Console::write(" removed, ");
+    Drivers::Console::writeDecimal((*report).failed);
+    Drivers::Console::writeLine(" not freed");
   }
 
   /// Logs what the mount recovered from the journal of `fs`.

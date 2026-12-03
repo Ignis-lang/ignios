@@ -146,9 +146,15 @@
 //! than one transaction: a commit checkpoints at once, so a commit costs
 //! four FLUSH requests. A transaction is at most `limit` blocks
 //! (`Dev::Blocks::hold`): a miss that finds that many dirty blocks fails with
-//! `FULL`, which is an `IO` failure of the operation that needed the block,
-//! before the operation changes that block; nothing of it was written in
-//! place.
+//! `FULL`. No VFS operation meets it after it dirtied its first block: each asks
+//! `hasRoom` before it starts, with a bound on the blocks it may dirty
+//! (`OPERATION_BLOCKS` for `create`, `mkdir`, `write` and a store to a mapped page,
+//! `STEP_RESERVE` for `truncate` and `remove`, which free block after block), and
+//! commits first when the running transaction has less room than that; with a
+//! limit lowered below the bound the operation is `IO` before it changes
+//! anything. The bounds are not proved: the largest operation of the self-tests
+//! (`Tests::Orphans`) dirties 7 blocks, and an operation that dirties more than its
+//! bound meets `FULL` as a failure of the operation, as before.
 //!
 //! No revoke records are written: a block freed in the running transaction is
 //! dropped from the cache (`Ext2::Writer::freeBlock` discards it), so it is
@@ -162,6 +168,22 @@
 //! allocation that failed halfway frees blocks that way. An operation that could run out of
 //! blocks because of that asks first (`mustCommitFor`) and the VFS commits
 //! when what is free is only what the transaction freed.
+//!
+//! ## Operations larger than a transaction
+//!
+//! A truncation or an unlink that frees more blocks than a transaction has room
+//! for does it in steps (`Ext2::Writer::truncateInSteps`, `destroyInSteps`): the
+//! loops that free block after block ask `stepIsFull` before each block and stop
+//! when the transaction has no room left for `STEP_RESERVE` more, which leaves
+//! the end of the operation (the inode, a tree node or two, the orphan list)
+//! room in the same transaction. The step that stops puts the inode on the orphan
+//! list (`Ext2::Orphans`) and answers `Ext2::Writer::MORE`; the VFS commits and
+//! the next step starts with an empty transaction. `stepIsFull` is false unless
+//! `setStepping` was switched on by one of those two, so the rollback of a failed
+//! change and the self-tests never meet `MORE`. `setStepBlocks` makes the loops
+//! stop after a number of blocks freed in the transaction, which is how the
+//! self-tests and `make orphancrashtest` get operations of several transactions
+//! on a one-group file system.
 //!
 //! ## Commit
 //!
@@ -202,6 +224,7 @@
 //! `armStop` makes `commit` return `STOPPED` right after a step, leaving the
 //! journal and the disk as that step left them, for the self-tests and for
 //! the boot that lets the host replay a committed transaction itself.
+//! `armStopAfter` is `armStop` for the commit that follows some others, and
 //! `setTagLimit` lowers the number of tags per descriptor block so that a
 //! self-test on a small disk can write several of them.
 //!
@@ -295,10 +318,22 @@ namespace Ext2 {
     /// Tags per descriptor block (a self-test lowers it).
     public tagLimit: u64;
 
-    /// The step `commit` stops after (0: none) and the last step it stopped
-    /// after.
+    /// The step `commit` stops after (0: none), the commits it lets through
+    /// before it does, and the last step it stopped after.
     public stopAfter: u64;
+    public stopSkip: u64;
     public stoppedAt: u64;
+
+    /// Blocks freed since the last commit, and the number of them after which
+    /// the freeing loops of a truncation ask for a commit (0: only the room of
+    /// the transaction decides; a self-test sets it).
+    public freedSinceCommit: u64;
+    public stepBlocks: u64;
+
+    /// True while a truncation that may be larger than a transaction runs
+    /// (`Ext2::Writer::cut`): only then do the freeing loops stop for lack of
+    /// room.
+    public stepping: boolean;
 
     /// Commits finished, blocks logged, descriptor blocks written and
     /// escaped blocks.
@@ -416,6 +451,15 @@ namespace Ext2::Journal {
   const MAX_DIRTY: u64 = 256;
   const MAX_PLACES: u64 = 640;
   const CACHE_HEADROOM: u64 = 32;
+
+  /// The most dirty blocks one VFS operation adds to the running transaction
+  /// (see the module header), and the room a loop that frees block after block
+  /// leaves for what follows its last block: the end of the truncation or
+  /// unlink, a tree node or two, and the orphan list. The reserve is larger than
+  /// the bound, so a step can begin with room for the operation and none for the
+  /// next block: it answers `MORE` with nothing freed and the caller commits.
+  const OPERATION_BLOCKS: u64 = 64;
+  const STEP_RESERVE: u64 = 72;
 
   /// Brings the journal of the file system on `disk` in order before `mount`
   /// reads it, as the module header says. Returns `OK` when there was nothing
@@ -1244,7 +1288,11 @@ namespace Ext2::Journal {
     (*slot).frozenCount = 0;
     (*slot).tagLimit = TAGS_PER_DESCRIPTOR;
     (*slot).stopAfter = 0;
+    (*slot).stopSkip = 0;
     (*slot).stoppedAt = 0;
+    (*slot).freedSinceCommit = 0;
+    (*slot).stepBlocks = 0;
+    (*slot).stepping = false;
     (*slot).aborted = false;
     (*slot).commits = 0;
     (*slot).logged = 0;
@@ -1350,9 +1398,25 @@ namespace Ext2::Journal {
     (*slotOf(disk)).stoppedAt = 0;
   }
 
+  /// Test hook: as `armStop`, but the first `skip` commits that write anything
+  /// go through, so a stop can land in the middle of an operation that takes
+  /// several transactions.
+  function armStopAfter(disk: u64, step: u64, skip: u64): void {
+    armStop(disk, step);
+    (*slotOf(disk)).stopSkip = skip;
+  }
+
   /// The step the last commit stopped after (0: it did not stop).
   function stoppedAt(disk: u64): u64 {
     return (*slotOf(disk)).stoppedAt;
+  }
+
+  /// Test hook: the freeing loops of a truncation ask for a commit after
+  /// `blocks` blocks freed in the running transaction from now on, as they do
+  /// when it is full (0 turns it off).
+  function setStepBlocks(disk: u64, blocks: u64): void {
+    (*slotOf(disk)).stepBlocks = blocks;
+    (*slotOf(disk)).freedSinceCommit = 0;
   }
 
   /// Test hook: descriptor blocks hold `tags` tags at most (1 to
@@ -1380,6 +1444,8 @@ namespace Ext2::Journal {
     let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
     let one: u64 = 1;
     let mask: u64 = one << (block % 8);
+
+    (*slot).freedSinceCommit += 1;
     let fresh: *mut u8 = (*slot).frozen + (*slot).frozenBytes + block / 8;
 
     if ((*fresh as u64 & mask) != 0) {
@@ -1412,6 +1478,45 @@ namespace Ext2::Journal {
   /// The blocks freed in the running transaction.
   function frozenCount(disk: u64): u64 {
     return (*slotOf(disk)).frozenCount;
+  }
+
+  /// True when an operation that may dirty `bound` blocks more than it has
+  /// dirtied cannot meet `Dev::Blocks::FULL`: the running transaction holds
+  /// fewer than `limit - bound`. Always true for a disk that is not journaled.
+  function hasRoom(fs: *Ext2::FileSystem, bound: u64): boolean {
+    let disk: u64 = (*fs).disk;
+
+    if (!(*fs).journaled || !(*slotOf(disk)).active) {
+      return true;
+    }
+
+    return Dev::Blocks::dirtyCount(disk) + bound < Dev::Blocks::holdLimit(disk);
+  }
+
+  /// Switches on or off the stop of the freeing loops (`stepIsFull`) for the
+  /// disk of `fs`; `Ext2::Writer::cut` does, around a truncation that is allowed
+  /// to answer `MORE`.
+  function setStepping(fs: *Ext2::FileSystem, on: boolean): void {
+    (*slotOf((*fs).disk)).stepping = on;
+  }
+
+  /// True when a loop that frees one block at a time must stop and let the
+  /// caller commit: a truncation that may be staged is running (`setStepping`)
+  /// and the running transaction has no room left for `STEP_RESERVE` more
+  /// blocks, or the self-test hook `setStepBlocks` says so. Always false for a
+  /// disk that is not journaled.
+  function stepIsFull(fs: *Ext2::FileSystem): boolean {
+    let slot: *mut Ext2::JournalSlot = slotOf((*fs).disk);
+
+    if (!(*fs).journaled || !(*slot).active || !(*slot).stepping) {
+      return false;
+    }
+
+    if ((*slot).stepBlocks != 0 && (*slot).freedSinceCommit >= (*slot).stepBlocks) {
+      return true;
+    }
+
+    return !hasRoom(fs, STEP_RESERVE);
   }
 
   /// True when the running transaction holds `threshold` dirty blocks or more.
@@ -1493,7 +1598,19 @@ namespace Ext2::Journal {
       return NO_MEMORY;
     }
 
+    let armed: u64 = (*slot).stopAfter;
+    let skipping: boolean = armed != 0 && (*slot).stopSkip > 0;
+
+    if (skipping) {
+      (*slot).stopSkip -= 1;
+      (*slot).stopAfter = 0;
+    }
+
     let result: u64 = commitSteps(fs, slot, count, descriptors, first, second);
+
+    if (skipping) {
+      (*slot).stopAfter = armed;
+    }
 
     freeFrames(first, second);
 
@@ -1629,6 +1746,7 @@ namespace Ext2::Journal {
 
     Lib::Mem::fill((*slot).frozen, 0, (*slot).frozenBytes * 2);
     (*slot).frozenCount = 0;
+    (*slot).freedSinceCommit = 0;
 
     if (stopped(slot, 4)) {
       return STOPPED;
