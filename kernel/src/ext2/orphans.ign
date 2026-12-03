@@ -38,6 +38,11 @@
 //! `finish` at the next mount. An operation that fits in one transaction never
 //! touches the list: the transaction is atomic by itself.
 //!
+//! An inode whose `i_block` is not a block map (a device, a fifo, a socket, a
+//! fast symlink: `hasBlocks`) frees no block: with links it only comes off the
+//! list, without them it is freed as an inode, as `e2fsck -fy` does (checked
+//! with it for each kind).
+//!
 //! `resume` frees one step of one listed inode: `MORE` when more is left (and
 //! some blocks were freed: a step that frees nothing is `IO`, so the caller's
 //! loop ends), `OK` when the inode is off the list, an error otherwise. An
@@ -61,6 +66,7 @@
 //!   REASON_RANGE        an inode number below `s_first_ino` or past `s_inodes_count`
 //!   REASON_LOOP         the list is longer than the file system has inodes
 //!   REASON_UNREADABLE   an inode of the list cannot be read
+//!   REASON_FREE         an inode of the list is not allocated in its bitmap
 //! ```
 //!
 //! The mount then goes on read-only (`Ext2::Reader::REASON_ORPHAN_LIST`), with
@@ -109,6 +115,7 @@ namespace Ext2::Orphans {
   const REASON_LOOP: u64 = 2;
   const REASON_UNREADABLE: u64 = 3;
   const REASON_IO: u64 = 4;
+  const REASON_FREE: u64 = 5;
 
   /// The inode at the head of the list, 0 for an empty list.
   function headOf(fs: *Ext2::FileSystem, head: *mut u64): u64 {
@@ -211,6 +218,43 @@ namespace Ext2::Orphans {
     return OK;
   }
 
+  /// True when inode `number` is allocated in its group's bitmap.
+  function isAllocated(fs: *Ext2::FileSystem, number: u64): boolean {
+    let mut bitmap: u64 = 0;
+    let mut entry: u64 = 0;
+
+    if (Ext2::Writer::bitmapOf(fs, (number - 1) / (*fs).inodesPerGroup, Ext2::Writer::GD_INODE_BITMAP, &mut bitmap as *mut u64) != OK
+      || Ext2::Writer::load(fs, bitmap, &mut entry as *mut u64) != OK) {
+      return false;
+    }
+
+    let used: boolean = Ext2::Writer::bitIsSet(Dev::Blocks::data(entry) as *u8, (number - 1) % (*fs).inodesPerGroup);
+
+    Dev::Blocks::release(entry);
+
+    return used;
+  }
+
+  /// True when `i_block` of `*inode` is a block map to free: a regular file, a
+  /// directory, or a symlink with data blocks (a fast symlink keeps its target
+  /// there, and a device its major and minor numbers, a fifo and a socket
+  /// nothing). `e2fsck` frees the blocks of the same inodes and no other.
+  function hasBlocks(inode: *Ext2::Inode): boolean {
+    let kind: u64 = (*inode).mode & Ext2::Reader::TYPE_MASK;
+
+    if (kind == Ext2::Reader::TYPE_FILE || kind == Ext2::Reader::TYPE_DIRECTORY) {
+      return true;
+    }
+
+    if (kind != Ext2::Reader::TYPE_SYMLINK) {
+      return false;
+    }
+
+    let attribute: u64 = (*inode).fileAcl != 0 ? Ext2::Writer::SECTORS_PER_BLOCK : 0;
+
+    return (*inode).sectors > attribute;
+  }
+
   /// Takes `*inode` (whose `i_dtime` is the next inode of the list, as
   /// `readInode` filled it) off the list: the head moves on, or the inode that
   /// links to it takes its link. The inode itself is the caller's to write.
@@ -271,7 +315,11 @@ namespace Ext2::Orphans {
 
     *deleted = removed;
 
-    let result: u64 = Ext2::Writer::cut(fs, inode, target, true, true);
+    let mut result: u64 = OK;
+
+    if (hasBlocks(inode as *Ext2::Inode)) {
+      result = Ext2::Writer::cut(fs, inode, target, true, true);
+    }
 
     if (result == Ext2::Writer::MORE) {
       return (*inode).sectors < before ? Ext2::Writer::MORE : IO;
@@ -383,6 +431,11 @@ namespace Ext2::Orphans {
         return CORRUPT;
       }
 
+      if (!isAllocated(fs, number)) {
+        (*report).reason = REASON_FREE;
+        return CORRUPT;
+      }
+
       number = (*inode).deleteTime;
       steps += 1;
     }
@@ -467,6 +520,10 @@ namespace Ext2::Orphans {
 
     if (reason == REASON_IO) {
       return "the disk failed";
+    }
+
+    if (reason == REASON_FREE) {
+      return "an inode of the list is not in use";
     }
 
     return "";

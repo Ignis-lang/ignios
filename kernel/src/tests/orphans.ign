@@ -31,6 +31,9 @@
 //!   limit set with `Ext2::Journal::setStepBlocks`, and a transaction that has
 //!   no room left), with the data that stays read back and the free counts back
 //!   at their values;
+//! - a write of three pages that must commit in the middle (the hold limit just
+//!   above the bound), stopped after step 3 of that commit: the inode on the
+//!   disk has no block past its size;
 //! - an operation that fits in one transaction leaves the list alone and commits
 //!   nothing, and `truncate` and `destroyInode` never answer `MORE`;
 //! - the mount's pass (`Ext2::Orphans::finish`) on a list with a truncated and a
@@ -66,6 +69,7 @@ import Virtio from "@virtio";
 /// The buffers and records the checks use.
 record OrphanTestState {
   static mut buffer: u8[4096];
+  static mut wide: u8[12288];
   static mut parent: Ext2::Inode;
   static mut first: Ext2::Inode;
   static mut second: Ext2::Inode;
@@ -156,6 +160,7 @@ namespace Tests::Orphans {
     checkStages(directory, fs);
     checkChain(directory, fs);
     checkVfsSteps(directory, fs);
+    checkWriteSize(directory, fs);
     checkStopped(directory, fs);
     checkFinish(directory, fs);
     checkCorrupt(directory, fs);
@@ -828,6 +833,49 @@ namespace Tests::Orphans {
     Ext2::Journal::setStepBlocks(disk, 0);
 
     must(Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base, "the blocks of the large file are not free");
+  }
+
+  /// A write of three pages with a limit that leaves room for one page: it
+  /// commits in the middle, and the commit (stopped after its step 3, which
+  /// leaves the blocks in place and the journal not yet empty, as a power cut
+  /// would) has made durable an inode whose size covers every block it maps.
+  function checkWriteSize(directory: *mut Fs::Node, fs: *Ext2::FileSystem): void {
+    let disk: u64 = (*fs).disk;
+    let limit: u64 = Ext2::Journal::limitCount(disk);
+    let base: u64 = freeBlocks(fs);
+    let node: *mut Fs::Node = makeFile(directory, BIG, 4, 0);
+    let wide: *mut u8 = &mut OrphanTestState::wide[0] as *mut u8;
+    let mut done: u64 = 0;
+    let mut page: u64 = 0;
+
+    while (page < 3) {
+      Lib::Mem::copy(wide + page * BLOCK, fillPage(page), BLOCK);
+      page += 1;
+    }
+
+    Dev::Blocks::hold(disk, Ext2::Journal::OPERATION_BLOCKS + 2);
+    Ext2::Journal::armStopAfter(disk, 3, 0);
+
+    let status: u64 = Fs::Vfs::writeAt(node, 0, wide as *u8, 3 * BLOCK, &mut done as *mut u64);
+
+    let stopped: u64 = Ext2::Journal::stoppedAt(disk);
+
+    Dev::Blocks::hold(disk, limit);
+    Ext2::Journal::armStop(disk, 0);
+
+    must(status != Fs::Vfs::OK && stopped == 3 && done >= BLOCK && done < 3 * BLOCK, "the write did not commit in the middle");
+
+    let mut table: u64 = 0;
+    let mut offset: u64 = 0;
+
+    must(Ext2::Writer::locate(fs, Fs::Vfs::inodeNumber(node), &mut table as *mut u64, &mut offset as *mut u64) == Ext2::Writer::OK
+      && Virtio::Block::read(disk, table * 8, 8, OrphanTestState::frame) == Virtio::Block::OK, "the inode table block did not read");
+
+    let stored: *u8 = Boot::Hhdm::toVirtual(OrphanTestState::frame) as *u8 + offset;
+
+    must(Ext2::Reader::read32(stored, 4) >= BLOCK, "the commit in the middle of the write made a block past i_size durable: the inode on the disk has a size below its first page");
+    must(Fs::Vfs::syncAll() == Fs::Vfs::OK && Fs::Vfs::remove(node) == Fs::Vfs::OK && Fs::Vfs::syncAll() == Fs::Vfs::OK && freeBlocks(fs) == base,
+      "the cleanup after the write failed");
   }
 
   // -------------------------------------------------------------------------

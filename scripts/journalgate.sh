@@ -232,7 +232,8 @@ STALE_LINE = "vfs: nothing mounted at /disk, the data disk input/output error"
 # inode, which the mount finishes; the next ones a list the mount must refuse
 # (the image stays as it was and the mount is read-only); `orphanro` a good list
 # on a mount that is read-only anyway, which is left alone.
-ORPHAN_PROCESSED = ["orphan", "orphanext"]
+ORPHAN_PROCESSED = ["orphan", "orphanext", "orphannj"]
+ORPHAN_LIGHT = ["orphandev", "orphansym", "orphanslow"]
 ORPHAN_RANGE = "an inode of the list is not one a file can have"
 ORPHAN_LOOP = "the list is longer than the file system has inodes"
 ORPHAN_CORRUPT = {
@@ -241,8 +242,9 @@ ORPHAN_CORRUPT = {
     "orphanloop": ORPHAN_LOOP,
     "orphanself": ORPHAN_LOOP,
     "orphannext": ORPHAN_RANGE,
+    "orphanfree": "an inode of the list is not in use",
 }
-ORPHAN_CASES = ORPHAN_PROCESSED + list(ORPHAN_CORRUPT) + ["orphanro"]
+ORPHAN_CASES = ORPHAN_PROCESSED + ORPHAN_LIGHT + list(ORPHAN_CORRUPT) + ["orphanro"]
 CLEAN_WRITABLE = ["clean"]
 UNTOUCHED_MOUNTED = ["cleanfeature", "cleanrocompat"]
 ALL = REPLAYED + CLEAN_WRITABLE + UNTOUCHED_MOUNTED + list(REFUSED)
@@ -625,14 +627,42 @@ def inode_of(ctx, path):
     return int(match.group(1))
 
 
+def orphan_light(ctx, name):
+    """One removed inode on the list whose `i_block` is not a block map, or is a
+    single data block: a block device whose major and minor numbers (8, 1) read
+    as block 2049, which a file of the image owns, and a fast and a slow
+    symlink. `e2fsck -fy` frees the inode and, for the slow symlink, its block,
+    and never the block a device number or a target reads as."""
+    if name == "orphandev":
+        make = "mknod odd b 8 1"
+        owned = run(["debugfs", "-R", "testb 2049", ctx.path], check=False)
+        if "marked in use" not in owned:
+            fail("block 2049 is not in use in %s: %s" % (ctx.path, owned))
+    elif name == "orphansym":
+        make = "symlink odd /hello.txt"
+    else:
+        make = "symlink odd /" + "a" * 100
+    debugfs(ctx.path, ["cd /", make], ctx.work)
+    number = inode_of(ctx, "/odd")
+    debugfs(ctx.path, ["unlink /odd", "set_inode_field <%d> links_count 0" % number, "set_inode_field <%d> dtime 0" % number,
+                       "set_super_value last_orphan %d" % number], ctx.work)
+
+
 def orphan_list(ctx, name):
     """The orphan list a crash in the middle of an unlink and of a truncation
     leaves: /huge cut to 8192 bytes with its blocks still mapped and /big with
     its name gone, no links and its blocks still allocated, linked from
     `s_last_orphan` through `i_dtime`, the later orphan first (the shapes
     `e2fsck -fy` finishes: checked with it)."""
+    if name in ORPHAN_LIGHT:
+        orphan_light(ctx, name)
+        return
     huge = inode_of(ctx, "/huge")
     big = inode_of(ctx, "/big")
+    if name == "orphanfree":
+        debugfs(ctx.path, ["unlink /big", "set_inode_field <%d> links_count 0" % big, "set_inode_field <%d> dtime 0" % big,
+                           "freei <%d>" % big, "set_super_value last_orphan %d" % big], ctx.work)
+        return
     head = huge
     link = big
     removed = ["unlink /big", "set_inode_field <%d> links_count 0" % big]
@@ -660,7 +690,7 @@ def orphan_list(ctx, name):
 
 def build_case(name, ctx, uuid, seed, root):
     extent = name in ("extent", "orphanext")
-    make_base(ctx, uuid, seed, root, extent=extent, journal=name != "nojournal")
+    make_base(ctx, uuid, seed, root, extent=extent, journal=name not in ("nojournal", "orphannj"))
 
     if name == "replay":
         debugfs_transactions(ctx, replay_transactions(ctx))
@@ -928,25 +958,31 @@ def check_orphan(name, path, lines):
         return
 
     work = tempfile.mkdtemp(prefix="journalgate.")
+    light = name in ORPHAN_LIGHT
     try:
-        check_log(name, lines, READ_WRITE_LINES + ["ext2: orphan list finished, 1 truncated, 1 removed, 0 not freed"])
+        counts = "0 truncated, 1 removed" if light else "1 truncated, 1 removed"
+        check_log(name, lines, READ_WRITE_LINES + ["ext2: orphan list finished, %s, 0 not freed" % counts])
         if subprocess.run(["e2fsck", "-fn", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
             fail("%s: e2fsck -fn %s does not return 0:\n%s" % (name, path, run(["e2fsck", "-fn", path], check=False)))
-        check_empty_journal(name, path)
+        if name != "orphannj":
+            check_empty_journal(name, path)
         if "First orphan inode" in run(["dumpe2fs", "-h", path], check=False):
             fail("%s: the superblock still has an orphan list" % name)
         if Image(path).u32(0, SUPERBLOCK + 0xE8) != 0:
             fail("%s: s_last_orphan is not 0" % name)
 
         original = subprocess.run(["debugfs", "-R", "cat /huge", before], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-        if subprocess.run(["debugfs", "-R", "cat /huge", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout != original[:8192] or len(original) < 8192:
+        if light:
+            if subprocess.run(["debugfs", "-R", "cat /huge", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout != original:
+                fail("%s: /huge is not what it was" % name)
+        elif subprocess.run(["debugfs", "-R", "cat /huge", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout != original[:8192] or len(original) < 8192:
             fail("%s: /huge is not the first 8192 bytes of what it was" % name)
-        if "File not found" not in run(["debugfs", "-R", "stat /big", path], check=False):
+        if not light and "File not found" not in run(["debugfs", "-R", "stat /big", path], check=False):
             fail("%s: /big is still there" % name)
 
         shutil.copyfile(before, os.path.join(work, "oracle.img"))
         oracle = subprocess.run(["e2fsck", "-fy", os.path.join(work, "oracle.img")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if oracle.returncode > 1 or b"Truncating orphaned inode" not in oracle.stdout or b"Clearing orphaned inode" not in oracle.stdout:
+        if oracle.returncode > 1 or b"Clearing orphaned inode" not in oracle.stdout or (not light and b"Truncating orphaned inode" not in oracle.stdout):
             fail("%s: e2fsck -fy on a copy of the image before the boot returned %d:\n%s" % (name, oracle.returncode, oracle.stdout.decode()))
         ours = fs_state(path)
         theirs = fs_state(os.path.join(work, "oracle.img"))
