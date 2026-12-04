@@ -1113,8 +1113,8 @@ def check_stop_state(path, step, logged, tags_per_descriptor, workload):
     in_place = [image.read(block) == journal_copy(path, journal, flags) for block, journal, flags in tags]
 
     if step in (1, 2):
-        if all(in_place[1:]):
-            fail("every block of the transaction is already in place after a stop at step %d" % step)
+        if any(in_place):
+            fail("%d blocks of the transaction are already in place after a stop at step %d" % (sum(in_place), step))
     elif step == 3:
         if not all(in_place[1:]):
             fail("a block of the transaction is not in place after a stop at step 3")
